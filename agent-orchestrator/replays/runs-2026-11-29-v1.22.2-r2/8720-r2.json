@@ -1,0 +1,125 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8720-r2` of ao-replay-8720-r2 against 06f399b87ed0bd9bfb0d68708c3dc8b882516316 (merge-base 06f399b)",
+    "repository": {
+      "name": "ao-replay-8720-r2"
+    },
+    "base": {
+      "sha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316",
+      "ref": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+    },
+    "head": {
+      "sha": "34b9a0d0e89d7fbae444d6aae6e8cd6ece8feda9",
+      "ref": "ao-replay/8720-r2"
+    },
+    "title": "ao-replay/8720-r2",
+    "description": "fix(spawn): share one deadline across base resolution and fetch",
+    "author": "ronish"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/session_manager/manager_test.go",
+      "line": 6122,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "New shared-budget test cannot fail if the budget is per repository",
+      "body": "The test sets the budget to 25ms and has 4 repositories (root plus 3 children). It asserts `elapsed > 250ms` is a failure. If each repository got its own 25ms deadline, the total would be about 100ms, which is under 250ms, so the test would still pass. The fake's `ResolveDefaultBranch` (line 1303) never calls `resolveRemoteFunc`, so a manager that reverted to `refresher.ResolveDefaultBranch` per repo would also pass. The test only proves that the call completes, not that the deadline is shared. The sibling test `TestRefreshDefaultBranchesUsesOneOverallFetchBudget` (line 6042) has the same loose 250ms bound. There, 6 repositories × 25ms = 150ms also fits under it. Tighten the check so a per-repo budget fails it. Options: count how many repositories actually waited, with later ones returning at once (for example record `remoteCtx.Err() != nil` on entry for repos 2..4); or use a much larger per-repo wait, with the budget at about 200ms and the bound at about 1.5× the budget.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/session_manager/manager.go",
+      "line": 2235,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Resolution now spends the same 5s budget the fetches depend on",
+      "body": "Before this change, resolution used the adapter's own 5s budget per repository, and `fetchCtx` started afterwards with a fresh `defaultBranchRefreshTimeout`. Now `fetchCtx` is created before resolution and is the remote deadline for both phases. If a cold repository's live remote HEAD lookup (gitdefault `Resolve`, `resolver.go:151-157`) uses all or most of the 5s, the later `FetchDefaultBranch(fetchCtx, ...)` calls for the other repositories (line 2287) start with an expired or nearly expired context. They fail immediately and are logged as warnings, so those bases are not refreshed on that start. This is probably acceptable and the comment says it is deliberate. The tradeoff is also not mentioned in the PR, so check it is wanted: a single slow first lookup now cancels every other repository's refresh for that start, where before it only cost latency.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "refreshDefaultBranchesBestEffort now passes a shared fetchCtx deadline to resolution (ResolveDefaultBranchWithin) in addition to fetches",
+      "location": "backend/internal/session_manager/manager.go:2235",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2232-2250",
+        "backend/internal/session_manager/manager.go:2287-2290",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:192-207",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2058-2077",
+        "backend/internal/gitdefault/resolver.go:139-157",
+        "backend/internal/adapters/workspace/router/router.go:63-68",
+        "backend/internal/session_manager/manager_test.go:6104-6128"
+      ],
+      "equivalent_path": "Previously ResolveDefaultBranch created its own 5s defaultBranchResolutionBudget per repo (gitworktree/workspace.go:193 now keeps that as the wrapper), and fetchCtx was created after resolution. Worktree creation still uses resolveWorktreeRefsWithBudget (workspace.go:2124) with its own budget.",
+      "before_after": "Before: N repos could spend up to N×5s in resolution, then up to 5s of fetch. After: the total remote wait for resolution plus fetch is bounded by defaultBranchRefreshTimeout (5s, manager.go:930). Local reads still use ctx, so resolution of later repos continues from cached refs after the deadline (Inspect in workspace.go:2062 uses ctx; Resolve uses remoteCtx only for live lookup and fetch, resolver.go:151-157). The router falls back to ResolveDefaultBranch if the git adapter lacks the new interface (router.go:63-68).",
+      "visible_effect": "Spawn latency on a workspace project with several slow or offline child repos is bounded by one 5s deadline instead of multiplying with the repo count. Later repos in a start where an earlier lookup used the budget lose their pre-spawn fetch; they log a warning and continue from local refs.",
+      "failure_mode": "When remoteCtx expires, live lookups fail, but resolution falls back to local refs and the start proceeds. Fetch errors are only logged as warnings (manager.go:2288), so a stale base is silent to the user. The new test (manager_test.go:6104) would not detect a regression to per-repo budgets.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change is small and correct in structure. The git adapter wraps its old per-call budget around the new `ResolveDefaultBranchWithin`, the router delegates with a fallback, and the manager shares one deadline across resolution and fetch. Two issues. The new test's 250ms bound is 10× the 25ms budget, so it passes even with a per-repo budget; the fake's plain `ResolveDefaultBranch` never waits either. Resolution and fetch now draw on the same 5s, so one slow resolution can expire the deadline before the later fetches run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 87,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 10,
+      "costUsd": 0.159609
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+  },
+  "execution": {
+    "costUsdEstimate": 0.159609,
+    "usage": {
+      "input": 8,
+      "output": 5259,
+      "cacheRead": 103880,
+      "cacheWrite": 38646
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 10,
+    "durationMs": 44007,
+    "stop": "complete",
+    "notices": []
+  }
+}

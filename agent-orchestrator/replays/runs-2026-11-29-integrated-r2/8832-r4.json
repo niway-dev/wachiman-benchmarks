@@ -1,0 +1,153 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8832-r4` of ao-replay-8832-r4 against a235f63ffdf2042b26d45188460d263fdb9efaf8 (merge-base a235f63)",
+    "repository": {
+      "name": "ao-replay-8832-r4"
+    },
+    "base": {
+      "sha": "a235f63ffdf2042b26d45188460d263fdb9efaf8",
+      "ref": "a235f63ffdf2042b26d45188460d263fdb9efaf8"
+    },
+    "head": {
+      "sha": "910836ce94b3a339bc7dcdc294cede0c75ef10c6",
+      "ref": "ao-replay/8832-r4"
+    },
+    "title": "ao-replay/8832-r4",
+    "description": "fix(chat): search every file, map nested repos, and retry cancelled opens\nfix(chat): satisfy lint and update workspace read test expectations",
+    "author": "Dhruv Sharma"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/service/session/workspace_file_paths.go",
+      "backend/internal/service/session/workspace_file_paths_test.go",
+      "backend/internal/service/session/workspace_review.go",
+      "frontend/src/renderer/components/SessionInspector.test.tsx",
+      "frontend/src/renderer/components/SessionView.tsx",
+      "frontend/src/renderer/hooks/useFilesReviewSelection.test.tsx"
+    ],
+    "reviewed": [
+      "backend/internal/service/session/workspace_file_paths.go",
+      "backend/internal/service/session/workspace_file_paths_test.go",
+      "backend/internal/service/session/workspace_review.go",
+      "frontend/src/renderer/components/SessionView.tsx",
+      "frontend/src/renderer/components/SessionInspector.test.tsx",
+      "frontend/src/renderer/hooks/useFilesReviewSelection.test.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "frontend/src/renderer/components/SessionView.tsx",
+      "line": 2448,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "fetchWorkspaceFiles retries cancelled fetches with no bound or unmount guard",
+      "body": "The old code retried a cancelled fetch once. `for (;;)` now retries every `CancelledError` with no cap, and nothing stops it when the component unmounts or `sessionId` changes. Both callers, `resolvePaneFile` (line 2286) and `revealResolvedWorkspaceFile` (line 2560), await it directly.\n\nIf something keeps cancelling the `sessionWorkspaceFilesQueryKey` query (repeated `cancelQueries` or invalidation from change events), the loop starts a new request each time and the caller's promise never settles. The pane command or file open then hangs with no error shown.\n\nSuggestion: cap the retries at a small number (3, for example) and rethrow the last `CancelledError`, or stop retrying when the view is gone. I did not find the code that cancels this key, so I can't say whether it can fire repeatedly.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/service/session/workspace_review.go",
+      "line": 668,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "No test covers the uncapped search path",
+      "body": "`SearchWorkspaceFiles` now passes `math.MaxInt` as the limit, so it never truncates and no longer runs the `total > limit` branch. This is the PR's \"search every file\" fix.\n\nNo added test searches past `maxWorkspaceFilePaths` (20000) or past the changed-first ordering. The added Go test covers only `workspacePathSourceFor`. A test that searches for a file ranked beyond the old cap would pin the fix.\n\nThe scratch branch (line 658) is still capped by `maxWorkspaceFiles` (5000), so \"every file\" does not hold for scratch workspaces.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Search workspace files with no path cap",
+      "location": "backend/internal/service/session/workspace_review.go:668",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/service/session/workspace_file_paths.go:119-173",
+        "backend/internal/service/session/workspace_review.go:650-700",
+        "backend/internal/service/session/workspace_cache.go:154-207"
+      ],
+      "equivalent_path": "ListWorkspaceFilePaths calls workspaceSourcePaths with maxWorkspaceFilePaths and includeDeleted=false (workspace_file_paths.go:48)",
+      "before_after": "Before, search shared the 20000 cap, so files past it were never matched. Now limit is math.MaxInt: `total > limit` is never true, and includeDeleted=true still resolves changes. `len(paths) > limit` is never true, so truncated is always false for non-scratch workspaces. Only the returned page (max 100) goes through workspaceSourceFileSummary.",
+      "visible_effect": "Search finds files beyond the first 20000 paths; the Truncated flag is always false for git-backed workspaces.",
+      "failure_mode": "The whole inventory is built and filtered per request. It is bounded by the cached `git ls-files` output and workspacePathsTimeout, and failures return an error.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Skip a source whose prefix equals the path minus a trailing slash in workspacePathSourceFor",
+      "location": "backend/internal/service/session/workspace_file_paths.go:178",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/service/session/workspace_file_paths.go:175-193",
+        "backend/internal/service/session/workspace_file_paths_test.go:169-177"
+      ],
+      "equivalent_path": "workspaceSourceFileSummary is the only caller of workspacePathSourceFor and previously received rel=\"\" for the path \"prefix/\"",
+      "before_after": "For the path \"a/b/\", the nested source a/b is now skipped and parent source a wins with rel \"b/\". Before, a/b was picked with an empty rel. The added test asserts both cases.",
+      "visible_effect": "A directory-like search result no longer maps to the nested repo root.",
+      "failure_mode": "The path resolves to the parent source with a trailing-slash rel. Search results come from file paths, so this does not arise in practice.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Retry fetchQuery on CancelledError in a loop",
+      "location": "frontend/src/renderer/components/SessionView.tsx:2446",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/components/SessionView.tsx:2446-2455",
+        "frontend/src/renderer/components/SessionView.tsx:2286",
+        "frontend/src/renderer/components/SessionView.tsx:2560",
+        "frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts:815-822"
+      ],
+      "equivalent_path": "The previous code in the same function retried once; _shell.tsx:164 swallows cancellation instead",
+      "before_after": "Before, one retry and then the error was rethrown. Now the retry repeats until it succeeds or throws a non-cancel error.",
+      "visible_effect": "Pane file resolution and file opens survive cancellation. If cancellation is persistent, they hang silently.",
+      "failure_mode": "Filed as a finding: no retry cap and no abort when the component unmounts.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The Go changes look correct. The search cap removal behaves as intended: with `math.MaxInt` the `total > limit` branch is skipped and `truncated` is always false for git-backed workspaces. The prefix guard in `workspacePathSourceFor` handles the trailing-slash case, and its test matches the code. The two test updates that add `signal: expect.any(AbortSignal)` match the code, which already passes `signal` to the manifest and history GETs. There are two non-blocking findings. First, `fetchWorkspaceFiles` in `SessionView.tsx` now retries cancelled fetches forever, with no cap and no stop on unmount. Second, nothing tests the uncapped search path. I did not run anything.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 36,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 16,
+      "costUsd": 0.18133689999999997
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "a235f63ffdf2042b26d45188460d263fdb9efaf8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.18133689999999997,
+    "usage": {
+      "input": 14,
+      "output": 5716,
+      "cacheRead": 211464,
+      "cacheWrite": 41201
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 16,
+    "durationMs": 46577,
+    "stop": "complete",
+    "notices": []
+  }
+}

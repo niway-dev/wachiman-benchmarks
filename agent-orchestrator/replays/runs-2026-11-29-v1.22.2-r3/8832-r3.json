@@ -1,0 +1,132 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8832-r3` of ao-replay-8832-r3 against bcf05194acd0b462a62de99536e592eba6ae3f43 (merge-base bcf0519)",
+    "repository": {
+      "name": "ao-replay-8832-r3"
+    },
+    "base": {
+      "sha": "bcf05194acd0b462a62de99536e592eba6ae3f43",
+      "ref": "bcf05194acd0b462a62de99536e592eba6ae3f43"
+    },
+    "head": {
+      "sha": "a235f63ffdf2042b26d45188460d263fdb9efaf8",
+      "ref": "ao-replay/8832-r3"
+    },
+    "title": "ao-replay/8832-r3",
+    "description": "fix(chat): load the \"@\" path list when the chat shows, from the cheap route",
+    "author": "Dhruv Sharma"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.file-paths.test.ts",
+      "frontend/src/renderer/hooks/useConversation.ts"
+    ],
+    "reviewed": [
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.ts",
+      "frontend/src/renderer/hooks/useConversation.file-paths.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "frontend/src/renderer/hooks/useConversation.ts",
+      "line": 2216,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Permanent per-host \"no paths route\" cache is never invalidated",
+      "body": "`hostsWithoutPathsRoute` is module-level and only ever gains entries. After one ROUTE_NOT_FOUND from `/workspace/paths` (line 2222-2223), that host is routed to the heavier `/workspace/files` fallback until the renderer reloads. It is not cleared when the host disconnects or reconnects (the test's `disconnectHost` does not touch it), and not when a remote daemon is upgraded to a version that has the paths route. A user who upgrades a remote box and reconnects keeps the slower file-list fallback, with no signal. `hostId ?? \"\"` also shares one key for all local-daemon calls. Scope the memo to the host connection's lifetime, for example by clearing it where `disconnectHost`/`connectHost` in `../lib/host-clients` set up or tear down a host. Alternatively, store it with a TTL. I did not read host-clients to confirm where the hook point is.",
+      "anchor": "diff"
+    },
+    {
+      "path": "frontend/src/renderer/hooks/useConversation.file-paths.test.ts",
+      "line": 49,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Test leaks module-level cache state into other tests",
+      "body": "The second test marks `box-a` as paths-less in the module-level set, and nothing resets it (`afterEach` only disconnects the host and unstubs fetch). The first test, \"reads paths from the paths route\", uses the same `box-a` hostId. It only passes because it runs first. Reordering the tests, `it.only`, or adding a later test against `box-a` with a paths route would fail confusingly. Reset the cache between tests with `vi.resetModules()` and a dynamic import, or export a test-only reset, or use a distinct hostId per test.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Chat surface now fetches the workspace path list as soon as the chat has a snapshot and doesn't need resume, instead of waiting for the first \"@\" query",
+      "location": "frontend/src/renderer/components/chat/SessionChatSurface.tsx:435",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/components/chat/SessionChatSurface.tsx:435",
+        "frontend/src/renderer/hooks/useConversation.ts:2245-2276",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:868-869"
+      ],
+      "equivalent_path": "CloudSessionChatSurface passes its own onFileQuery={setFileQuery} (CloudSessionChatSurface.tsx:2492). ChatComposer still calls onFileQuery, which is now unused by SessionChatSurface.",
+      "before_after": "Before: `fileMenuAsked && Boolean(snapshot) && !session.needsResume` gated the query on the first \"@\" keystroke. After: the query is enabled once the snapshot exists, so useWorkspaceFilePaths (useConversation.ts:2245-2276) runs for every mounted worker chat. That means one fetch up front, plus subscribeWorkspaceFileChanges for local sessions and a 30s refetchInterval for remote hosts, even if the user never types \"@\".",
+      "visible_effect": "The \"@\" menu has data ready on first keystroke. Chats that never use \"@\" now cost a path-list request, and remote hosts get a poll every 30s while mounted.",
+      "failure_mode": "On error the query throws via recordWorkspaceResult and `paths` stays empty with `isLoading` false. I did not read how this surfaces in the composer.",
+      "evidence_checked": true
+    },
+    {
+      "action": "fetchWorkspaceFilePaths remembers hosts that returned ROUTE_NOT_FOUND for the paths route and skips the probe afterwards",
+      "location": "frontend/src/renderer/hooks/useConversation.ts:2216-2234",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/hooks/useConversation.ts:2216-2224",
+        "frontend/src/renderer/components/NewChatPage.tsx:127",
+        "frontend/src/renderer/hooks/useConversation.file-paths.test.ts:12-15"
+      ],
+      "equivalent_path": "Before this change every call re-probed /workspace/paths, then fell back to /workspace/files on ROUTE_NOT_FOUND. NewChatPage.tsx:127 is the only other caller of fetchWorkspaceFilePaths and gets the same memo.",
+      "before_after": "Before: a probe on every call, so a host upgraded to a daemon with the route started using it on the next fetch. After: the first miss disables the probe for that hostId for the life of the renderer module.",
+      "visible_effect": "Saves a 404 per refetch on old hosts. A host upgraded later keeps using the slower fallback until the renderer reloads.",
+      "failure_mode": "The memo is never cleared on disconnect or reconnect and has no expiry. A non-transient miss is final for the session; only ROUTE_NOT_FOUND sets it, so network errors do not poison it.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change removes the \\\"@\\\"-triggered gate so the path list loads when the chat shows, and it memoizes hosts that lack the paths route. The memo is module-level, never cleared and has no expiry, so a host upgraded or reconnected during the session stays on the heavier /workspace/files fallback. The new test also leaks that state across tests and passes only because of test order.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 18,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 6,
+      "costUsd": 0.09107590000000002
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "bcf05194acd0b462a62de99536e592eba6ae3f43"
+  },
+  "execution": {
+    "costUsdEstimate": 0.09107590000000002,
+    "usage": {
+      "input": 4,
+      "output": 3225,
+      "cacheRead": 25379,
+      "cacheWrite": 22512
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 6,
+    "durationMs": 24906,
+    "stop": "complete",
+    "notices": []
+  }
+}

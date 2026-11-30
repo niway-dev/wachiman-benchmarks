@@ -1,0 +1,148 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9086-r1` of ao-replay-9086-r1 against 707eeff96e6640f0c8a3f4f40e495b1a6c894ec4 (merge-base 707eeff)",
+    "repository": {
+      "name": "ao-replay-9086-r1"
+    },
+    "base": {
+      "sha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4",
+      "ref": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+    },
+    "head": {
+      "sha": "a4542d6c630184148510fd43d2a3a83eb7d32b87",
+      "ref": "ao-replay/9086-r1"
+    },
+    "title": "ao-replay/9086-r1",
+    "description": "fix(devices): power off a simulator AO started once its session ends",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.20.1"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "reviewed": [
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 342,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "retireParked forgets a device it should power off when one platform's listing failed",
+      "body": "`Provider.List` can succeed while one platform failed to list. The local provider's `listReport` records the failure and still returns the other devices, and `ListPlatform` exists to expose that (`backend/internal/adapters/device/local/provider.go:601-619`, `backend/internal/ports/device.go:109-115`). `releaseIfGone` handles this case by calling `ListPlatform` (`service.go:899-906`).\n\n`retireParked` calls plain `List` (line 331). If the parked device's platform failed to list, the loop at 342-347 finds no match, so `running` stays false. Lines 353-354 then delete `parked` and `owned`, and line 364 skips the shutdown. The simulator or emulator is still running, but AO no longer owns it or has a record of it. It is never powered off, which is the leak this PR is meant to fix. Nothing shows it to the user: the `running == false` branch logs nothing.\n\nOnly an entry that is listed with `Booted == false` proves the device is off. Use `ListPlatform(ctx, p.device.Platform)` when the provider implements `DevicePlatformLister`, as `releaseIfGone` does. On error, keep the entry parked and try again on the next pass. Alternatively, treat an unlisted device as unknown and leave it parked.\n\n`forgetStoppedLocked` is not affected, because it only acts on devices that were listed.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 353,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "Ownership is dropped before the shutdown, so a daemon crash during it loses the record",
+      "body": "`retireParked` deletes `parked` and `owned` and saves the file (lines 353-362) before calling `Shutdown` at line 367. It restores them only if `Shutdown` returns an error. If the daemon exits while the shutdown is running, the persisted file has neither entry. After the restart the device is still running, nobody owns it, and it is never powered off. Shutting down a simulator takes seconds, and the pass has a 2-minute budget, so the window is real. Consider saving the entry removal only after `Shutdown` succeeds. The `releasing` flag already blocks other opens during the call.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/service_test.go",
+      "line": 1549,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "No test covers a partial device list in retireParked",
+      "body": "The fake provider's `List` never returns a partial list, and it does not implement `DevicePlatformLister`. No test covers a parked device that is missing from the list while the list call still succeeds. Add one case: park a running device, make `List` return without it, and assert it stays parked and is not forgotten. It would catch the leak described in the finding on `service.go:342`.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "The reaper calls retireParked after pruneEnded on every tick, powering off owned devices whose releasing session has ended",
+      "location": "backend/internal/devices/service.go:293",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:282-300",
+        "backend/internal/devices/service.go:306-385",
+        "backend/internal/devices/service.go:223-257",
+        "backend/internal/adapters/device/local/provider.go:601-659",
+        "backend/internal/devices/service.go:894-906"
+      ],
+      "equivalent_path": "Close(shutdown=true) and the Open rollback, which also call Provider.Shutdown on a device AO started",
+      "before_after": "Before this change pruneEnded released the lease and left the device running. Now finishRelease parks an owned device with the session that last held it. retireParked shuts it down once that session has ended and no lease, reservation, boot or release touches it. Close with shutdown=true clears owned and parked only when the shutdown succeeds.",
+      "visible_effect": "A simulator or emulator AO booted is powered off within about 30 seconds of its session ending. A device that was already running is left on. Doc text in device.md matches this.",
+      "failure_mode": "The whole pass is bounded by a 2-minute context (`retireTimeout`). Shutdowns run one after another on that shared budget. A failed or timed-out shutdown restores owned and parked and is retried on the next tick. Devices under shutdown are in `releasing`, so Open fails with DEVICE_IN_USE for up to 2 minutes. A List error keeps everything parked. A partial List (one platform failed) makes the device look off, so it is forgotten and never powered off, which is the finding at service.go:342.",
+      "evidence_checked": true
+    },
+    {
+      "action": "leases.json now persists the parked devices, and loadLeases reads them back after a restart",
+      "location": "backend/internal/devices/leasestore.go:89",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/leasestore.go:86-97",
+        "backend/internal/devices/leasestore.go:104-122",
+        "backend/internal/devices/leasestore_test.go:77-99"
+      ],
+      "equivalent_path": "The existing persistence of leases and owned",
+      "before_after": "Before, only leases and owned were written. Now each parked entry (session plus device) is written under a `parked` key. On load, an entry is kept only if the device is also in owned. Old files without the key load as empty, and an unreadable file still starts empty.",
+      "visible_effect": "A device released warm survives a daemon restart and is powered off when its session ends. Devices parked before this change are never retired.",
+      "failure_mode": "A failed write is only logged (`saveLocked`). The state then reverts to the old behaviour of leaving the device running.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change parks owned devices when their session ends and has the reaper power them off, and the persistence, locking and docs all hold up. One real gap: `retireParked` uses plain `List`, which can succeed with a platform's devices missing. It then treats a running simulator as off, forgets it, and never powers it off. I also flagged dropping ownership before the shutdown completes, which loses the record if the daemon dies mid-shutdown, and the matching missing test. I did not run any code.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 577,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 10,
+      "costUsd": 0.37450500000000003
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+  },
+  "execution": {
+    "costUsdEstimate": 0.37450500000000003,
+    "usage": {
+      "input": 14,
+      "output": 8787,
+      "cacheRead": 322710,
+      "cacheWrite": 63584
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 10,
+    "durationMs": 83330,
+    "stop": "complete",
+    "notices": []
+  }
+}

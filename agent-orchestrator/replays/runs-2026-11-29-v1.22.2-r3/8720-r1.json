@@ -1,0 +1,179 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8720-r1` of ao-replay-8720-r1 against fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8 (merge-base fc15acf)",
+    "repository": {
+      "name": "ao-replay-8720-r1"
+    },
+    "base": {
+      "sha": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8",
+      "ref": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8"
+    },
+    "head": {
+      "sha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316",
+      "ref": "ao-replay/8720-r1"
+    },
+    "title": "ao-replay/8720-r1",
+    "description": "perf(spawn): stop new chats waiting on repeat git downloads",
+    "author": "ronish"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/workspace/gitworktree/auto_default_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go",
+      "backend/internal/gitdefault/resolver.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/workspace/gitworktree/auto_default_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/gitdefault/resolver.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager_test.go",
+      "backend/internal/session_manager/manager.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/workspace/gitworktree/auto_default_test.go",
+      "line": 143,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "TestWorktreeRefsReuseTheRefreshLookup keys the recheck window by two different spellings of the repo path",
+      "body": "`ResolveDefaultBranch` first runs `physicalAbs(repoPath)` (workspace.go:192), so `recordLiveDefault` stores the symlink-resolved path. The test then passes the raw `t.TempDir()` string to `resolveWorktreeRefsWithBudget`, and `liveDefaultCurrent` looks it up by `filepath.Clean(repo)` (workspace.go:2104). On macOS `$TMPDIR` is under `/var/folders`, which is a symlink to `/private/var`, so the two keys differ. The second call then sees `current == false` with `background == false` and does a full `Resolve`. That adds an ls-remote and a fetch, and the `lsRemote != 1 || fetches != 0` assertion at line 151 fails. It passes on Linux, where the temp dir is not a symlink.\n\nProduction is not affected: `Create` resolves the repo through `repoPathForConfig`/`physicalAbs` (workspace.go:2244-2252), so both calls use the same spelling. Fix the test by passing the physical path, for example `repo, _ = physicalAbs(repo)` in `newAutoDefaultWorkspace`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/session_manager/manager.go",
+      "line": 2232,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "The resolve loop can now wait up to 5s per repo, outside the shared refresh deadline",
+      "body": "`refreshDefaultBranchesBestEffort` resolves every target one after another, before `fetchCtx` is created (line 2255). Each `ResolveDefaultBranch` with an empty branch now gets its own `defaultBranchResolutionBudget` of 5s (workspace.go:198). When a repo has no usable cached HEAD, and on the first start after a daemon restart for a repo that was never cloned, `resolveAutomaticDefault` falls through to a live `Resolve`. In a workspace project with N child repos this is up to N×5s that the comment at line 2253 (\"cannot multiply spawn latency by the number of child repos\") does not cover. The new comment at 2234-2235 says the adapter \"bounds\" the lookup, which holds per call, not for the loop.\n\nThe same 5s now also covers the fetch inside `Resolve`. A large first fetch of a branch the clone lacks can be cut off here, where before it ran under the spawn `ctx`. Consider resolving under one shared deadline, or say in the comment that the bound is per repo.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "line": 2063,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "medium",
+      "title": "Comment and port doc promise one lookup per window, but a missing cache repeats the lookup on every start",
+      "body": "The window only gates `Inspect` (line 2054). When `Inspect` fails, for example an offline machine with no cached `origin/HEAD`, execution falls through to `resolver.Resolve` again on every start, each waiting out the full 5s budget. So the comment at 2063-2064 (\"does not start another lookup for every start in the window\") holds only when a cache exists. The same applies to \"at most once per recheck window\" in backend/internal/ports/outbound.go:440-442. This is the old behaviour, not a regression, but the docs overstate it. Reword them, or skip the live lookup within the window when the previous attempt failed.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "line": 2079,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "The background HEAD lookup is detached from daemon shutdown and not tracked in production",
+      "body": "`refreshRemoteHeadInBackground` runs `RefreshRemoteHead` on `context.Background()` with a 5s timeout, and nothing in production waits for it. `RefreshRemoteHead` can run `git fetch` and `git symbolic-ref` against the repo. On daemon shutdown, or when a project is removed or its directory deleted just after a start, the git process can still be writing refs for up to 5s. The test-only `waitForHeadRefreshes` shows the author knows the work outlives its owner. The manager's counterpart uses `m.backgroundContext` and `runInBackground` (manager.go:2290-2291) so shutdown can cancel and drain it. Consider giving the Workspace a lifetime context, or a `Close`, that cancels and waits.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Automatic default branch resolution answers from cached remote HEAD (Inspect) and runs the live ls-remote in a background goroutine",
+      "location": "backend/internal/adapters/workspace/gitworktree/workspace.go:2051",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2051-2070",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2074-2086",
+        "backend/internal/gitdefault/resolver.go:94-111",
+        "backend/internal/gitdefault/resolver.go:201-225",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2203-2216"
+      ],
+      "equivalent_path": "Previous path: `resolver.Resolve(ctx, ctx, repo)` in ResolveDefaultBranch and again in resolveWorktreeRefs, so every spawn did a live ls-remote and fetch twice.",
+      "before_after": "Before, each start did a live ls-remote plus a fetch, twice. Now the first lookup is recorded per physical repo path for 10 minutes, and later calls read `refs/remotes/origin/HEAD` locally. Past the window, the refresh stage still answers from the cache and repeats the lookup in the background. Worktree creation (background=false) waits for the lookup past the window. The branch commits are still fetched by the manager.",
+      "visible_effect": "New chats start without waiting on ls-remote and fetch when a cached HEAD exists. A remote that renames its default branch is picked up one start later, as documented.",
+      "failure_mode": "A failed or offline background lookup is only logged, and the window is recorded at kickoff, so it is not retried for up to 10 minutes. With no cached HEAD and an unreachable remote, Inspect fails and every start waits the 5s budget in `Resolve` again, as before. The comment at line 2063 and the port doc overstate this.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Whole-wait bound for default-branch resolution and fetch during spawn",
+      "location": "backend/internal/session_manager/manager.go:2236",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2236-2256",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:198-200",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2117-2121"
+      ],
+      "equivalent_path": "Existing fetch loop under `fetchCtx` (one `defaultBranchRefreshTimeout` for all repos).",
+      "before_after": "The resolve loop is sequential, and each automatic-default resolve now has its own 5s timeout (workspace.go:198). The fetch loop shares one deadline. Worst case before any fetch: N repos × 5s when there is no cached HEAD. Worktree creation then has a fresh 5s `resolveWorktreeRefsWithBudget` per call (workspace.go:2117-2120).",
+      "visible_effect": "On an offline or unreachable remote with no cached HEAD, a workspace spawn blocks for several multiples of 5s before the agent starts.",
+      "failure_mode": "The deadline is checked only per git call. The resolve loop has no overall limit, so latency grows with the number of child repos.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Manager skips its own fetch when Fetched is set, and defers the fetch to a background worker when the base is within the 10 minute fresh window",
+      "location": "backend/internal/session_manager/manager.go:2263",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2261-2283",
+        "backend/internal/session_manager/manager.go:2289-2299",
+        "backend/internal/session_manager/manager.go:2328-2341",
+        "backend/internal/session_manager/chat_spawn_async.go:640-651",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:199-210"
+      ],
+      "equivalent_path": "Existing `defaultBranchFetchedRecently` 30s skip and the synchronous FetchDefaultBranch under `fetchCtx`.",
+      "before_after": "`Fetched` is true only when `Resolve` returned SourceLiveRemoteHead, meaning the fetch really ran. The cached-fallback source after a failed fetch yields false, so the manager still tries the fetch. Background fetches run through `runInBackground` with `m.backgroundContext` and a 1 minute timeout, and `recordDefaultBranchFresh` is set only on success. The router passes the struct through unchanged.",
+      "visible_effect": "Starts within 10 minutes of a successful fetch begin on the local base ref with no fetch wait. The base may lag the remote by up to the time since the last fetch, until the background fetch lands.",
+      "failure_mode": "A failed background fetch is logged as a warning. The 30s `fetchedAt` was already stamped at attempt time, and the fresh stamp is not updated, so the next start inside the window repeats the background fetch.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change stops repeat ls-remote and fetch on every spawn. It reads the cached remote HEAD within a 10 minute window, runs the live lookup and fetch in the background, and skips the manager's second fetch when resolution already fetched. The logic traces correctly against the resolver, and production path handling is consistent. I found one environment-dependent test, `TestWorktreeRefsReuseTheRefreshLookup`, which mixes a symlinked and a resolved repo path and will likely fail on macOS. The other findings are two comments and a port doc that overstate the bound on lookups and wait time, and a background goroutine that nothing cancels on shutdown. I only read the code; nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 517,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 18,
+      "costUsd": 0.4005511
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.4005511,
+    "usage": {
+      "input": 20,
+      "output": 15437,
+      "cacheRead": 567711,
+      "cacheWrite": 75748
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 18,
+    "durationMs": 126622,
+    "stop": "complete",
+    "notices": []
+  }
+}

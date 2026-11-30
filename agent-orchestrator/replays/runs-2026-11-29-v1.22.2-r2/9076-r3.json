@@ -1,0 +1,121 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r3` of ao-replay-9076-r3 against 9fadf374fc63d8b5808759cdfdb6bd249ed8bc24 (merge-base 9fadf37)",
+    "repository": {
+      "name": "ao-replay-9076-r3"
+    },
+    "base": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+    },
+    "head": {
+      "sha": "371e04dd49ec134916e80218e21ab431d7ac5060",
+      "ref": "ao-replay/9076-r3"
+    },
+    "title": "ao-replay/9076-r3",
+    "description": "fix(devices): record the boot a helper was made for, read before it",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/toolchain_test.go",
+      "line": 984,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "TestHubStartRecordsEverySimulatorsBoot no longer runs the hub-start path",
+      "body": "The test used to call `recordBoots`, which was the code EnsureReady ran. It now calls `currentBoots` and then `storeBootsLocked` itself. It therefore checks only that the two helpers compose. It does not check the change this PR makes in `EnsureReady` (provider.go:241-257), which is to read the boots before `startHub` and store them under `p.mu` once the hub is set. If someone moved the `currentBoots` call back after `startHub`, the test would still pass. The `TestHubStartRecordsEverySimulatorsBoot` name and its comment (\"A hub's helpers belong to the boots its simulators were on when it started\") now promise more than the test checks. Consider an `EnsureReady` test with a fake `p.run` and a fake `startHub` that changes the boot while it runs. It should assert that the recorded boot is the one read before the start. If that is too heavy, rename the test and narrow its comment.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Provider.Boot records the boot read before the fresh stream helper was made, instead of re-reading simctl after Boot finishes",
+      "location": "backend/internal/adapters/device/local/provider.go:1010-1044",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:963-989",
+        "backend/internal/adapters/device/local/provider.go:1010-1044",
+        "backend/internal/adapters/device/local/provider.go:1097-1119",
+        "backend/internal/adapters/device/local/provider.go:695-735",
+        "backend/internal/adapters/device/local/toolchain_test.go:1077-1111"
+      ],
+      "equivalent_path": "The old `recordBoots(recordCtx, device.ID)` ran after `restoreQuality`, with its own 15s context. It stored the boot simctl reported at that moment, so a reboot during the stream wait was taken as the helper's boot. The new code reads before the grid start and stores after.",
+      "before_after": "Before: it read simctl after awaitLiveStream and restoreQuality and stored that value. After: it reads once after the hub boot call and before `/vendor/serve-sim/grid/api/start`. It stores that value under p.mu after restoreQuality, and the deferred cleanup then clears `ownBoots` (provider.go:968-974). NoteBooted calls made during Boot only overwrite `bootIDs` while the `ownBoots` mark is set (provider.go:1105-1110). The final store then replaces them with the helper's boot, so a later look sees a mismatch and replaces the hub.",
+      "visible_effect": "A simulator rebooted outside AO while Boot is finishing now triggers one hub replacement on the next device-service look. Viewers reconnect and touch input is restored. Before, that reboot was silently taken as the helper's boot and touch input stayed dead.",
+      "failure_mode": "If simctl fails or `currentBoots` returns nil or an empty boot, `helperBoot` is \"\" and nothing is stored. This is the same as the old failure path. A reboot between the read and the helper's creation records an older boot and costs at most one extra hub restart, which the code comments state. If the grid start fails, Boot returns before the store, as it did before. A read that precedes a successful grid start cannot stay stale beyond that.",
+      "evidence_checked": true
+    },
+    {
+      "action": "EnsureReady reads simulator boots synchronously before startHub and stores them under p.mu after the hub is installed. This replaces a background goroutine that recorded them after the hub was installed.",
+      "location": "backend/internal/adapters/device/local/provider.go:238-257",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:200-271",
+        "backend/internal/adapters/device/local/provider.go:1121-1146"
+      ],
+      "equivalent_path": "The old goroutine ran `recordBoots` on `p.life` with a 30s timeout once `p.hub` was set. Boot's own path uses the same read-before and store-after pattern.",
+      "before_after": "Before: the boots were read after the hub was up and stored from a goroutine, so a reboot during hub start could be recorded as the helpers' boot. After: the read happens before `startHub` and the store happens in the same critical section that sets `p.hub` (provider.go:249-257). A reboot during hub start reads as a change. A closed provider returns before the store.",
+      "visible_effect": "The `simctl list` call now adds latency to EnsureReady on the caller's path, before the hub starts. It is bounded by ctx and is small next to the hub start. On non-darwin, `unlistedSimulators` returns nil at once (provider.go:696-698). When replacement hubs start, `storeBootsLocked` can overwrite a newer boot recorded by NoteBooted with the older pre-start one. This costs at most one extra hub restart.",
+      "failure_mode": "If simctl fails, `currentBoots` returns nil and nothing is recorded. That was silent before as well.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change reads each simulator's boot before the hub or helper is made, and records that value afterwards. It does this in both `EnsureReady` and `Boot`, and the ordering and locking hold up when I trace them. `NoteBooted` still tolerates the mark during `Boot`, and the final store overwrites whatever `NoteBooted` recorded mid-boot, so a reboot during `Boot`'s tail is caught. The new test checks that scenario. The only remark is on tests: `TestHubStartRecordsEverySimulatorsBoot` no longer goes through `EnsureReady`, so it cannot catch a regression in the read-before-start ordering. I have no blockers or fixes.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 106,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 10,
+      "costUsd": 0.1578739
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+  },
+  "execution": {
+    "costUsdEstimate": 0.1578739,
+    "usage": {
+      "input": 8,
+      "output": 6014,
+      "cacheRead": 89404,
+      "cacheWrite": 35511
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 10,
+    "durationMs": 48409,
+    "stop": "complete",
+    "notices": []
+  }
+}

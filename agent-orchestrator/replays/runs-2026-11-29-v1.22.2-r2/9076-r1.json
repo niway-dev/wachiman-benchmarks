@@ -1,0 +1,147 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r1` of ao-replay-9076-r1 against f10c84ce6b2c3ed2b0e49913f58998063a6a600e (merge-base f10c84c)",
+    "repository": {
+      "name": "ao-replay-9076-r1"
+    },
+    "base": {
+      "sha": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e",
+      "ref": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e"
+    },
+    "head": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "ao-replay/9076-r1"
+    },
+    "title": "ao-replay/9076-r1",
+    "description": "fix(devices): restart the device hub when a simulator boots outside AO\nfix(devices): catch outside reboots nobody was watching",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/ports/device.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/ports/device.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1148,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Hub replacement can kill an unrelated Boot that is in flight",
+      "body": "restartHub cancels the shared hub as soon as NoteBooted sees an outside boot of any leased simulator. It does not check whether `ownBoots` has an entry for another device, i.e. a `Boot` that is mid-request to the hub. That `Boot` then fails on its next `hubJSON` call (`/api/devices/boot`, `grid/api/start`). With `startedHere` true, a failure at the grid start also makes it shut the simulator down (provider.go:1022-1029). The hub comes back through `EnsureReady`, but the second session's `ao device open` has already failed. Consider deferring the replacement while `len(p.ownBoots) > 0`, or retrying the NoteBooted check once `Boot` finishes. The `bootIDs` update at line 1102 means the outside boot is otherwise never looked at again.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/toolchain_test.go",
+      "line": 974,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Hub-start recording test never goes through EnsureReady",
+      "body": "`TestHubStartRecordsEverySimulatorsBoot` calls `p.recordBoots` directly, so the goroutine that `EnsureReady` launches at provider.go:254-258 has no test. Removing that goroutine would leave every test green, and the no-one-was-watching case it exists for (a lease restored after a daemon restart) would silently stop being caught. The name claims hub-start behaviour that the test does not exercise.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1037,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "A Boot that errors after simctl booted leaves a stale recorded boot",
+      "body": "`recordBoots` runs only on the success path (line 1035). If the hub's boot request times out or errors after the simulator actually booted, `Boot` returns an error and clears the mark. `bootIDs` still holds the previous boot unless a `NoteBooted` happened during the call. The next look then sees a changed `lastUsedAt` with no mark and restarts the hub, although the helper was reset by `resetSimulatorHelper`. This is harmless but disruptive for other viewers. It would be better to record the boot in the deferred cleanup as well.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "LiveLease tells the provider which boot a running leased device is on (NoteBooted); an outside boot triggers a hub replacement",
+      "location": "backend/internal/devices/service.go:905",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:901-908",
+        "backend/internal/adapters/device/local/provider.go:1093-1115",
+        "backend/internal/adapters/device/local/provider.go:1148-1180",
+        "backend/internal/adapters/device/local/provider.go:955-1042",
+        "backend/internal/adapters/device/local/provider.go:528-568"
+      ],
+      "equivalent_path": "Provider.Boot's resetSimulatorHelper (provider.go:1188) refreshes the stream helper for boots AO starts; the new path covers boots AO did not start by restarting the hub.",
+      "before_after": "Before: LiveLease only copied Booted from the cached list. After: it also calls NoteBooted(listed) for a booted device when the provider implements DeviceBootWatcher. NoteBooted records the boot id, and if it changed with no expected-boot mark it starts restartHub on a goroutine, guarded by replacingHub. Boot sets the mark through expectBoot and clears it in a defer, and records the boot it made via recordBoots.",
+      "visible_effect": "After an outside simulator reboot, viewers see the stream drop and reconnect within about 3-6 s, and touch input works again. Without the replacement, video returned but touches went nowhere.",
+      "failure_mode": "restartHub is bounded: 5 s waiting for the old hub to exit, then EnsureReady under a 2 min context, and replacingHub is cleared in a defer. If EnsureReady fails, it logs a warning and starts reviveHub, which retries with backoff. The failure is only logged, but the old streams are gone until the new hub is up. A Boot of another device in flight during the replacement fails (see finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "recordBoots goroutine started on every hub start (EnsureReady), 30 s timeout on p.life",
+      "location": "backend/internal/adapters/device/local/provider.go:254",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:245-258",
+        "backend/internal/adapters/device/local/provider.go:1121-1144"
+      ],
+      "equivalent_path": "retune goroutine at provider.go:269, which restores stream settings after the same hub start.",
+      "before_after": "Like retune, it runs after EnsureReady releases p.mu, because recordBoots takes p.mu itself. It is bounded by a 30 s context derived from p.life, so Close cancels it. On error or an empty simctl result it returns silently, so the boot ids stay unrecorded until the first NoteBooted for that device.",
+      "visible_effect": "None directly. It decides whether the first outside reboot after a hub (re)start is detected.",
+      "failure_mode": "If simctl fails or times out, an outside reboot before the first NoteBooted for that simulator is missed (the first sighting only records). It is silent, apart from touch input being dead until the hub restarts.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change records each simulator's boot (simctl lastUsedAt) and restarts the device hub when a leased, running simulator turns up on a boot AO did not start. I found no blocking defect. The restart is bounded (5 s wait for the old hub, then 2 min for EnsureReady), clears replacingHub in a defer, and falls back to reviveHub on failure. Three points are worth the author's attention: a hub replacement can break a Boot of another device that is in flight; a Boot that errors after simctl booted leaves a stale recorded boot; and the hub-start test calls recordBoots directly instead of going through EnsureReady. The other new tests assert what their names say. The main open question is whether lastUsedAt changes only on a boot.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 467,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 15,
+      "costUsd": 0.3270942
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3270942,
+    "usage": {
+      "input": 18,
+      "output": 14455,
+      "cacheRead": 381832,
+      "cacheWrite": 57730
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 15,
+    "durationMs": 116138,
+    "stop": "complete",
+    "notices": []
+  }
+}

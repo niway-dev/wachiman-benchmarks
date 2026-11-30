@@ -1,0 +1,125 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8720-r2` of ao-replay-8720-r2 against 06f399b87ed0bd9bfb0d68708c3dc8b882516316 (merge-base 06f399b)",
+    "repository": {
+      "name": "ao-replay-8720-r2"
+    },
+    "base": {
+      "sha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316",
+      "ref": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+    },
+    "head": {
+      "sha": "34b9a0d0e89d7fbae444d6aae6e8cd6ece8feda9",
+      "ref": "ao-replay/8720-r2"
+    },
+    "title": "ao-replay/8720-r2",
+    "description": "fix(spawn): share one deadline across base resolution and fetch",
+    "author": "ronish"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/session_manager/manager_test.go",
+      "line": 6122,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "New shared-budget test cannot tell a shared deadline from a per-repo one",
+      "body": "The test sets a 25ms budget and checks `elapsed > 250ms` across 4 repositories. If each repository got its own 25ms deadline instead of the shared `fetchCtx`, the total would be about 100ms and the test would still pass. A bug that reintroduces N× latency, which is what the test name claims to guard, would therefore not fail it. `TestRefreshDefaultBranchesUsesOneOverallFetchBudget` (line 6042) uses the same 10× margin, but its 6 calls at 25ms give 150ms, which also fits under the limit. To make it discriminating, use more repositories or a longer per-call wait than the threshold allows. Alternatively, have `resolveRemoteFunc` record the `remoteCtx` deadline and assert that all four calls saw the same one.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/workspace/router/router.go",
+      "line": 63,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Router ResolveDefaultBranchWithin delegation and fallback are untested",
+      "body": "The new method has two branches: it delegates when the git adapter implements `WorkspaceDefaultBranchBudgetedResolver`, and otherwise it falls back to `ResolveDefaultBranch`. The only recording fake in `router_test.go` (line 39) implements just `ResolveDefaultBranch`, so only the fallback could be exercised, and no test covers either branch. If the router's assertion silently stopped matching, the manager would drop to the per-call 5s budget without any failure.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "refreshDefaultBranchesBestEffort now passes one shared deadline (fetchCtx, m.defaultBranchRefreshTimeout = 5s) into each repository's ResolveDefaultBranchWithin, as well as to the fetches",
+      "location": "backend/internal/session_manager/manager.go:2235",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2235-2250",
+        "backend/internal/session_manager/manager.go:2287",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:192-207",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2058-2077",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2124-2128",
+        "backend/internal/gitdefault/resolver.go:139-194",
+        "backend/internal/adapters/workspace/router/router.go:63-68"
+      ],
+      "equivalent_path": "Before the change, gitworktree.ResolveDefaultBranch created its own defaultBranchResolutionBudget (5s) per repository (workspace.go:193), and the fetch loop used a separate 5s fetchCtx (manager.go:2287).",
+      "before_after": "Before: the remote work of resolving N repositories could take up to N×5s, then up to 5s more for the fetches. After: resolution's remote lookups and the fetches all stop at one 5s deadline. Local Git reads (selectRemote, Inspect, validateBranch) run on the caller's ctx and are not bounded by it. Resolver.Resolve falls back to the cached HEAD when remoteCtx has expired (gitdefault/resolver.go:151-180). A repository with no cached HEAD returns an error, which the manager logs before continuing with the adapter fallback (manager.go:2252). Resolution that consumes the budget leaves no time for the later fetches, which is intended per the new comment. The router delegates with a type-assertion fallback to the old per-call budget (router.go:63-68).",
+      "visible_effect": "Spawn start latency is bounded to about 5s of network wait for a workspace with several repositories, instead of growing with the repository count. When the deadline hits, later repositories start from their local refs with no user-visible error, only a Warn log.",
+      "failure_mode": "If the adapter does not implement the budgeted interface, the manager silently reverts to the unshared per-repo 5s budget. For an expired deadline, recordLiveDefault (workspace.go:2072) still marks a repository as live-looked-up. That is harmless, because Resolve is only reached when Inspect has no cached HEAD, and the next call retries with a fresh budget. The remaining waits are the separate 5s budget in resolveWorktreeRefsWithBudget (workspace.go:2124-2128) at worktree creation, and the background lookups, which have their own contexts.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The production change is correct. One 5s deadline now covers remote resolution and fetch across all repositories of a workspace project. `gitdefault.Resolve` degrades to cached refs when that deadline expires, and local reads stay on the caller's ctx. The main problem is the new manager test: it cannot fail if each repository got its own deadline, because 4×25ms stays under its 250ms threshold. The router's new delegation and fallback have no test coverage either. I found no risk facts or open questions.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 87,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 11,
+      "costUsd": 0.1848905
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+  },
+  "execution": {
+    "costUsdEstimate": 0.1848905,
+    "usage": {
+      "input": 14,
+      "output": 6152,
+      "cacheRead": 212625,
+      "cacheWrite": 40832
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 11,
+    "durationMs": 57057,
+    "stop": "complete",
+    "notices": []
+  }
+}

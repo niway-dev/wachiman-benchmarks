@@ -1,0 +1,165 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9055-r1` of ao-replay-9055-r1 against 16ae7588fe8c5a9b67e995296cde180b079da91c (merge-base 16ae758)",
+    "repository": {
+      "name": "ao-replay-9055-r1"
+    },
+    "base": {
+      "sha": "16ae7588fe8c5a9b67e995296cde180b079da91c",
+      "ref": "16ae7588fe8c5a9b67e995296cde180b079da91c"
+    },
+    "head": {
+      "sha": "fb22a438eafe7cc3e1dba99681e052223caacee3",
+      "ref": "ao-replay/9055-r1"
+    },
+    "title": "ao-replay/9055-r1",
+    "description": "fix(chat): take files while an archived chat restores",
+    "author": "Dhruv Sharma"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx",
+      "frontend/src/renderer/components/chat/ChatComposer.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.test.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.test.tsx",
+      "frontend/src/renderer/hooks/useConversation.ts"
+    ],
+    "reviewed": [
+      "frontend/src/renderer/components/chat/ChatComposer.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.ts",
+      "frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.test.tsx",
+      "frontend/src/renderer/hooks/useConversation.test.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "frontend/src/renderer/hooks/useConversation.ts",
+      "line": 1261,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Restore finally block deletes the shared map entry unconditionally",
+      "body": "`restoresInFlight` is a module-level map keyed by `host:session`, and the `finally` at line 1262 deletes the key without checking that the stored promise is still this call's `restore`. The `resume` mutation is not deduplicated. `resumeAgent` (line 1764) and `chooseStartSettings` (line 1779) call `resume.mutateAsync()` independently of `send`, and `send` only claims a per-message dispatch. If a manual resume overlaps a send's restore on a terminated session, the second `set` replaces the first entry and the first call's `finally` then deletes it. A `useStageAttachments` call that starts after that point no longer waits for the second restore and POSTs to a worktree that is not back yet. Delete only when `restoresInFlight.get(key) === restore`. I did not confirm that `useRestoreSession` fails to deduplicate on its own.",
+      "anchor": "diff"
+    },
+    {
+      "path": "frontend/src/renderer/hooks/useConversation.ts",
+      "line": 2438,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Staging waits on the restore without honouring the abort signal",
+      "body": "The new `await restoresInFlight.get(...)` at line 2438 ignores `signal`. `useFileAttachments` aborts it when the person removes the pending file (the `cancelPending` path, which uses the same `signal` that `toWireAttachments` receives). The restore can take a while, so a file removed during it is still POSTed to `/attachments` once the restore finishes. `processFiles` then drops the result (`signal.aborted` / `cancelled`), so a removed file is staged into the worktree anyway. Check `signal?.aborted` after the await and throw an AbortError, or race the wait against the signal.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Stage a file while an archived chat's restore (run by its first message) is in flight",
+      "location": "frontend/src/renderer/hooks/useConversation.ts:2438",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/hooks/useConversation.ts:1243-1263",
+        "frontend/src/renderer/hooks/useConversation.ts:1706-1713",
+        "frontend/src/renderer/hooks/useConversation.ts:2431-2449",
+        "frontend/src/renderer/components/chat/SessionChatSurface.tsx:955",
+        "frontend/src/renderer/hooks/useFileAttachments.ts:564-583",
+        "frontend/src/renderer/types/workspace.ts:482-484"
+      ],
+      "equivalent_path": "Cloud chat restore-then-send in CloudSessionChatSurface.tsx:2673 and the existing send path in useConversation.ts:1700-1713, which waits for the restore before sending",
+      "before_after": "Before: onStageAttachments was undefined for an archived session until the session query showed it active, so attach was blocked during the restore. After: SessionChatSurface.tsx:955 enables staging while commands.resumingAgent is true. useStageAttachments awaits the in-flight restore promise from restoresInFlight, set at line 1258 and cleared at 1262, before POSTing to /attachments. The send itself still waits on resume.mutateAsync at line 1706, so message ordering is unchanged.",
+      "visible_effect": "The attach controls stay usable during the restore. A failed restore rejects the staging with the restore error, and the composer reports the file as not attached (`Files couldn’t be saved. Nothing was attached.`). The send fails with SESSION_RESTORE_FAILED and the draft is returned. Once resumingAgent clears, onStageAttachments goes back to undefined while the session is still archived.",
+      "failure_mode": "A restore failure rejects the staging and nothing is POSTed (covered by the new test at useConversation.test.tsx:1743). Failures are visible: the file is not attached and the send error shows. Remaining gaps: overlapping restores clear the map entry early (finding at line 1261), and removing the file while it waits is ignored (finding at line 2438).",
+      "evidence_checked": true
+    },
+    {
+      "action": "restoresInFlight map: read by stage calls, written by the restore in the resume mutation (two overlapping callers for one key)",
+      "location": "frontend/src/renderer/hooks/useConversation.ts:1258",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/hooks/useConversation.ts:1250-1263",
+        "frontend/src/renderer/hooks/useConversation.ts:1764",
+        "frontend/src/renderer/hooks/useConversation.ts:1779",
+        "frontend/src/renderer/hooks/useConversation.ts:2437-2438"
+      ],
+      "equivalent_path": "chooseSettings queue in useConversation.ts:1320-1350, a serialized tail that all writers go through",
+      "before_after": "The map has no per-key queue. Each restore overwrites the entry and removes it unconditionally in `finally`. A stager reads it once, after toWireAttachments. A single restore is covered correctly. Two overlapping restores on one key leave the second unwatched once the first finishes. A stager that starts before the restore sets the entry (a narrow window between the mutation going pending and mutationFn running) also skips the wait.",
+      "visible_effect": "In the overlap case, staging can hit the daemon before the worktree is restored and fail with a visible attach error.",
+      "failure_mode": "The attach fails visibly and the user can retry. No data is lost.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Accept new files while an optimistic send is in flight, and keep them when that send lands",
+      "location": "frontend/src/renderer/components/chat/ChatComposer.tsx:956",
+      "status": "open",
+      "evidence": [
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:697",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:929-932",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:1174-1182",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:2444-2446",
+        "frontend/src/renderer/hooks/useFileAttachments.ts:673-687",
+        "frontend/src/renderer/lib/chat-drafts.ts:1647-1696"
+      ],
+      "equivalent_path": "Existing optimisticSend handling of text (ChatComposer.tsx:697, 1580) and applyAcceptedDraftResult (1147-1186)",
+      "before_after": "Before: any draftMutationPending or submitInFlight blocked paste, drop, picker and the Add menu. After: acceptsFiles() and attachBlocked at lines 956 and 2444-2446 let files through while optimisticSend is true. stripAttachments hides the files already sent by id (929-932). applyAcceptedDraftResult no longer calls fileAttachments.clear() while a file is preparing (1174), because clear() bumps generationRef and would make processFiles drop the in-flight file (useFileAttachments.ts:673-687, 431, 493). persistAttachments skips already-sent ids (732-734).",
+      "visible_effect": "The user can attach during a send, and the new file survives the send landing and is sent with the next message (test at ChatComposer.optimistic.test.tsx:108-133).",
+      "failure_mode": "If the send fails, the unsent draft is restored. I did not trace how the new file merges with the restored attachments.",
+      "open_question": "When an optimistic send fails and the unsent draft is restored (restoredAttachments, ChatComposer.tsx:711-722), do the first message's attachments merge with a file staged during that send, or does one replace the other?",
+      "candidates": [
+        "frontend/src/renderer/components/chat/ChatComposer.tsx",
+        "frontend/src/renderer/lib/chat-drafts.ts"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change lets a user attach files while an archived chat restores and while an optimistic send is in flight. Staging waits on the restore through a module-level `restoresInFlight` map. I found nothing that blocks merging, only two minor hardening points in `useConversation.ts`. The `finally` at line 1262 deletes the map entry even when another restore has replaced it. The wait at line 2438 ignores the abort signal, so a file the user removed meanwhile is still staged. I traced the optimistic-send file handling only partway. I did not trace how a file staged during a send that then fails merges with the restored unsent draft, so that contract entry is open. I did not run any tests.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 153,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 21,
+      "costUsd": 0.34192659999999997
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "16ae7588fe8c5a9b67e995296cde180b079da91c"
+  },
+  "execution": {
+    "costUsdEstimate": 0.34192659999999997,
+    "usage": {
+      "input": 26,
+      "output": 12571,
+      "cacheRead": 573121,
+      "cacheWrite": 63541
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 21,
+    "durationMs": 112016,
+    "stop": "complete",
+    "notices": []
+  }
+}
