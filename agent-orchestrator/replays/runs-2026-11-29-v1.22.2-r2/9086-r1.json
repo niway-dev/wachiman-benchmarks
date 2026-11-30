@@ -1,0 +1,139 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9086-r1` of ao-replay-9086-r1 against 707eeff96e6640f0c8a3f4f40e495b1a6c894ec4 (merge-base 707eeff)",
+    "repository": {
+      "name": "ao-replay-9086-r1"
+    },
+    "base": {
+      "sha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4",
+      "ref": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+    },
+    "head": {
+      "sha": "a4542d6c630184148510fd43d2a3a83eb7d32b87",
+      "ref": "ao-replay/9086-r1"
+    },
+    "title": "ao-replay/9086-r1",
+    "description": "fix(devices): power off a simulator AO started once its session ends",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "reviewed": [
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 349,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "retireParked can power off a parked simulator the user restarted themselves",
+      "body": "`forgetStoppedLocked` (line 791) drops AO's claim on an owned device the listing shows as off. Its comment gives the reason: a simulator the user boots later must not read as AO's and get powered off. It only runs inside `Open` (line 676). `retireParked` has no matching check. It takes `running` from the current listing (lines 342-345) and shuts the device down if it is booted. Sequence: AO boots A for s-1, `ao device close` parks A under s-1, the user shuts A down and boots it for their own work, no session calls `Open` in between, then s-1 ends. The reaper finds A running and powers off the user's simulator. The window is the time between the close and the session end, which can be long, and a daemon restart does not shorten it because `parked` is persisted. A cheap guard is to remember in `parked` that the device was seen running, or to run the same off-means-forget check from the reaper pass before it trusts `Booted`. The cost of skipping this is that `retireParked` and `forgetStoppedLocked` disagree about who owns a device.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/service_test.go",
+      "line": 1585,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "No test for a parked device the user restarted while no session opens a device",
+      "body": "`TestAStoppedDeviceIsNoLongerAOs` covers the case where a later `Open` runs `forgetStoppedLocked`, so the claim is dropped while A is off. No test covers the reaper-only path: A is parked, goes off and comes back on outside AO, and the session ends with no `Open` in between. That path currently powers off the user's device (see the finding on `service.go:349`). Add a test for it alongside the fix.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Reaper pass now powers off parked devices (retireParked) after pruneEnded",
+      "location": "backend/internal/devices/service.go:295",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:282-300",
+        "backend/internal/devices/service.go:306-385",
+        "backend/internal/devices/service.go:223-257",
+        "backend/internal/devices/service.go:389-395",
+        "backend/internal/adapters/device/local/provider.go:1057-1064"
+      ],
+      "equivalent_path": "`Close(..., shutdown=true)` shuts a device down in `finishRelease` (service.go:236-239). Before this change `pruneEnded` released the lease and left the device running.",
+      "before_after": "Before: an ended session's lease was freed and the device kept running. After: `finishRelease` parks an owned device under the session (service.go:247-251). The reaper then checks that the session is gone and that the device is idle, lists the devices, marks `releasing` and calls `Provider.Shutdown` outside `s.mu` (service.go:322-367). A failed shutdown puts the device back into `owned` and `parked` for the next pass (service.go:370-377).",
+      "visible_effect": "A simulator or emulator AO booted is powered off within about one reaper tick (30s) of its session ending, unless another session took it. One that was already running stays on. The `device.md` text matches this behaviour.",
+      "failure_mode": "List failure, shutdown failure, setup not ready or a lookup error all leave the device parked and retried on the next tick. The pass is bounded as a whole by `retireTimeout` (2 min). That context covers the session lookups, the List and every Shutdown, and the real provider's Shutdown goes through `hubJSON(ctx, ...)` (adapters/device/local/provider.go:1057-1060). A hung hub therefore stalls the single reaper goroutine, and with it the next `pruneEnded` tick, for up to 2 min. `Status` and `Open` call `pruneEnded` themselves, so user-facing calls do not wait. The remaining gap is that the reaper cannot tell whether a device the user restarted is still AO's (see the finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "parked state is persisted in leases.json and reloaded in loadLeases",
+      "location": "backend/internal/devices/leasestore.go:89",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/leasestore.go:36-49",
+        "backend/internal/devices/leasestore.go:63-97",
+        "backend/internal/devices/leasestore.go:100-123",
+        "backend/internal/devices/service.go:310-314"
+      ],
+      "equivalent_path": "The `owned` set is persisted in the same file and reloaded at leasestore.go:86-88.",
+      "before_after": "Before: only leases and owned were stored. After: `parked` is saved at leasestore.go:117-119 and loaded at lines 89-95. Entries are dropped unless the session ID and device ID are non-empty and the device is in `owned`. Old files with no `parked` field load as empty, and a corrupt file gives empty maps (covered by `TestUnreadableLeaseRecordStartsEmpty`).",
+      "visible_effect": "A device parked before a daemon restart is still powered off when its session ends afterwards (`TestParkedDevicesSurviveADaemonRestart`).",
+      "failure_mode": "A failed write is logged and ignored, as for the existing fields, so the worst case is the old behaviour of leaving the device running. The daemon takes no action on parked entries until setup reaches `SetupReady`.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change is mostly sound: parking in `finishRelease`, the idle re-checks under `s.mu`, rollback on a failed shutdown, `releasing` guarding the shutdown window, and persistence in `leases.json` all hold up on a read-through. I found one real gap. `retireParked` trusts the current `Booted` flag, while `forgetStoppedLocked` is the only place that drops AO's claim on a device that has since stopped, and it runs only inside `Open`. A parked simulator the user shuts down and reboots themselves can therefore be powered off when its session ends. I also saw no test for that path. I did not run or build anything.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 577,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 12,
+      "costUsd": 0.36030319999999993
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+  },
+  "execution": {
+    "costUsdEstimate": 0.36030319999999993,
+    "usage": {
+      "input": 16,
+      "output": 12056,
+      "cacheRead": 445587,
+      "cacheWrite": 78061
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 12,
+    "durationMs": 110783,
+    "stop": "complete",
+    "notices": []
+  }
+}

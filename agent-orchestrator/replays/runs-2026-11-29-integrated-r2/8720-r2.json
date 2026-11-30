@@ -1,0 +1,127 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8720-r2` of ao-replay-8720-r2 against 06f399b87ed0bd9bfb0d68708c3dc8b882516316 (merge-base 06f399b)",
+    "repository": {
+      "name": "ao-replay-8720-r2"
+    },
+    "base": {
+      "sha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316",
+      "ref": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+    },
+    "head": {
+      "sha": "34b9a0d0e89d7fbae444d6aae6e8cd6ece8feda9",
+      "ref": "ao-replay/8720-r2"
+    },
+    "title": "ao-replay/8720-r2",
+    "description": "fix(spawn): share one deadline across base resolution and fetch",
+    "author": "ronish"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/session_manager/manager_test.go",
+      "line": 6122,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Shared-budget test also passes with a separate budget per repository",
+      "body": "The test sets a 25ms refresh timeout and has four repositories whose live lookup blocks until its `remoteCtx` is done. It only asserts that the total is under 250ms. If each repository got its own 25ms budget, which is the bug being fixed, the four sequential waits would total about 100ms and the test would still pass. The 250ms bound is 10x the shared budget and 2.5x the per-repo worst case, so the assertion cannot tell the two apart.\n\nThe test also passes if the manager skips `ResolveDefaultBranchWithin` entirely. In that case `resolveRemoteFunc` is never called, because the fake's plain `ResolveDefaultBranch` (manager_test.go:1303) ignores it. Reverting the manager change would therefore not fail it.\n\nMake the check discriminate. For example, record the `remoteCtx.Deadline()` seen on each call in `resolveRemoteFunc` and assert that all four are equal and that all four calls happened. Alternatively, tighten the bound to about 2x the budget (e.g. 60ms) and assert the call count.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Default-branch resolution for each repo now runs under the shared fetchCtx deadline (m.defaultBranchRefreshTimeout) via ResolveDefaultBranchWithin, instead of a separate 5s budget per repo",
+      "location": "backend/internal/session_manager/manager.go:2235",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2235-2250",
+        "backend/internal/gitdefault/resolver.go:139-180",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:192-207",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2058-2077",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2124-2128"
+      ],
+      "equivalent_path": "Before this change, gitworktree ResolveDefaultBranch created its own defaultBranchResolutionBudget (5s) per call, so N repos could wait N*5s before the shared fetch deadline began. Create paths still use resolveWorktreeRefsWithBudget with their own budget (workspace.go:2124).",
+      "before_after": "Before: the resolution loop waited up to 5s per repository, and the shared 5s fetchCtx started only after all of them. After: fetchCtx is created before the loop and bounds the live HEAD lookup and fetch inside gitdefault.Resolve (resolver.go:151,157) for all repos. Total worst case is about 5s for resolution plus fetch together. Local git reads still use the caller's ctx, so they continue after the deadline. Once the deadline expires, later repos with no cached HEAD fail resolution immediately and are logged. They are then skipped for the fetch and left out of baseRefs, and Create re-resolves them under its own budget.",
+      "visible_effect": "Spawn latency is bounded by one refresh timeout rather than scaling with the number of child repos. Repos that miss the deadline fall back to the adapter's own resolution at worktree creation.",
+      "failure_mode": "Resolution errors are logged as warnings and the repo is skipped. A slow repo can use up the budget the later repos need, so their fetch is skipped. This is best-effort by design and is not user-visible.",
+      "evidence_checked": true
+    },
+    {
+      "action": "The router adds ResolveDefaultBranchWithin and delegates it to the git adapter, falling back to ResolveDefaultBranch when the adapter lacks it",
+      "location": "backend/internal/adapters/workspace/router/router.go:63",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/workspace/router/router.go:58-68",
+        "backend/internal/ports/outbound.go:448-454"
+      ],
+      "equivalent_path": "router.ResolveDefaultBranch (router.go:58) delegates straight to w.git.ResolveDefaultBranch.",
+      "before_after": "The new method forwards both contexts unchanged. The fallback calls the adapter's own method, which applies its own budget, so behaviour matches the old path.",
+      "visible_effect": "None directly. The manager's type assertion on the router now succeeds, so the shared deadline applies to production.",
+      "failure_mode": "None found. A nil w.git would panic exactly as the sibling methods do.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The production change is sound. One shared deadline now covers resolution and fetch, and the router and git adapter forward it correctly. The new test `TestRefreshDefaultBranchesSharesOneBudgetAcrossResolution` is too loose, though. With a 25ms budget and four repos, its 250ms bound still passes if each repo gets its own 25ms budget, which is about 100ms in total. It also passes if the manager never calls `ResolveDefaultBranchWithin`. It should compare the deadlines seen per call or use a tighter bound. I read all five files and found nothing else.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 87,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 10,
+      "costUsd": 0.1682493
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+  },
+  "execution": {
+    "costUsdEstimate": 0.1682493,
+    "usage": {
+      "input": 10,
+      "output": 5197,
+      "cacheRead": 146193,
+      "cacheWrite": 40656
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 10,
+    "durationMs": 44930,
+    "stop": "complete",
+    "notices": []
+  }
+}

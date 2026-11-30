@@ -1,0 +1,125 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8720-r2` of ao-replay-8720-r2 against 06f399b87ed0bd9bfb0d68708c3dc8b882516316 (merge-base 06f399b)",
+    "repository": {
+      "name": "ao-replay-8720-r2"
+    },
+    "base": {
+      "sha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316",
+      "ref": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+    },
+    "head": {
+      "sha": "34b9a0d0e89d7fbae444d6aae6e8cd6ece8feda9",
+      "ref": "ao-replay/8720-r2"
+    },
+    "title": "ao-replay/8720-r2",
+    "description": "fix(spawn): share one deadline across base resolution and fetch",
+    "author": "ronish"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/session_manager/manager_test.go",
+      "line": 6122,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "New test cannot tell a shared budget from a per-repository budget",
+      "body": "The test uses a 25ms budget and four repositories, and fails only if elapsed exceeds 250ms. If each repository had its own 25ms budget (the behaviour the change removes), the total would be about 4×25ms = 100ms, which still passes. The assertion therefore does not guard the shared-deadline property in its name. Make the bound tighter than the per-repo sum, for example by raising the repo count or the budget until N×budget is clearly above the threshold, or assert on the deadline the fake receives (every call sees the same `remoteCtx` deadline). Compare `TestRefreshDefaultBranchesUsesOneOverallFetchBudget` at line 6025: it has 6 fetches at 25ms (150ms) against the same 250ms threshold, so it has the same weakness.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/session_manager/manager.go",
+      "line": 2235,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Resolution now spends the budget the fetch loop depends on",
+      "body": "`fetchCtx` is created before resolution and is now both the resolution's `remoteCtx` and the fetch loop's context (line 2287). Before, resolution had its own per-repo budget in the adapter, and the fetches then got a fresh `defaultBranchRefreshTimeout`. Now a repository whose automatic default has no cached HEAD can wait up to the full 5s on its live lookup (`gitdefault.Resolver.Resolve` runs `ls-remote` and the fetch under `remoteCtx`, resolver.go:151-157). The fetch loop then starts with an expired context, so every `FetchDefaultBranch` for the root and for the children whose refs came from cache fails immediately and is logged as a refresh failure. The spawn then continues on stale local refs. The spawn finishes within 5s as intended, but an offline or slow remote now also suppresses the refreshes that would have run under the old code. If that is acceptable, say so in the comment. Otherwise give resolution and fetch separate deadlines, or a combined one with a reserved share for the fetches.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "refreshDefaultBranchesBestEffort now bounds resolution and fetch with one shared deadline and passes it to the adapter as remoteCtx",
+      "location": "backend/internal/session_manager/manager.go:2235",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2235-2242",
+        "backend/internal/session_manager/manager.go:2249-2264",
+        "backend/internal/session_manager/manager.go:2287",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:192-207",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2058-2077",
+        "backend/internal/gitdefault/resolver.go:139-194",
+        "backend/internal/adapters/workspace/router/router.go:63-68"
+      ],
+      "equivalent_path": "gitworktree.Workspace.ResolveDefaultBranch, which created its own defaultBranchResolutionBudget (5s) per repository, followed by a separate fetchCtx of defaultBranchRefreshTimeout (5s) for all fetches",
+      "before_after": "Before: resolution could take up to 5s per repo (N×5s for a workspace) and the fetches then got a fresh 5s. After: one 5s deadline (manager.go:2235) covers all resolutions and all fetches. Local Git reads still use ctx. ResolveDefaultBranch keeps its own 5s per-call budget and delegates to ResolveDefaultBranchWithin (workspace.go:192-196). The router forwards via type assertion and falls back to the unbudgeted call (router.go:63-68).",
+      "visible_effect": "Spawn latency in a workspace project with several stalled remotes is bounded by about 5s for the whole refresh instead of N×5s. The cost is that a slow resolution leaves the fetch loop with no time (see finding at manager.go:2235).",
+      "failure_mode": "When remoteCtx expires, Resolve falls back to the cached remote HEAD (resolver.go:175-180) and returns an error only if there is no cache. The manager logs a warning and continues with the adapter fallback (manager.go:2252). The failure is logged, not shown to the user. Local reads use ctx, so they keep working after the deadline. The remaining bound gap is the local Git calls, each bounded only by ctx.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change correctly shares one deadline across resolution and fetch, and the interface, router and adapter wiring look sound. I found two issues. The new test's 250ms threshold is above the 4×25ms a per-repo budget would take, so it cannot catch a regression. And because resolution now draws on the same deadline as the fetches, a slow live HEAD lookup can leave the fetch loop with an expired context.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 87,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 12,
+      "costUsd": 0.17751660000000002
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+  },
+  "execution": {
+    "costUsdEstimate": 0.17751660000000002,
+    "usage": {
+      "input": 12,
+      "output": 5267,
+      "cacheRead": 184601,
+      "cacheWrite": 42545
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 12,
+    "durationMs": 47742,
+    "stop": "complete",
+    "notices": []
+  }
+}

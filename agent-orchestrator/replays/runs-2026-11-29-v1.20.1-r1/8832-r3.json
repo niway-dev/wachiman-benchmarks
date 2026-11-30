@@ -1,0 +1,141 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8832-r3` of ao-replay-8832-r3 against bcf05194acd0b462a62de99536e592eba6ae3f43 (merge-base bcf0519)",
+    "repository": {
+      "name": "ao-replay-8832-r3"
+    },
+    "base": {
+      "sha": "bcf05194acd0b462a62de99536e592eba6ae3f43",
+      "ref": "bcf05194acd0b462a62de99536e592eba6ae3f43"
+    },
+    "head": {
+      "sha": "a235f63ffdf2042b26d45188460d263fdb9efaf8",
+      "ref": "ao-replay/8832-r3"
+    },
+    "title": "ao-replay/8832-r3",
+    "description": "fix(chat): load the \"@\" path list when the chat shows, from the cheap route",
+    "author": "Dhruv Sharma"
+  },
+  "engine": {
+    "version": "1.20.1"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.file-paths.test.ts",
+      "frontend/src/renderer/hooks/useConversation.ts"
+    ],
+    "reviewed": [
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.ts",
+      "frontend/src/renderer/hooks/useConversation.file-paths.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "frontend/src/renderer/hooks/useConversation.ts",
+      "line": 2216,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "\"No paths route\" memo is never invalidated when a host reconnects or is upgraded",
+      "body": "`hostsWithoutPathsRoute` is a module-level set keyed by hostId. Entries are added at line 2223 and never removed. `disconnectHost` and `connectHost` in `host-clients.ts` do not clear it. A remote host that is upgraded to a daemon with the paths route, and then reconnected, keeps going through the heavier `/workspace/files` fallback until the renderer reloads. The fallback is exactly the path the PR title says it wants to avoid. The same applies if one hostId is reused for a different daemon. Clearing the entry when the host is (re)connected or disconnected would fix it. Alternatively, key the memo on the connected host object so a new connection starts fresh. The `ROUTE_NOT_FOUND` check also works on any 404 carrying that code, so a transient proxy or startup response would stick the downgrade for the whole renderer lifetime.",
+      "anchor": "diff"
+    },
+    {
+      "path": "frontend/src/renderer/hooks/useConversation.file-paths.test.ts",
+      "line": 49,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Test depends on module-level state that is never reset",
+      "body": "The fallback test now passes only because of `hostsWithoutPathsRoute`, which persists across tests in the file. `afterEach` disconnects the host and unstubs `fetch` but cannot reset the set. After this test runs, \"box-a\" is permanently marked as having no paths route. A later test that expects the paths route on \"box-a\", or the same test run in a different order, would silently use the fallback. Reset the module state with `vi.resetModules()` and a dynamic import, or export a reset helper. Using a distinct hostId in this test would also work. The new memo has no test that the first call falls back and the second skips the probe on a different host, and none for the reconnect case.",
+      "anchor": "diff"
+    },
+    {
+      "path": "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "line": 435,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Path list now loads and polls for every mounted chat, not only after the first `@`",
+      "body": "Dropping the `fileMenuAsked` gate means `useWorkspaceFilePaths` is enabled as soon as a snapshot exists. For a local host it also subscribes to workspace file-change events (`useConversation.ts:2267-2270`). For a remote host it refetches every 30s (`useConversation.ts:2256`). This is the PR's stated intent, so it is a tradeoff and not a defect. Remote chats that never use `@` now poll a full path list indefinitely, and a daemon without the paths route pays the `/workspace/files` fallback on each poll. `onFileQuery` is still a live prop in `ChatComposer`/`ChatWorkspace`, and `CloudSessionChatSurface` still passes it. It is simply no longer wired here.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Fetch the workspace path list eagerly when the session chat has a snapshot (removes the first-`@` gate)",
+      "location": "frontend/src/renderer/components/chat/SessionChatSurface.tsx:435",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/components/chat/SessionChatSurface.tsx:435",
+        "frontend/src/renderer/hooks/useConversation.ts:2245-2276",
+        "frontend/src/renderer/components/NewChatPage.tsx:127"
+      ],
+      "equivalent_path": "Previously `fileMenuAsked` was set by `onFileQuery` from ChatComposer on the first `@` query, and the hook was enabled only after that. `NewChatPage.tsx:127` already fetches paths for a prepared session through the same `fetchWorkspaceFilePaths`.",
+      "before_after": "Before: the fetch started after the first `@` keystroke. After: it starts on mount, once `snapshot` exists and the session does not need resume. The query result flows to `paths`, `truncated` and `filePathsLoading` props at lines 924-926 of the same file.",
+      "visible_effect": "The `@` menu has data ready on first use. Local sessions subscribe to file-change events from mount, and remote sessions poll every 30s.",
+      "failure_mode": "A fetch error is recorded through `recordWorkspaceResult`, `retry:false` applies, and the menu stays empty. Nothing new is surfaced to the user. On remount the query cache (staleTime 30s) is reused.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Memoise a ROUTE_NOT_FOUND from the paths route per host and skip the probe afterwards",
+      "location": "frontend/src/renderer/hooks/useConversation.ts:2216-2224",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/hooks/useConversation.ts:2216-2224",
+        "frontend/src/renderer/lib/host-clients.ts:62-75"
+      ],
+      "equivalent_path": "The previous code probed the paths route on every call and fell back on ROUTE_NOT_FOUND. `host-clients.ts` owns the connect and disconnect lifecycle, but it does not know about this set.",
+      "before_after": "Before: every call tried the paths route first. After: after one ROUTE_NOT_FOUND the host goes straight to `/workspace/files`, and the set is never cleared.",
+      "visible_effect": "Fewer wasted requests to older daemons. A host upgraded after the memo stays on the fallback until the renderer reloads.",
+      "failure_mode": "Stale memo after a host upgrade or hostId reuse. The result is still correct but heavier. Not user-visible as an error.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change removes the `@`-menu gate so the path list loads on chat mount. It also memoises per host that the daemon has no paths route. The logic is correct, with two follow-ups. The module-level memo is never cleared on reconnect or upgrade. The updated test relies on that state persisting across tests. Eager loading also adds polling for remote chats, which is a tradeoff the PR intends.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 18,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 7,
+      "costUsd": 0.1326815
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "bcf05194acd0b462a62de99536e592eba6ae3f43"
+  },
+  "execution": {
+    "costUsdEstimate": 0.1326815,
+    "usage": {
+      "input": 6,
+      "output": 3739,
+      "cacheRead": 49515,
+      "cacheWrite": 22582
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 7,
+    "durationMs": 30089,
+    "stop": "complete",
+    "notices": []
+  }
+}

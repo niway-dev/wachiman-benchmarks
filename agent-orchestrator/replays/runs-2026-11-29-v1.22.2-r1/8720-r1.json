@@ -1,0 +1,178 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8720-r1` of ao-replay-8720-r1 against fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8 (merge-base fc15acf)",
+    "repository": {
+      "name": "ao-replay-8720-r1"
+    },
+    "base": {
+      "sha": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8",
+      "ref": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8"
+    },
+    "head": {
+      "sha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316",
+      "ref": "ao-replay/8720-r1"
+    },
+    "title": "ao-replay/8720-r1",
+    "description": "perf(spawn): stop new chats waiting on repeat git downloads",
+    "author": "ronish"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/workspace/gitworktree/auto_default_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go",
+      "backend/internal/gitdefault/resolver.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/workspace/gitworktree/auto_default_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/gitdefault/resolver.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager_test.go",
+      "backend/internal/session_manager/manager.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "line": 2063,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Comment claims the recorded failed attempt stops repeat lookups; it does not",
+      "body": "The comment says the attempt is recorded \"even when the remote was unreachable, so an offline machine does not start another lookup for every start in the window\". `Resolve` returns an error only when there is no cached HEAD to fall back on (`gitdefault/resolver.go:178-194`). On the next start `liveDefaultCurrent` is true but `Inspect` fails again (`resolver.go:102-110`), so control reaches `resolver.Resolve` at line 2062 and the remote is asked again, waiting up to `defaultBranchResolutionBudget`. The record only suppresses the background lookup when a cached HEAD exists. The `ports/outbound.go` doc (\"at most once per recheck window\") has the same overstatement for repositories without a cached HEAD. Reword both so they match what the code does.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "line": 2054,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Does an AO-initialized fallback stay in use for up to 10 minutes after the remote gets its first push?",
+      "body": "`Inspect` also succeeds through `initializedBeforeFirstPush` / `resolveAOInitialized` (`gitdefault/resolver.go:99-107`), returning the local initial branch for a repository whose remote exists but has no branches yet. Previously every start ran a live `Resolve`, so the first push to the remote was picked up at once. Now `background=true` returns that local resolution immediately, and within `automaticDefaultRecheck` (the live attempt is recorded at line 2065 or 2075) both the refresh and worktree creation keep using it. A session started right after the remote's first push would be seeded from AO's initial local commit, not the remote default. Is that window intended for this fallback, or should only a `SourceCachedRemoteHead` result take the no-network path?",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/session_manager/manager.go",
+      "line": 2253,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "medium",
+      "title": "\"One deadline covers the complete workspace refresh\" no longer holds for the resolution loop",
+      "body": "The comment at 2253-2254 says a slow or offline repository cannot multiply spawn latency by the number of child repos. The resolution loop at 2236-2251 now calls `ResolveDefaultBranch` for each target on the caller's `ctx`, outside `fetchCtx`. Each automatic-default repository with no usable cached HEAD can wait up to `defaultBranchResolutionBudget` (5s, `gitworktree/workspace.go:198`) for its own `ls-remote`, one after another. A workspace project with several such children and an unreachable remote can wait N×5s before the shared 5s fetch deadline starts. Previously this call used `Resolve(ctx, ctx, ...)` with no network bound, so this is not a regression, but the new comment at 2234-2235 (\"which the adapter bounds\") hides the per-repo multiplication. Either state it, or give the loop one shared deadline.",
+      "anchor": "outside"
+    },
+    {
+      "path": "backend/internal/session_manager/manager.go",
+      "line": 2274,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A start inside the fresh window seeds the branch from a base up to 10 minutes old, with nothing shown to the user",
+      "body": "When `defaultBranchFresh` is true, the fetch moves to the background (line 2275) and the same spawn goes on to create the worktree from the local ref. Worktree creation reads that ref in `gitworktree/workspace.go:360-368` and seeds the new branch from it, before the background fetch can finish. So the session branch and its recorded `BaseRef` can be up to `defaultBranchFreshWindow` behind the remote. The only trace is a Warn log if the later fetch fails. The same applies to worktree creation in the adapter: `resolveWorktreeRefs` no longer fetches when a lookup is current. The window is documented and covered by tests, so this is a product tradeoff for the author to confirm, not a defect in the implementation.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "ResolveDefaultBranch for an automatic default now reads the cached remote HEAD and runs ls-remote/fetch in the background",
+      "location": "backend/internal/adapters/workspace/gitworktree/workspace.go:2051",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2051-2070",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2074-2086",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:198-200",
+        "backend/internal/gitdefault/resolver.go:94-111",
+        "backend/internal/gitdefault/resolver.go:139-194"
+      ],
+      "equivalent_path": "Before: gitdefault Resolver.Resolve(ctx, ctx, repo) ran at both refresh and worktree creation (live ls-remote + fetch each time, no network bound on the refresh call).",
+      "before_after": "After: within automaticDefaultRecheck, or on the refresh call (background=true) with a cached HEAD, Inspect answers locally; the refresh call starts RefreshRemoteHead in a goroutine if the window has lapsed. Worktree creation after a refresh sees the recorded attempt and also answers from the cache. With no cached HEAD it still waits for Resolve, now bounded by a 5s remoteCtx.",
+      "visible_effect": "Spawns no longer wait on ls-remote/fetch in the common case; a renamed remote default is picked up one start late.",
+      "failure_mode": "Background lookup failure is only logged at Warn; the cached default stays in use. With no cached HEAD, an offline start waits up to 5s per repository on every start, and the recorded attempt does not prevent it.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Manager defers the base fetch to a background goroutine when the base was fetched within 10 minutes",
+      "location": "backend/internal/session_manager/manager.go:2274",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2257-2283",
+        "backend/internal/session_manager/manager.go:2289-2299",
+        "backend/internal/session_manager/manager.go:2328-2341",
+        "backend/internal/session_manager/chat_spawn_async.go:640-657",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:358-368"
+      ],
+      "equivalent_path": "Before: every start that missed the 30s skip window fetched synchronously under fetchCtx (5s shared deadline). The new background path uses runInBackground with backgroundContext and a 1-minute timeout.",
+      "before_after": "After: freshAt is set after a successful sync or background fetch, or when ResolveDefaultBranch reports Fetched. Inside the window the start continues at once and the fetch result only updates the fresh map or logs. The 30s fetchedAt map is still recorded before the attempt, so concurrent starts skip.",
+      "visible_effect": "Faster starts; the new branch may be seeded from a ref that lags the remote by up to 10 minutes.",
+      "failure_mode": "A failed background fetch is logged at Warn and freshAt is not advanced; the next start after 30s either goes background again until 10 minutes pass or fetches synchronously. Background fetches are not deduplicated beyond the 30s window. They are tracked by backgroundWorkers, so daemon shutdown waits for them, bounded by the 1-minute timeout.",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the whole wait in refreshDefaultBranchesBestEffort",
+      "location": "backend/internal/session_manager/manager.go:2236",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2236-2256",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:191-203"
+      ],
+      "equivalent_path": "The fetch loop at 2257 is bounded by one shared fetchCtx (5s). The resolution loop before it is not.",
+      "before_after": "Each ResolveDefaultBranch is bounded by its own 5s remoteCtx (workspace.go:198), but it runs sequentially per target on the caller's ctx, outside fetchCtx. Local git calls (Inspect, validate, refExists) use ctx with no separate limit.",
+      "visible_effect": "Worst case a workspace project with N children and no cached HEAD waits roughly N×5s plus the shared 5s fetch deadline before the agent starts.",
+      "failure_mode": "Slow start, not data loss; resolution errors are logged and skipped.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change defers the remote HEAD lookup and the base fetch to background goroutines inside bounded windows, so a spawn waits less. The logic is mostly sound: bounds and failure paths trace through, the manager and adapter caches agree, and the tests exercise the new states. Four findings, all consider: a comment that overstates the offline behavior, a possible stale AO-initialized default after a remote's first push, a manager comment that no longer holds for the resolution loop, and an up-to-10-minute stale seed that I raise as a tradeoff for the author to confirm. No blockers.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 517,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 19,
+      "costUsd": 0.3691842000000001
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3691842000000001,
+    "usage": {
+      "input": 20,
+      "output": 14736,
+      "cacheRead": 522717,
+      "cacheWrite": 67805
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 19,
+    "durationMs": 127755,
+    "stop": "complete",
+    "notices": []
+  }
+}

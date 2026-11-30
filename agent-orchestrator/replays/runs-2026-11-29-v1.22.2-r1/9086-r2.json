@@ -1,0 +1,138 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9086-r2` of ao-replay-9086-r2 against a4542d6c630184148510fd43d2a3a83eb7d32b87 (merge-base a4542d6)",
+    "repository": {
+      "name": "ao-replay-9086-r2"
+    },
+    "base": {
+      "sha": "a4542d6c630184148510fd43d2a3a83eb7d32b87",
+      "ref": "a4542d6c630184148510fd43d2a3a83eb7d32b87"
+    },
+    "head": {
+      "sha": "01b7071fadd7b636d5272ac9c667516abbedd2c9",
+      "ref": "ao-replay/9086-r2"
+    },
+    "title": "ao-replay/9086-r2",
+    "description": "fix(devices): keep parked records crash-safe and listing-accurate",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 956,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "releaseIfGone repeats the new listPlatform helper",
+      "body": "`releaseIfGone` (lines 951-963) still does its own `DevicePlatformLister` type assertion with an unfiltered `List` fallback. The new `listPlatform` (lines 418-433) now does the same thing with a platform filter, so there are two copies of one rule: \"a list where this platform failed proves nothing\". `releaseIfGone` could call `s.listPlatform(ctx, held.Device.Platform)`. The filtered fallback is safe there because `sameDevice` only matches a device of the leased platform (the ID clause aside, which the filter would not change for a platform's own device). AGENTS.md asks for helpers that remove duplication across real call sites, and this is one. The `listPlatform` fallback branch, for providers without `ListPlatform`, is also untested; the only fake in the tests implements the lister.",
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "retireParked lists per platform via listPlatform instead of one Provider.List",
+      "location": "backend/internal/devices/service.go:349-366",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:349-366",
+        "backend/internal/devices/service.go:416-433",
+        "backend/internal/devices/service.go:956-960",
+        "backend/internal/ports/device.go:109-114"
+      ],
+      "equivalent_path": "releaseIfGone already uses ports.DevicePlatformLister when the provider implements it (backend/internal/devices/service.go:956-960). The old retireParked used the plain List and treated its success as complete.",
+      "before_after": "Before, a List that succeeded while simctl failed lacked every iOS device, so a running parked simulator read as off and its ownership and parked record were dropped. Now a platform whose own listing failed is skipped and kept parked for the next pass (lines 364-366). Providers without the lister get the old behaviour through the filtered List fallback (lines 422-432).",
+      "visible_effect": "A parked simulator is no longer forgotten, and so left running, after a transient simctl failure. It is powered off on a later pass.",
+      "failure_mode": "If the platform listing keeps failing, the device stays parked and running, and the failure appears only in a Debug log (line 358). Nothing is lost, and the next 30s pass retries.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Park the device inside endLeaseLocked's save, and keep parked/owned records until retireParked's Shutdown succeeds",
+      "location": "backend/internal/devices/service.go:215-218",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:215-218",
+        "backend/internal/devices/service.go:391-407",
+        "backend/internal/devices/service.go:437-443",
+        "backend/internal/devices/leasestore.go:89-95",
+        "backend/internal/devices/leasestore.go:101-123"
+      ],
+      "equivalent_path": "finishRelease used to be the only place that parked a device, after ReleaseControl and Shutdown had run. retireParked used to delete the records and save them before Shutdown, then restore them on error.",
+      "before_after": "Before, a daemon that stopped between the lease removal save and finishRelease, or during a retire Shutdown, lost the parked record and left the simulator running. Now the lease removal and the parked record are in one save (lines 217-218). During retire the records stay saved and releasing[key] keeps opens off the device (lines 391-397). They are deleted and saved only on success (lines 401-406).",
+      "visible_effect": "After a restart, the device is powered off once its session has ended. A failed or interrupted shutdown is retried.",
+      "failure_mode": "loadLeases drops a parked entry whose key is not in owned (leasestore.go:91). Owned and parked are written in one saveLocked, so they cannot diverge. A failed save is only logged (leasestore.go:120-122) and the in-memory state still holds.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Open skips forgetStoppedLocked when a boot finished during its listing (bootGen)",
+      "location": "backend/internal/devices/service.go:717-727",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:717-727",
+        "backend/internal/devices/service.go:845-862",
+        "backend/internal/devices/service.go:1075-1091"
+      ],
+      "equivalent_path": "The idleLocked check inside forgetStoppedLocked already covers a boot still in flight (booting[key]). bootGen covers a boot that finished between the listing and the lock.",
+      "before_after": "Before, a listing taken before a boot completed could show the device off, and Open then dropped ownership of a device that is now running, so it was never powered off. Now ownership is dropped only if bootGen is unchanged since before the listing (lines 846-848).",
+      "visible_effect": "AO keeps ownership of devices it just booted. A skipped forget is retried on the next Open.",
+      "failure_mode": "bootGen is bumped by every finished non-running boot, including failed ones and other devices' boots (line 1087). That only delays a forget, which is harmless.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "I found no defects in this change. The new tests exercise the paths they name. The mid-release test and the stale-listing test would fail on the old code. The parked record is now saved in the same write as the lease removal, and the parked/owned records stay until the shutdown succeeds. Retiring now lists per platform, so a failed iOS listing no longer reads as \"device off\". The one finding is a cleanup: `releaseIfGone` repeats the new `listPlatform` helper's lister-or-fallback logic.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 287,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 11,
+      "costUsd": 0.28955390000000003
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "a4542d6c630184148510fd43d2a3a83eb7d32b87"
+  },
+  "execution": {
+    "costUsdEstimate": 0.28955390000000003,
+    "usage": {
+      "input": 14,
+      "output": 11474,
+      "cacheRead": 280459,
+      "cacheWrite": 58696
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 11,
+    "durationMs": 92101,
+    "stop": "complete",
+    "notices": []
+  }
+}

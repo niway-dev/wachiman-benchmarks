@@ -1,0 +1,147 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9086-r2` of ao-replay-9086-r2 against a4542d6c630184148510fd43d2a3a83eb7d32b87 (merge-base a4542d6)",
+    "repository": {
+      "name": "ao-replay-9086-r2"
+    },
+    "base": {
+      "sha": "a4542d6c630184148510fd43d2a3a83eb7d32b87",
+      "ref": "a4542d6c630184148510fd43d2a3a83eb7d32b87"
+    },
+    "head": {
+      "sha": "01b7071fadd7b636d5272ac9c667516abbedd2c9",
+      "ref": "ao-replay/9086-r2"
+    },
+    "title": "ao-replay/9086-r2",
+    "description": "fix(devices): keep parked records crash-safe and listing-accurate",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/devices/service_test.go",
+      "line": 1811,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Stale-listing test bypasses the Open wiring it is meant to protect",
+      "body": "TestAListingFromBeforeABootDropsNothing calls forgetStoppedLocked directly with a hand-picked listGen. The fix in Open (backend/internal/devices/service.go:717-727) is a different thing: reading bootGen before Provider.List and passing it afterwards. If someone moves that read to after the List call, or passes s.bootGen, this test still passes. A test that makes the fake List block, finishes a boot while it is blocked, and then checks that Open leaves the device owned would cover the wiring.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 121,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "medium",
+      "title": "bootGen comment does not match when it is incremented",
+      "body": "The comment says bootGen counts finished boots of devices that were off. The increment at service.go:1087 is in the deferred cleanup of boot(). That defer runs on a failed boot too, and it covers only the not-Booted branch. The behaviour is safe, since a failed boot only makes Open skip one forget pass. The comment should say it counts finished boot attempts.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "endLeaseLocked now records the parked device in the same save that removes the lease",
+      "location": "backend/internal/devices/service.go:217",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:196-234",
+        "backend/internal/devices/service.go:249-275",
+        "backend/internal/devices/service.go:975-976",
+        "backend/internal/devices/leasestore.go:63-123"
+      ],
+      "equivalent_path": "finishRelease used to be the only place that parked an owned device, after the release work had run (backend/internal/devices/service.go:268-269). It still parks there, now via parkLocked.",
+      "before_after": "Before: the lease was removed and saved, and the parked record was written only after the release finished, so a daemon stop in between lost it. After: the record is saved with the lease removal. When a shutdown succeeds, finishRelease deletes owned and parked (service.go:264-267). When it fails, it parks again. releaseIfGone deletes owned before ending the lease, so parkLocked skips it.",
+      "visible_effect": "A simulator AO booted is still powered off after a restart, once its session has ended, even if the daemon stopped mid-release.",
+      "failure_mode": "If the save fails, saveLocked only logs, which is the same as before. loadLeases drops a parked record whose device is not in owned (leasestore.go:91). saveLocked writes owned and parked together, so they stay consistent.",
+      "evidence_checked": true
+    },
+    {
+      "action": "retireParked keeps the owned and parked records until Shutdown succeeds, and lists per platform through listPlatform",
+      "location": "backend/internal/devices/service.go:349-413",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:324-433",
+        "backend/internal/devices/service.go:435-443",
+        "backend/internal/devices/service.go:956-960",
+        "backend/internal/ports/device.go:109-114"
+      ],
+      "equivalent_path": "releaseIfGone already uses ports.DevicePlatformLister, with a plain List as the fallback (service.go:956-960). listPlatform copies that and also filters List by platform.",
+      "before_after": "Before: the records were deleted and saved before Shutdown, and re-added on failure. A daemon stop during the shutdown therefore forgot the device. A List that succeeded while one platform failed made a running device read as off, and it was forgotten. After: releasing[key] is held during Shutdown, so idleLocked blocks every Open, pick and forget on that device. A platform whose list failed is skipped and stays parked. The records are deleted only when err is nil.",
+      "visible_effect": "No simulator is left running for nobody after a transient simctl or adb listing failure or a daemon stop. The cost is an extra List call per platform per pass.",
+      "failure_mode": "A failed shutdown leaves the records, and the next pass (30 s) retries. A failed platform list is logged at Debug only.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Open reads bootGen before listing devices and forgetStoppedLocked skips dropping ownership when a boot finished meanwhile",
+      "location": "backend/internal/devices/service.go:717-727",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:717-727",
+        "backend/internal/devices/service.go:845-862",
+        "backend/internal/devices/service.go:1071-1091"
+      ],
+      "equivalent_path": "The forget step was unconditional before. It already skipped devices that were not idle, through idleLocked, which includes booting (service.go:437-443).",
+      "before_after": "Before: a listing that showed A off, taken before a boot of A finished, could drop owned for A. After: the boot's deferred cleanup increments bootGen under s.mu (service.go:1084-1090). Open's compare then sees a changed value and drops nothing for that listing.",
+      "visible_effect": "A simulator AO booted keeps being owned, and so is powered off later, instead of being treated as the user's.",
+      "failure_mode": "Continuous boots by other sessions make Open skip forgetting every time. That delays the cleanup and does not lose anything.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "I found no bugs in either file. I read the diff against the full service.go and leasestore.go and traced the owned, parked, releasing and reserved bookkeeping. Moving the parked record into the lease-removal save, keeping the records until Shutdown succeeds, listing per platform, and the bootGen guard in Open all behave as the PR title says. I left two low-severity findings. One is a test that bypasses Open's bootGen wiring, and the other is a bootGen comment that is slightly off. The four new tests assert what their names say.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 287,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 12,
+      "costUsd": 0.2582224
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "a4542d6c630184148510fd43d2a3a83eb7d32b87"
+  },
+  "execution": {
+    "costUsdEstimate": 0.2582224,
+    "usage": {
+      "input": 12,
+      "output": 9469,
+      "cacheRead": 219109,
+      "cacheWrite": 56639
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 12,
+    "durationMs": 80069,
+    "stop": "complete",
+    "notices": []
+  }
+}

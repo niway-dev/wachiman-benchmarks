@@ -1,0 +1,133 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r3` of ao-replay-9076-r3 against 9fadf374fc63d8b5808759cdfdb6bd249ed8bc24 (merge-base 9fadf37)",
+    "repository": {
+      "name": "ao-replay-9076-r3"
+    },
+    "base": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+    },
+    "head": {
+      "sha": "371e04dd49ec134916e80218e21ab431d7ac5060",
+      "ref": "ao-replay/9076-r3"
+    },
+    "title": "ao-replay/9076-r3",
+    "description": "fix(devices): record the boot a helper was made for, read before it",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 241,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Boot read in EnsureReady is now synchronous and has no deadline of its own",
+      "body": "The old code recorded boots in a goroutine bounded by `context.WithTimeout(p.life, 30*time.Second)`. `p.currentBoots(ctx)` now runs `xcrun simctl list` inline, under `p.startMu` (provider.go:193), with only the caller's ctx. `p.run` adds no timeout (provider.go:126-128). If simctl hangs, which it can when CoreSimulatorService is wedged, the hub start waits on it. Every other `EnsureReady` caller also blocks on `startMu` until the request ctx ends. Wrap the call in a short timeout, for example 15-30s derived from ctx. If simctl is slow, the cost is then only a missed baseline, which `storeBootsLocked` already handles as an empty map.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1012,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Is this failure acceptable? Boot reads the simulator's boot via simctl before the stream helper is created (grid start), then r…",
+      "body": "The reviewer's own check of this action says: \"Before: the recorded boot was read after the helper existed, so an outside reboot during the stream wait was recorded as the helper's boot and never detected. Previously touch input silently went nowhere. A stale `bootIDs` entry then reads as a change on the next look, which costs one extra hub restart. Concurrent Boot and hub restart can overwrite a newer entry with an older read, which also costs at most one extra…\" It then set this aside: \"Nothing is lost.\" No finding was filed for it. Is that outcome acceptable, or should the code prevent it?",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Boot reads the simulator's boot via simctl before the stream helper is created (grid start), then records that value after Boot finishes instead of re-reading it at the end.",
+      "location": "backend/internal/adapters/device/local/provider.go:1012",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:1010-1015",
+        "backend/internal/adapters/device/local/provider.go:1040-1044",
+        "backend/internal/adapters/device/local/provider.go:968-974",
+        "backend/internal/adapters/device/local/provider.go:1097-1119",
+        "backend/internal/adapters/device/local/provider.go:1123-1146",
+        "backend/internal/adapters/device/local/provider.go:695-735"
+      ],
+      "equivalent_path": "The old `recordBoots(recordCtx, device.ID)` at the end of Boot, which re-read simctl after the helper and the stream wait and stored whatever boot it saw then.",
+      "before_after": "Before: the recorded boot was read after the helper existed, so an outside reboot during the stream wait was recorded as the helper's boot and never detected. After: the boot is read before the grid start and stored at the end. A reboot in between differs from the stored value, so the next NoteBooted sees a change and replaces the hub (provider.go:1105-1110). The `ownBoots` mark is cleared by the defer (provider.go:968-974) after the store, so the store happens while the mark is still set. The final store goes through `storeBootsLocked` under `p.mu`.",
+      "visible_effect": "A simulator rebooted outside AO right after Boot's helper was made now triggers a hub replacement on the next look. Viewers reconnect and touch input works again. Previously touch input silently went nowhere.",
+      "failure_mode": "If simctl fails, `currentBoots` returns nil, `helperBoot` is empty and nothing is recorded, as before. A stale `bootIDs` entry then reads as a change on the next look, which costs one extra hub restart. Concurrent Boot and hub restart can overwrite a newer entry with an older read, which also costs at most one extra restart. Nothing is lost.",
+      "evidence_checked": true
+    },
+    {
+      "action": "EnsureReady reads boots before startHub and stores them under p.mu once the hub is installed, instead of recording them from a goroutine afterwards.",
+      "location": "backend/internal/adapters/device/local/provider.go:241",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:192-194",
+        "backend/internal/adapters/device/local/provider.go:237-257",
+        "backend/internal/adapters/device/local/provider.go:126-128"
+      ],
+      "equivalent_path": "The old goroutine that called `recordBoots` after `p.hub = hub`, bounded to 30s on p.life.",
+      "before_after": "Before: asynchronous with a 30s timeout, reading boots after the hub was up. After: synchronous, with the read before startHub and the store inside the same critical section that installs the hub. This closes the window where a reboot during hub start was recorded as the helpers' boot. Overlapping EnsureReady calls are serialized by `startMu`.",
+      "visible_effect": "An outside reboot during hub start is caught. Start latency now includes one simctl call.",
+      "failure_mode": "A hung simctl delays EnsureReady and blocks other callers on `startMu`, because no timeout bounds the call. Filed as a finding.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "This change moves the boot read to before the helper is created, in both `EnsureReady` and `Boot`, and stores it afterwards under `p.mu`. That closes the window where a reboot during helper creation was recorded as the helper's own boot. `TestBootRecordsTheBootItsHelperWasMadeFor` fails on the old behaviour and passes on the new, and the updated `TestHubStartRecordsEverySimulatorsBoot` still covers the hub-start path. One thing is worth changing: the synchronous `currentBoots` call in `EnsureReady` has no timeout, so a hung simctl would block hub start and, through `startMu`, every other caller. The old code had a 30s bound. I only read the code; nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 106,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 10,
+      "costUsd": 0.1441616
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+  },
+  "execution": {
+    "costUsdEstimate": 0.1441616,
+    "usage": {
+      "input": 12,
+      "output": 4597,
+      "cacheRead": 159601,
+      "cacheWrite": 32883
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 10,
+    "durationMs": 38554,
+    "stop": "complete",
+    "notices": []
+  }
+}

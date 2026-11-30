@@ -1,0 +1,165 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9086-r1` of ao-replay-9086-r1 against 707eeff96e6640f0c8a3f4f40e495b1a6c894ec4 (merge-base 707eeff)",
+    "repository": {
+      "name": "ao-replay-9086-r1"
+    },
+    "base": {
+      "sha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4",
+      "ref": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+    },
+    "head": {
+      "sha": "a4542d6c630184148510fd43d2a3a83eb7d32b87",
+      "ref": "ao-replay/9086-r1"
+    },
+    "title": "ao-replay/9086-r1",
+    "description": "fix(devices): power off a simulator AO started once its session ends",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "reviewed": [
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 344,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A parked device the user shut down and rebooted is powered off as AO's",
+      "body": "A device stays in `parked` (and `owned`) from `ao device close` until its releasing session ends, which can be days. The only places that drop a claim on a device that has stopped are `forgetStoppedLocked` (service.go:791), which runs only inside `Open`, and `retireParked` itself, which only looks at devices whose session has already ended. Suppose a session closes A without `--shutdown`, the user shuts A down and boots it again in Xcode, and no `Open` runs in between with a listing that sees A off. When the session ends, `retireParked` lists A as `Booted` (line 344) and shuts it down (line 367). That powers off a simulator the user started, with no error or warning, and loses whatever state was in it. `TestAStoppedDeviceIsNoLongerAOs` covers this only when another `Open` happens to observe the stopped state. Fix: have the reaper pass drop parked or owned claims on idle devices that list as not booted whenever there are parked entries, not only at session end. `forgetStoppedLocked` can be reused with one `List` per pass.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 362,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Parked record is deleted and saved before the power-off runs, so a hard kill leaks the device",
+      "body": "`retireParked` deletes `parked` and `owned` and calls `saveLocked` (lines 353-362) before `Provider.Shutdown` (line 367). It restores the entries only if Shutdown returns an error (371-376). A SIGKILL, crash or power loss during a shutdown, which can take seconds up to `retireTimeout`, leaves leases.json with no record of the device. After restart the simulator keeps running, is no longer owned, and nothing retires it. A graceful daemon exit is covered: `Service.Shutdown` cancels the reaper context, so Shutdown fails and the entry is restored. Keeping the record until Shutdown succeeds and deleting it afterwards would close the window. The `releasing` flag already blocks other opens while it runs.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 240,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Lease removal is saved before the device is parked, leaving a window nothing repairs",
+      "body": "`endLeaseLocked` removes the lease and saves it (line 211). `finishRelease` then runs `releaseControl` (the provider call, plus a stream-quality reset) with no lock held, and only afterwards records `parked` and saves (lines 247-255). If the daemon dies in that gap, leases.json has `owned[A]` but no lease and no parked entry. After the restart no session holds A, `retireParked` has no candidate, and the simulator AO started runs on indefinitely. That is the failure this PR set out to fix. `loadLeases` drops any parked entry whose device is not in `owned` (leasestore.go:91), but nothing repairs the opposite case of an owned device with neither a lease nor a parked entry. Recording the parked entry in the same critical section as the lease removal, in `endLeaseLocked`, would remove the window. Alternatively, startup could park any owned device that has no lease.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Reaper powers off a parked device after its session ended (retireParked)",
+      "location": "backend/internal/devices/service.go:306",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:282-300",
+        "backend/internal/devices/service.go:306-385",
+        "backend/internal/devices/service.go:389-395",
+        "backend/internal/devices/service.go:1313-1319"
+      ],
+      "equivalent_path": "Close(shutdown=true) via finishRelease, service.go:228-257, shuts down inline and forgets owned/parked.",
+      "before_after": "Before, ending a session only released the lease (pruneEnded) and the device ran on. Now the reaper runs pruneEnded, then retireParked with its own 2-minute context. It snapshots idle parked entries under s.mu, looks up each session without the lock, lists devices once, and re-checks parked, session and idleLocked under s.mu before deleting the entry. It then sets `releasing` and shuts the device down under its current listed serial. Opens are blocked through `releasing` during the shutdown. On error it restores owned and parked and saves, so the next pass retries.",
+      "visible_effect": "A simulator or emulator AO booted is powered off within about 30s of its session ending. It is logged at Info or Warn. Nothing appears in the UI.",
+      "failure_mode": "Shutdown failure or a failed List is logged and retried every pass. The whole pass is bounded by retireTimeout, which covers the Sessions, List and Shutdown calls, provided the provider honours ctx. A hard kill between the save and Shutdown completing leaks the device (filed as a finding). A rebooted user device is powered off as AO's (filed as a finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "finishRelease parks an owned device on release; Open, forgetStoppedLocked and failed-open rollback drop the parked entry",
+      "location": "backend/internal/devices/service.go:228",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:228-257",
+        "backend/internal/devices/service.go:761",
+        "backend/internal/devices/service.go:918-922",
+        "backend/internal/devices/service.go:791-805",
+        "backend/internal/devices/service.go:211"
+      ],
+      "equivalent_path": "The earlier finishRelease only released control and optionally shut down. All six callers (pruneEnded, Open replace, releaseIfGone, LiveLease, Close, HubTarget) now pass the session id.",
+      "before_after": "Before, no record tied a released device to a session. Now an owned device is parked under the releasing session and saved. A successful shutdown deletes owned and parked. Open deletes parked when it commits a lease (761) and on failed-open rollback (708). forgetStoppedLocked drops owned and parked for idle devices listed off (791-805). releaseIfGone deletes owned first, so nothing is parked for a deleted device (918).",
+      "visible_effect": "The device is left running for reuse until its session ends. Reuse by another session takes it over, and it then follows that session.",
+      "failure_mode": "Close with shutdown=true that fails parks the device, and the retry happens at session end. A crash between the lease save in endLeaseLocked and the parked save loses the claim (filed as a finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Persist and reload the parked set in leases.json",
+      "location": "backend/internal/devices/leasestore.go:89",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/leasestore.go:41-44",
+        "backend/internal/devices/leasestore.go:63-97",
+        "backend/internal/devices/leasestore.go:114-119",
+        "backend/internal/devices/leasestore_test.go:77-99"
+      ],
+      "equivalent_path": "Existing `owned` list in the same file, saved by saveLocked under s.mu and loaded by loadLeases.",
+      "before_after": "The new `parked` key is omitempty, so an old daemon ignores it and an old file loads as empty. On load, a parked entry is dropped when its session id or device id is empty or its device is not in owned. The file is written atomically via writeFileAtomic.",
+      "visible_effect": "Parked devices survive a daemon restart and are retired when their session ends. TestParkedDevicesSurviveADaemonRestart covers this.",
+      "failure_mode": "An unreadable file starts empty, which is the old behaviour. A device parked but missing from owned is silently dropped.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change parks owned devices on release and has the reaper power them off once their session ends. I read all five files in full and found no compile or logic errors, and the new tests are consistent with the fake provider. I filed three findings. The first is a \"fix\": a parked device that the user shut down and rebooted by hand is powered off as AO's, because the stopped-device check only runs inside `Open`. The other two are \"consider\": the parked record is deleted and saved before the power-off, and the lease removal is saved before the device is parked. A hard kill in either window leaves a simulator running with no owner. The `device.md` update matches the code.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 577,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 14,
+      "costUsd": 0.3795718
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3795718,
+    "usage": {
+      "input": 16,
+      "output": 13891,
+      "cacheRead": 445898,
+      "cacheWrite": 78416
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 14,
+    "durationMs": 114833,
+    "stop": "complete",
+    "notices": []
+  }
+}

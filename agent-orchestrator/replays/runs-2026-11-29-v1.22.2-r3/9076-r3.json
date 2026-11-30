@@ -1,0 +1,133 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r3` of ao-replay-9076-r3 against 9fadf374fc63d8b5808759cdfdb6bd249ed8bc24 (merge-base 9fadf37)",
+    "repository": {
+      "name": "ao-replay-9076-r3"
+    },
+    "base": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+    },
+    "head": {
+      "sha": "371e04dd49ec134916e80218e21ab431d7ac5060",
+      "ref": "ao-replay/9076-r3"
+    },
+    "title": "ao-replay/9076-r3",
+    "description": "fix(devices): record the boot a helper was made for, read before it",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 241,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Boot snapshot now runs synchronously in EnsureReady with no deadline of its own",
+      "body": "The old code recorded boots in a goroutine with a 30s timeout derived from `p.life`. The new `p.currentBoots(ctx)` at line 241 runs `xcrun simctl list devices available -j` inline (`unlistedSimulators`, line 699) while `startMu` is held. It uses the caller's ctx, and the default `p.run` (line 126) adds no timeout. A slow or hung `simctl` delays every hub start. It can also block concurrent `EnsureReady` callers until the caller's ctx or daemon shutdown cancels it. The `Boot` call at line 1014 has the same exposure, but `bootTimeout` bounds it. Consider bounding this read, for example with `context.WithTimeout(ctx, 10*time.Second)`. A timeout makes the read fail, so `currentBoots` returns nil and the hub still starts, only without recorded boots.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/toolchain_test.go",
+      "line": 984,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Hub-start test no longer exercises EnsureReady's recording",
+      "body": "`TestHubStartRecordsEverySimulatorsBoot` now calls `currentBoots` and `storeBootsLocked` by hand. That re-implements what `EnsureReady` does at provider.go:241 and 257. If someone drops or reorders those two lines in `EnsureReady`, for example by reading the boots after `startHub`, no test fails. The test now checks the helpers and not the wiring. The `Boot` path is covered end to end by the new test. The hub-start path has no equivalent.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "EnsureReady reads simulator boots before starting the hub and stores them once the hub is installed, replacing the old async recordBoots",
+      "location": "backend/internal/adapters/device/local/provider.go:241",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:241",
+        "backend/internal/adapters/device/local/provider.go:257",
+        "backend/internal/adapters/device/local/provider.go:699",
+        "backend/internal/adapters/device/local/provider.go:126"
+      ],
+      "equivalent_path": "Old goroutine recordBoots after p.hub = hub (30s timeout on p.life)",
+      "before_after": "Before: the boots were read after the hub started, asynchronously. After: they are read before startHub and stored under p.mu at line 257. A reboot during hub startup is recorded as the old boot, so at worst there is one extra hub replacement.",
+      "visible_effect": "Hub start is slightly slower by one simctl call. A reboot during startup is caught by NoteBooted.",
+      "failure_mode": "If simctl fails, currentBoots returns nil and nothing is recorded. The first sighting then just records the boot, as before. If simctl hangs, EnsureReady blocks until the caller's ctx is cancelled.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot reads the boot before the grid start (when the fresh helper is made) and stores it at the end under p.mu",
+      "location": "backend/internal/adapters/device/local/provider.go:1014",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:1010",
+        "backend/internal/adapters/device/local/provider.go:1040",
+        "backend/internal/adapters/device/local/provider.go:968",
+        "backend/internal/adapters/device/local/provider.go:1108",
+        "backend/internal/adapters/device/local/toolchain_test.go:1077"
+      ],
+      "equivalent_path": "Old recordBoots(recordCtx, device.ID) after restoreQuality, with its own 15s deadline",
+      "before_after": "Before: the boot was read after the stream wait, so a reboot during Boot's finish was recorded as the helper's boot and never caught. After: it is read before the helper starts and stored after restoreQuality, so a later reboot differs from the stored value. ownBoots is cleared by the defer after the store.",
+      "visible_effect": "An outside reboot during Boot's tail now triggers a hub replacement on the next NoteBooted. The new test covers this.",
+      "failure_mode": "If the read fails or the device is absent from the map, helperBoot is empty and nothing is stored, the same as before. Boot's own ctx, which is nearly spent, is not used for the later store.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change moves boot recording to a read before the helper is made and a store afterwards, which fixes the race where an outside reboot during Boot's tail was taken as the helper's boot. The logic holds. Two minor points: the boot read in `EnsureReady` now runs synchronously with no deadline of its own, and the hub-start test no longer covers the `EnsureReady` wiring.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 106,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 8,
+      "costUsd": 0.1488606
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+  },
+  "execution": {
+    "costUsdEstimate": 0.1488606,
+    "usage": {
+      "input": 8,
+      "output": 4540,
+      "cacheRead": 100521,
+      "cacheWrite": 37357
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 8,
+    "durationMs": 36321,
+    "stop": "complete",
+    "notices": []
+  }
+}
