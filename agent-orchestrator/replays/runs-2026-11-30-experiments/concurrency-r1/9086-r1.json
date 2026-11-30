@@ -1,0 +1,151 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9086-r1` of ao-replay-9086-r1 against 707eeff96e6640f0c8a3f4f40e495b1a6c894ec4 (merge-base 707eeff)",
+    "repository": {
+      "name": "ao-replay-9086-r1"
+    },
+    "base": {
+      "sha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4",
+      "ref": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+    },
+    "head": {
+      "sha": "a4542d6c630184148510fd43d2a3a83eb7d32b87",
+      "ref": "ao-replay/9086-r1"
+    },
+    "title": "ao-replay/9086-r1",
+    "description": "fix(devices): power off a simulator AO started once its session ends",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "reviewed": [
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 344,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A device missing from a degraded List is treated as stopped and forgotten, so it never gets powered off",
+      "body": "`retireParked` (l.331-346) and `forgetStoppedLocked` (l.791-805) read `Booted=false` from `Provider.List` as proof the device is off. They then drop `owned` and `parked` without calling Shutdown. The local provider's `List` succeeds even when a platform's listing failed. `listReport` returns `failed[platform]` separately (provider.go:621-667), and `ListPlatform` exists to expose it. `unlistedEmulators` builds an AVD entry from `emulator -list-avds` with `Booted` set only if `runningAVDs` finds it. `runningAVDs` returns nil when `adb devices` errors (provider.go:755-759). So if the hub did not report a running emulator and adb failed or timed out, the emulator is listed as stopped. The PR then forgets it silently and it runs on for nobody, which is the bug this PR fixes. `releaseIfGone` (service.go:894-909) already guards against exactly this degraded listing by using `ListPlatform`. Consider using `ports.DevicePlatformLister` in `retireParked`, and skipping devices whose platform listing failed, before concluding a parked device is off. A similar guard would apply in `forgetStoppedLocked`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/skillassets/using-ao/commands/device.md",
+      "line": 75,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "medium",
+      "title": "\"stays on for another session to take\" omits that it is powered off when the closing session ends",
+      "body": "After `ao device close` without `--shutdown`, the device is parked under the closing session. It is powered off when that session ends if nobody took it (service.go:223-257, 302-385). The added sentence says only that it stays on for another session to take. Lines 76-78 cover the session-end case but speak of a session ending \"releases its device automatically\". They do not say this also applies to a device already closed by hand. An agent reading this may assume a closed device lives indefinitely. A short clause such as \"until your session ends\" would remove the ambiguity.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "finishRelease now parks a still-running owned device under the releasing session instead of just releasing it",
+      "location": "backend/internal/devices/service.go:228",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:228-257",
+        "backend/internal/devices/service.go:760-762",
+        "backend/internal/devices/leasestore.go:117-122"
+      ],
+      "equivalent_path": "Open's rollback (service.go:696-718) and the previous finishRelease, which only released control and optionally shut down.",
+      "before_after": "Before: release control, optionally Shutdown, drop `releasing`. Now: after the same steps it takes s.mu and, if shutdown succeeded, drops owned and parked. Otherwise, if the device is owned, it records parked[key]={session,device} and saves. `releasing` is still cleared by the deferred call after the lock is released (defers run LIFO), so no other session can take the device in between. Open's commit clears parked on a new lease (service.go:760-761).",
+      "visible_effect": "A simulator AO booted is powered off by the reaper once the session that last held it has ended and no other session took it. A device that was already running is never parked and stays on.",
+      "failure_mode": "If Shutdown fails with shutdown=true, the device is still parked when owned, so the reaper retries it later and Close returns DEVICE_SHUTDOWN_FAILED. A failed leases.json write is only logged (leasestore.go:120-122), so a parked record can be lost across a restart and the device stays on; this was the behaviour before the PR.",
+      "evidence_checked": true
+    },
+    {
+      "action": "The reaper powers off parked devices whose session ended (retireParked)",
+      "location": "backend/internal/devices/service.go:306",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:282-300",
+        "backend/internal/devices/service.go:306-385",
+        "backend/internal/devices/service.go:389-395"
+      ],
+      "equivalent_path": "pruneEnded (service.go:533-558), which frees leases of ended sessions and does not shut devices down.",
+      "before_after": "It picks idle parked candidates under s.mu, then does session lookups and List with no lock held. For each ended one it re-checks under s.mu that the entry is unchanged (same session) and still idle. It then deletes parked and owned, marks `releasing`, and unlocks before Shutdown, so Status and Open do not block. On failure it restores owned and parked. The check and the claim happen in one critical section, so a concurrent Open that reserves, boots or commits the device either makes idleLocked false or deletes parked. Whole-pass bound: one 2-minute context (retireTimeout) covers all lookups, the List and every Shutdown. A slow pass delays the next prune pass but not API calls.",
+      "visible_effect": "The device is powered off within about 30 s plus shutdown time after the session ends. Failures are logged at Warn level and retried every tick.",
+      "failure_mode": "If setup is not Ready (for example Developer mode off after a restart), nothing is retired and parked devices stay on. A persistent Shutdown failure retries and logs every 30 s. With a degraded List, a running device can be mistaken for stopped (see the finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Open calls forgetStoppedLocked on every listing",
+      "location": "backend/internal/devices/service.go:676",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:675-680",
+        "backend/internal/devices/service.go:791-805",
+        "backend/internal/adapters/device/local/provider.go:596-667"
+      ],
+      "equivalent_path": "Open's rollback path (service.go:700-717), which also deletes owned and parked.",
+      "before_after": "Under the same s.mu hold that picks and reserves, owned and parked entries for idle devices whose list entry is not booted are dropped and saved. This runs before pickLocked, so the pick sees the corrected ownership.",
+      "visible_effect": "A device AO booted that was shut down externally and later booted by the user is no longer treated as AO's. It is not reused as AO-owned and not powered off when the session ends.",
+      "failure_mode": "It trusts List's Booted flag even when a platform's listing failed (see the finding).",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change parks an owned, still-running device when its lease ends. A reaper pass powers it off once the last holding session has ended and nobody took it. The parked record is persisted in leases.json. I found no locking or ordering defects. Check-and-claim is atomic under s.mu, Shutdown runs outside the lock behind `releasing`, and failures restore the entry. The tests match the behaviour they describe. Two items are left. First, `retireParked` and `forgetStoppedLocked` treat `Booted=false` from a degraded `List` as proof the device is off, which can silently leave an emulator running. Second, device.md's new sentence on `ao device close` omits that the device is powered off when the closing session ends.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 577,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 15,
+      "costUsd": 0.35816299999999995
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+  },
+  "execution": {
+    "costUsdEstimate": 0.35816299999999995,
+    "usage": {
+      "input": 16,
+      "output": 12418,
+      "cacheRead": 441035,
+      "cacheWrite": 75939
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 15,
+    "durationMs": 109864,
+    "stop": "complete",
+    "notices": []
+  }
+}

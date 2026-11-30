@@ -1,0 +1,132 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r3` of ao-replay-9076-r3 against 9fadf374fc63d8b5808759cdfdb6bd249ed8bc24 (merge-base 9fadf37)",
+    "repository": {
+      "name": "ao-replay-9076-r3"
+    },
+    "base": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+    },
+    "head": {
+      "sha": "371e04dd49ec134916e80218e21ab431d7ac5060",
+      "ref": "ao-replay/9076-r3"
+    },
+    "title": "ao-replay/9076-r3",
+    "description": "fix(devices): record the boot a helper was made for, read before it",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 241,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Synchronous simctl read in EnsureReady has no timeout and runs before the hub starts",
+      "body": "The old code read the boots in a goroutine after the hub was set, under a 30s timeout (`p.life`). `currentBoots(ctx)` now runs `xcrun simctl list` inline, while `startMu` is held and before `startHub`. The default `p.run` (provider.go:126) is `process.CommandContext(ctx, ...).CombinedOutput()` with no deadline of its own. ctx here is only the caller's context, cancelled on Close. A wedged CoreSimulator, where `simctl list` hangs, therefore stalls hub start-up. Every `EnsureReady` caller then queues behind `startMu`. The old code could not do this, because the simctl read was off the start path. The ordering is needed, since the read must come before the hub starts. A bounded context for this one call would keep it. For example, `context.WithTimeout(ctx, 15*time.Second)`. A timeout leaves `boots` nil, and `storeBootsLocked` already treats that as a no-op.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1124,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "currentBoots swallows the simctl error, so a skipped boot record in Boot cannot be diagnosed",
+      "body": "If `currentBoots` fails (simctl error), `helperBoot` in Boot (line 1014) stays empty and Boot records nothing for this device. `bootIDs[device.ID]` then keeps whatever `NoteBooted` last wrote during Boot, which is the current boot and not necessarily the helper's. The reboot-during-Boot case this change targets is then still missed. The old code failed the same way, so this is not a regression. `currentBoots` returns nil without a log line, though, so the gap cannot be diagnosed. Consider a Debug log on error.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "EnsureReady reads simulator boots before starting the hub and stores them under p.mu once the hub is set, replacing the old post-start goroutine",
+      "location": "backend/internal/adapters/device/local/provider.go:241",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:238-257",
+        "backend/internal/adapters/device/local/provider.go:126-127",
+        "backend/internal/adapters/device/local/provider.go:1121-1146"
+      ],
+      "equivalent_path": "Previous recordBoots goroutine launched after p.hub was set, with a 30s timeout from p.life",
+      "before_after": "Before: the boots were read after the hub started, asynchronously, so a reboot between start and read was taken as the helpers' boot. After: they are read before startHub, synchronously, and stored at line 257 under p.mu. A reboot after the read reads as a change, giving at worst one extra hub restart.",
+      "visible_effect": "No direct UI. A simulator rebooted outside AO right after hub start is now caught by NoteBooted instead of missed, so touch input is restored.",
+      "failure_mode": "If simctl fails, currentBoots returns nil and storeBootsLocked is a no-op, so no boot is recorded (same as before). If simctl hangs, EnsureReady blocks with no timeout of its own, which is a regression; see the finding at line 241.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot reads the simulator's boot before the grid start that makes the helper, and records it after Boot finishes",
+      "location": "backend/internal/adapters/device/local/provider.go:1012",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:963-974",
+        "backend/internal/adapters/device/local/provider.go:1010-1044",
+        "backend/internal/adapters/device/local/provider.go:1097-1119",
+        "backend/internal/adapters/device/local/streamready.go:42-97",
+        "backend/internal/adapters/device/local/toolchain_test.go:1077-1111"
+      ],
+      "equivalent_path": "Previous recordBoots(recordCtx, device.ID) at the end of Boot, which read simctl after the helper existed, with its own 15s deadline",
+      "before_after": "Before: the boot was read at the end, so a reboot after the helper was made was recorded as the helper's boot. After: it is read at line 1014 before the grid start at line 1020 and stored at 1040-1044 under p.mu. NoteBooted writes bootIDs during Boot but the final store overwrites it with the helper's boot. The ownBoots mark is still cleared by the deferred func at 968-974.",
+      "visible_effect": "A reboot outside AO during Boot's stream wait (up to 25s) is now caught on the next NoteBooted look, so the hub is replaced. Before, it was missed.",
+      "failure_mode": "If the grid start fails, Boot returns before the store, so nothing is recorded. This matches the old behaviour, where a failed Boot returned before recordBoots. If the read fails, helperBoot is empty and nothing is stored. The store itself needs no ctx, so there is no deadline problem at the end.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change moves the boot read to before the helper is made, in EnsureReady and in Boot. That fixes the race where a reboot after the helper was made got recorded as the helper's boot. The new test fails on the old code and passes on the new. It is sound against the simctl fake and the hub handler. Two findings, both at consider. The EnsureReady read is now synchronous and has no timeout, so a hung simctl can stall hub start-up. currentBoots drops simctl errors without logging them.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 106,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 25,
+      "costUsd": 0.4812047
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+  },
+  "execution": {
+    "costUsdEstimate": 0.4812047,
+    "usage": {
+      "input": 12,
+      "output": 7745,
+      "cacheRead": 170280,
+      "cacheWrite": 39060
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 25,
+    "durationMs": 50343,
+    "stop": "complete",
+    "notices": []
+  }
+}

@@ -1,0 +1,140 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r3` of ao-replay-9076-r3 against 9fadf374fc63d8b5808759cdfdb6bd249ed8bc24 (merge-base 9fadf37)",
+    "repository": {
+      "name": "ao-replay-9076-r3"
+    },
+    "base": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+    },
+    "head": {
+      "sha": "371e04dd49ec134916e80218e21ab431d7ac5060",
+      "ref": "ao-replay/9076-r3"
+    },
+    "title": "ao-replay/9076-r3",
+    "description": "fix(devices): record the boot a helper was made for, read before it",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.332",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 241,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Hub start now waits on `simctl list` with no deadline of its own",
+      "body": "The boot snapshot used to be read in a goroutine after the hub was up, under its own 30 s timeout from `p.life`. It is now read synchronously before `startHub`, using EnsureReady's own ctx. That ctx is 10 min in `devices/service.go:359` and 2 min in `provider.go:558` and `provider.go:1173`.\n\nEvery hub start or restart now waits for `xcrun simctl list devices available -j` first (`provider.go:699`). A cold CoreSimulatorService can make that call slow. If simctl hangs, the call uses up the whole start budget, and `startHub` then fails on a spent ctx. That gives a setup error or revive loop where the hub used to start with no boots recorded.\n\nOne option: give the read its own short timeout (for example `context.WithTimeout(ctx, 30*time.Second)`, matching the old bound), so a slow simctl only loses the boot snapshot and the hub still starts.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1014,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Is lastUsedAt already moved when the hub's boot call returns?",
+      "body": "`helperBoot` is read right after `/api/devices/boot` returns. The old code read it after `awaitLiveStream` and `restoreQuality`, which is seconds later.\n\nIf CoreSimulator updates a simulator's `lastUsedAt` only after the hub's boot request has answered, this read gets the previous boot's value. Boot would store that stale value at line 1042. The next `NoteBooted` would then see the real boot as a change and restart the hub, so every viewer disconnects after an ordinary AO boot.\n\nDoes the hub's boot endpoint wait until simctl reports the device Booted, with `lastUsedAt` already updated? If not, should the read move to just before the grid start, after a Booted check?",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "EnsureReady reads every simulator's boot (simctl lastUsedAt) synchronously before starting the hub and stores it under p.mu once the hub is installed",
+      "location": "backend/internal/adapters/device/local/provider.go:241",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:237-257",
+        "backend/internal/adapters/device/local/provider.go:695-735",
+        "backend/internal/adapters/device/local/provider.go:1121-1146",
+        "backend/internal/adapters/device/local/provider.go:1097-1119",
+        "backend/internal/devices/service.go:358-361",
+        "backend/internal/adapters/device/local/provider.go:558-559",
+        "backend/internal/adapters/device/local/provider.go:1173-1175"
+      ],
+      "equivalent_path": "The removed code read the boots in a goroutine after p.hub was set, with a 30 s timeout from p.life; Boot's own record (provider.go:1040-1044) is the sibling store",
+      "before_after": "Before: the boots were read after the hub started, so a reboot during the start looked like the hub's own boot. After: they are read before startHub and stored with p.hub under p.mu (provider.go:249-257). A newer boot that NoteBooted records during the start is overwritten by the older snapshot, which costs at most one extra replacement, as the comment says.",
+      "visible_effect": "NoteBooted (provider.go:1105-1117) compares against these values and restarts the hub when a leased simulator turns up on a different boot; viewers reconnect",
+      "failure_mode": "simctl error: currentBoots returns nil (provider.go:1125-1127) and storeBootsLocked skips the empty map (provider.go:1135), so nothing is recorded, same as before. simctl hang: blocks EnsureReady until its caller's ctx ends (service.go:359, provider.go:558, provider.go:1173), after which startHub fails. Off macOS, unlistedSimulators returns nil at once (provider.go:696-698).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot reads the simulator's boot after the hub boot and before the grid start makes its helper, then stores it when Boot finishes",
+      "location": "backend/internal/adapters/device/local/provider.go:1012-1015",
+      "status": "open",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:963-1046",
+        "backend/internal/adapters/device/local/provider.go:1097-1119",
+        "backend/internal/adapters/device/local/toolchain_test.go:1077-1111",
+        "backend/internal/adapters/device/local/toolchain_test.go:926-935"
+      ],
+      "equivalent_path": "The removed recordBoots call after restoreQuality, under its own 15 s ctx; NoteBooted is skipped while ownBoots is set (provider.go:1110)",
+      "before_after": "Before: the boot was read at the end of Boot, so a reboot outside AO during awaitLiveStream was taken as the helper's boot. After: it is read before /vendor/serve-sim/grid/api/start and stored under p.mu after restoreQuality; the ownBoots mark is cleared by the deferred func (provider.go:968-974) after the store.",
+      "visible_effect": "A reboot outside AO during Boot's finish triggers one hub replacement on the next NoteBooted; TestBootRecordsTheBootItsHelperWasMadeFor covers this and would fail under the old code (it would record boot-outside)",
+      "failure_mode": "If simctl fails or the read uses up Boot's ctx, helperBoot is \"\" and nothing is stored (provider.go:1040), same as the old error path. A stream-start failure returns before the store (provider.go:1035). Still unknown: whether lastUsedAt has already moved when /api/devices/boot returns.",
+      "open_question": "Does the hub's /api/devices/boot answer only after simctl reports the simulator Booted, with lastUsedAt already updated?",
+      "candidates": [
+        "backend/internal/adapters/device/local/hub",
+        "frontend/scripts/dev-prepare.mjs"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR keeps the claim in its body: Boot now reads the simulator's boot before the grid start makes its fresh helper, and EnsureReady reads every simulator's boot before the hub starts. Under the old code, a reboot outside AO during Boot's finish was taken as the helper's own boot; now it is caught on the next look. The new test reproduces that race and would fail under the old code. The locking is correct: storeBootsLocked is only called with p.mu held. Two items, both at consider level and neither a defect. First, EnsureReady now waits on simctl with no timeout of its own before every hub start, where it used to read the boots in a goroutine with a 30 s bound. Second, an open question: has lastUsedAt already moved when the hub's boot call returns? If not, every ordinary AO boot would be followed by a spurious hub restart. The two changed tests are darwin-only, like their neighbours.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 106,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 14,
+      "costUsd": 0.3947946
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3947946,
+    "usage": {
+      "input": 14,
+      "output": 7429,
+      "cacheRead": 204168,
+      "cacheWrite": 41065
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 14,
+    "durationMs": 72292,
+    "stop": "complete",
+    "notices": []
+  }
+}

@@ -1,0 +1,181 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9055-r1` of ao-replay-9055-r1 against 16ae7588fe8c5a9b67e995296cde180b079da91c (merge-base 16ae758)",
+    "repository": {
+      "name": "ao-replay-9055-r1"
+    },
+    "base": {
+      "sha": "16ae7588fe8c5a9b67e995296cde180b079da91c",
+      "ref": "16ae7588fe8c5a9b67e995296cde180b079da91c"
+    },
+    "head": {
+      "sha": "fb22a438eafe7cc3e1dba99681e052223caacee3",
+      "ref": "ao-replay/9055-r1"
+    },
+    "title": "ao-replay/9055-r1",
+    "description": "fix(chat): take files while an archived chat restores",
+    "author": "Dhruv Sharma"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.332",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx",
+      "frontend/src/renderer/components/chat/ChatComposer.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.test.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.test.tsx",
+      "frontend/src/renderer/hooks/useConversation.ts"
+    ],
+    "reviewed": [
+      "frontend/src/renderer/components/chat/ChatComposer.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.ts",
+      "frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.test.tsx",
+      "frontend/src/renderer/hooks/useConversation.test.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "frontend/src/renderer/hooks/useConversation.ts",
+      "line": 1262,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A second restore for the same session can lose its `restoresInFlight` entry before it finishes",
+      "body": "`restoresInFlight` is a module-level map shared by every `useConversationCommands` instance in the renderer, keyed by `host:session`. Suppose two restores for the same key overlap, for example two surfaces of the same session in one window, each with its own `resume` mutation. Restore B's `set` overwrites A's promise. When A settles first, its `finally` calls `restoresInFlight.delete(key)` and removes B's entry while B is still running. From then on, `useStageAttachments` (line 2438) finds nothing to wait for and POSTs `/attachments` before B has brought the worktree back. That is the failure this map is meant to prevent. I did not confirm that two resumes can really overlap: `resumingAgent` is shared through `useIsMutating`, but I did not check whether every caller checks it. The guard is cheap either way: delete only when the entry is still yours (`if (restoresInFlight.get(key) === restore) restoresInFlight.delete(key)`), or reuse the restore already in flight instead of starting a second one.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Staging an attachment while an archived session restores waits for the restore before POSTing /attachments",
+      "location": "frontend/src/renderer/hooks/useConversation.ts:2438",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/hooks/useConversation.ts:1243-1268",
+        "frontend/src/renderer/hooks/useConversation.ts:2433-2446",
+        "frontend/src/renderer/hooks/useFileAttachments.ts:540-561",
+        "frontend/src/renderer/hooks/useFileAttachments.ts:562-583"
+      ],
+      "equivalent_path": "The restore branch of the resume mutation: restoreSession, then invalidateSession (useConversation.ts:1249-1268)",
+      "before_after": "The resume mutation registers the restore promise under `${hostId ?? 'local'}:${sessionId}` right after calling restoreSession and removes it in `finally`. Staging finishes toWireAttachments, then awaits that same key's promise, so the POST reaches a restored worktree. The mutation keeps waiting on invalidateSession after the entry is gone, but by then the worktree is back, so staging can go ahead.",
+      "visible_effect": "The chip stays pending until the restore settles, then attaches with the staged path.",
+      "failure_mode": "If the restore rejects with SESSION_RESTORE_FAILED, the `await` in staging throws. useFileAttachments catches it and shows an attach error (useFileAttachments.ts:554-561 / 575-582), so the failure is visible. Staging does not watch the abort signal while it waits, so removing the file during the wait still POSTs once the restore is done (prepareEach drops the result afterwards, at line 550). Two overlapping restores for the same key can drop each other's entry (see finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "The composer gets onStageAttachments while a restore is in flight",
+      "location": "frontend/src/renderer/components/chat/SessionChatSurface.tsx:955",
+      "status": "open",
+      "evidence": [
+        "frontend/src/renderer/components/chat/SessionChatSurface.tsx:219",
+        "frontend/src/renderer/components/chat/SessionChatSurface.tsx:955",
+        "frontend/src/renderer/hooks/useConversation.ts:1243-1268",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:813"
+      ],
+      "equivalent_path": "Active sessions, which always get stageAttachments",
+      "before_after": "`terminated` is `!sessionIsActive(session)` (line 219), so any non-active session resumes through the restore branch, and that branch registers restoresInFlight. `resumingAgent` comes from useIsMutating on the same mutation key, so it turns true once the mutation starts. The mutation stays pending until invalidateSession has refetched, so sessionIsActive should already be true when resumingAgent goes back to false.",
+      "visible_effect": "Attach controls are enabled during the first message's restore of an archived chat.",
+      "failure_mode": "When the restore fails, resumingAgent goes false and the session is still inactive, so onStageAttachments becomes undefined again and canAttach turns false. Staging already in flight fails and shows an error.",
+      "open_question": "Is SessionChatSurface also used for archived Cloud sessions? The removed comment compared this to an archived Cloud chat. If it is, does a Cloud restore make the POST to /sessions/{id}/attachments valid while it is under way?",
+      "candidates": [
+        "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+        "frontend/src/renderer/lib/restore-session.ts"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Files can be attached (paste, drop, picker) during an optimistic send and survive that send's acceptance",
+      "location": "frontend/src/renderer/components/chat/ChatComposer.tsx:2444-2446",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:697",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:929-932",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:954-956",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:1174-1182",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:1188-1219",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:1273-1278",
+        "frontend/src/renderer/hooks/useFileAttachments.ts:673-687",
+        "frontend/src/renderer/lib/chat-drafts.ts:1656-1695"
+      ],
+      "equivalent_path": "Attaching while idle (same acceptsFiles / attachFiles path)",
+      "before_after": "attachBlocked no longer counts draftMutationPending while optimisticSend is true. The strip shows only attachments whose ids are not in the delivery's sent list. On acceptance, applyAcceptedDraftResult skips fileAttachments.clear() while preparing, because clear() bumps the generation and would drop the pending staging. It removes only the committed attachments that the cleared draft does not keep. Pending files live in pendingAttachments, not in attachmentsRef, so they are not touched.",
+      "visible_effect": "The new file's chip stays and is sent with the next message (the new optimistic test covers this).",
+      "failure_mode": "clearAcceptedDraft without a draftScope still calls clear() unconditionally (line 1192). optimisticSend needs a pending composerMutation, which only a draftScope produces, so that path is not hit.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Tests that a file staged while an archived chat is being restored waits for the restore, and is rejected with SESSION_RESTORE_FAILED if the restore fails",
+      "location": "frontend/src/renderer/hooks/useConversation.test.tsx:1715",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/hooks/useConversation.ts:1250-1263",
+        "frontend/src/renderer/hooks/useConversation.ts:2431-2448",
+        "frontend/src/renderer/lib/attachment-uploads.ts:72-75",
+        "frontend/src/renderer/hooks/useConversation.test.tsx:1715-1764",
+        "frontend/src/renderer/hooks/useConversation.test.tsx:1668-1682"
+      ],
+      "equivalent_path": "The sibling test 'shows the message at once, restores, then sends it once after the restore' (useConversation.test.tsx:1684-1713) checks the same ordering for the message POST. Production code: resume stores the restore promise in restoresInFlight under `${hostId ?? \"local\"}:${sessionId}` (useConversation.ts:1250-1263), and useStageAttachments awaits that promise before POSTing /attachments (useConversation.ts:2437-2439).",
+      "before_after": "For inline data, toWireAttachments resolves within a few microtasks (attachment-uploads.ts:72-75). That means the single `await act(async () => {})` flush at test line 1732 is enough for an unguarded POST to show up, so the assertion at 1733 would catch a missing await. On failure, the restore promise throws with code SESSION_RESTORE_FAILED (useConversation.ts:1254-1256). The staging promise inherits that rejection, which the assertion at test line 1762 checks.",
+      "visible_effect": "The staged-file paths come back only after RESTORE has been POSTed (test line 1740). If the restore fails, no /attachments POST happens (test line 1763).",
+      "failure_mode": "If the restore fails, staging rejects with SESSION_RESTORE_FAILED and sends nothing. The entry is deleted in `finally` (useConversation.ts:1261-1263), so a later stage call does not wait on a stale promise.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "**Batch 1 of 2.** The change does what it says, with one possible gap when two restores of the same session overlap.\n\n**What works:**\n- The composer accepts files during an optimistic send, and new files survive that send landing. On acceptance it skips the attachment-clearing step while a file is still being staged, so the pending staging is not thrown away.\n- An archived chat gets the staging callback once its restore is under way. Staging waits on a per-session restore promise before it POSTs the files.\n- The tests check what their names say.\n\n**The gap (one \"consider\"):** the restore promises live in a single module-level map shared across the renderer. If two restores of the same session overlap, the first one to finish deletes the second one's entry. Staging after that no longer waits, and its POST can reach the session before the second restore has brought the worktree back. I did not confirm that two restores can actually overlap.\n\n**Left open:** whether archived Cloud sessions also go through this new path. The comment this change removed compared the case to an archived Cloud chat.\n\n**Batch 2 of 2.** I found no problems in the two new tests in `frontend/src/renderer/hooks/useConversation.test.tsx` (the only file in this part).\n\n- **Restore succeeds (line 1715):** this test would catch a regression. Small inline files are prepared within a few ticks, so the single empty `act` flush at line 1732 is enough for an unguarded attachments upload to show up. If the wait on the restore in `useStageAttachments` were removed, the assertion at line 1733 would fail.\n- **Restore fails (line 1743):** the test confirms that staging rejects with the `SESSION_RESTORE_FAILED` code that `resume` attaches (`useConversation.ts:1255`). It also confirms that only the restore request is sent, no attachments upload.\n\nThe test helpers they use (`deferred`, `archivedClient`, `paths`, `RESTORE`) are defined in the same file and fit how the tests use them. I have no risk facts or judgement calls to report.",
+  "batches": [
+    {
+      "label": "Batch 1 of 2",
+      "files": 5,
+      "lines": 101,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 18,
+      "costUsd": 0.5701082
+    },
+    {
+      "label": "Batch 2 of 2",
+      "files": 1,
+      "lines": 52,
+      "maxRisk": 2,
+      "status": "reviewed",
+      "turns": 10,
+      "costUsd": 0.2618454
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "16ae7588fe8c5a9b67e995296cde180b079da91c"
+  },
+  "execution": {
+    "costUsdEstimate": 0.8319536,
+    "usage": {
+      "input": 38,
+      "output": 15120,
+      "cacheRead": 615908,
+      "cacheWrite": 81244
+    },
+    "calls": 2,
+    "callsWithOutput": 2,
+    "turns": 28,
+    "durationMs": 110399,
+    "stop": "complete",
+    "notices": []
+  }
+}

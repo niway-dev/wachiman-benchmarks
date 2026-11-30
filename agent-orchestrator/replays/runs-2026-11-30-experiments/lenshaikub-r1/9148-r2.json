@@ -1,0 +1,166 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9148-r2` of ao-replay-9148-r2 against 647bd68994e83060e3c415c45a15f4d50c63572b (merge-base 647bd68)",
+    "repository": {
+      "name": "ao-replay-9148-r2"
+    },
+    "base": {
+      "sha": "647bd68994e83060e3c415c45a15f4d50c63572b",
+      "ref": "647bd68994e83060e3c415c45a15f4d50c63572b"
+    },
+    "head": {
+      "sha": "3b55164c155f14a32052dfa209381f2b5d7c4c63",
+      "ref": "ao-replay/9148-r2"
+    },
+    "title": "ao-replay/9148-r2",
+    "description": "fix(mobile): keep remembered / lists to their own agent and project",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "packages/mobile/lib/chat/rememberedSkills.test.ts",
+      "packages/mobile/lib/chat/rememberedSkills.ts",
+      "packages/mobile/lib/chat/useConversation.ts",
+      "packages/mobile/lib/chat/useConversation.turnOptions.test.tsx"
+    ],
+    "reviewed": [
+      "packages/mobile/lib/chat/rememberedSkills.ts",
+      "packages/mobile/lib/chat/useConversation.ts",
+      "packages/mobile/lib/chat/rememberedSkills.test.ts",
+      "packages/mobile/lib/chat/useConversation.turnOptions.test.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/mobile/lib/chat/useConversation.ts",
+      "line": 237,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Outgoing agent's skills are still remembered under the new agent at a switch",
+      "body": "`setSkills([])` here runs in an effect, so it only takes effect on the next render. In the render where the snapshot's harness changes, `conversation.skills` still holds the outgoing agent's list. In `ChatSessionScreen.tsx:379-382`, `skillsHarness` is derived from `conversation.snapshot?.harness`, and the effect that calls `rememberChatSkills` depends on both `skillsHarness` and `conversation.skills`. In that commit it therefore runs with the new harness and the old skills, and `rememberChatSkills` stores them under `host|newHarness|project`. The follow-up render has `skills === []`, which `rememberChatSkills` ignores because of its `!skills.length` guard, so the stale entry stays. The New task page then offers the outgoing agent's skills for the new agent, which is the case this PR sets out to prevent. I read both sides, but did not run it. The new test only checks `conversation.skills`, so it does not cover this. Fix: in `ChatSessionScreen`, remember only skills read for the current harness. For example, have the hook expose the harness the skills were loaded for and skip the call when it differs from `skillsHarness`. Or clear `skills` in the same render as the harness change, for instance by deriving it from state keyed by harness.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/mobile/lib/chat/useConversation.ts",
+      "line": 401,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "[lens between] A stale load's continuation deletes the newer load's in-flight cache entry",
+      "body": "Sequence with cache key K:\n\n1. `loadSkills` for claude-code calls `skillsCache.load(K, …)` at line 398, which stores pending entry P_A.\n2. The agent switches to codex. The effect at lines 236-237 deletes K and clears `skills`.\n3. The user opens \"/\" again, so `loadSkills` for codex calls `skillsCache.load(K, …)` and stores pending entry P_B.\n4. P_A resolves. `asyncValueCache.ts:66` does not store it because `entries.get(K)` is P_B. The continuation at line 400 then sees `harnessRef.current` (codex) !== `harness` (claude-code) and runs `skillsCache.delete(K)` at line 401, which removes P_B.\n5. While P_B is still in flight, any further `loadSkills` for codex finds no entry and sends a second `/skills` request. When P_B resolves, `asyncValueCache.ts:66` does not store it either, so the 30 s cache is not filled.\n\nNo value is shown wrongly. The cost is a duplicate request and a cache miss. The fix is to delete only when the entry is still the one this call stored, for example by checking identity before deleting.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/mobile/lib/chat/useConversation.ts",
+      "line": 236,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "[lens twice] Agent switch writes the outgoing agent's skills into the new agent's remembered list",
+      "body": "The switch clear is correct for the hook's own state, but the remember write happens in the same commit before that clear takes effect.\n\nSequence: a chat runs claude-code and the user has opened \"/\", so `conversation.skills` holds the claude list S_claude, and `rememberChatSkills` has stored it under `host|claude-code|P`. Then a refresh reads a snapshot whose harness is now `codex`.\n\n1. Render R: `snapshot.harness` is `codex` (useConversation.ts:209-215). `conversation.skills` is still S_claude, since no `setSkills` has run yet. `skillsHarness` is `codex` (ChatSessionScreen.tsx:379).\n2. Passive effects for R run in declaration order. The switch effect runs first (useConversation.ts:216-238) and only schedules `setSkills([])`. The effect in ChatSessionScreen.tsx:380-382 then runs in the same flush because its `skillsHarness` dependency changed. Its closure still holds S_claude, so it calls `rememberChatSkills(host, \"codex\", P, S_claude)` (rememberedSkills.ts:24-27).\n3. The re-render from `setSkills([])` makes the effect run again with `[]`, and `rememberChatSkills` returns early on an empty list (rememberedSkills.ts:25). The bad entry stays.\n\nResult: `host|codex|P` (and `host|codex|` when the chat has no project) keeps claude's list until a codex chat's `loadSkills` returns a non-empty list. A New task for codex then lists claude-only commands first (`rememberedChatSkills` at rememberedSkills.ts:33-35, merged first in spawnSkills.ts:24). That is the outcome this diff is meant to prevent, and nothing shows an error. The added test at turnOptions.test.tsx clears the hook's state but never checks the remembered list, so it does not catch this.\n\nSuggested fix: tie the list to the harness it was read for (for example, keep `{ harness, skills }` in state and have the screen remember only when that harness equals `skillsHarness`), so the render that still holds the outgoing list cannot write it under the new agent.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/mobile/lib/chat/rememberedSkills.ts",
+      "line": 26,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "[lens twice] Standalone New task loses built-in \"/\" commands when only project chats have reported",
+      "body": "Before this change, every chat (project or not) also wrote the machine-wide `host|agent|` list, so a standalone New task got the built-in commands such as `/compact` from any chat. Now `rememberChatSkills` writes only the project key when a project is set (line 26), and `rememberedChatSkills` falls back only to the `host|agent|` list (line 34).\n\nSequence: a user has chats only in project P1 and starts a standalone task for claude-code. `rememberedChatSkills(host, \"claude-code\", undefined)` returns [] because only `host|claude-code|P1` was written. `loadSpawnSkills` (spawnSkills.ts:20-24) returns only the scanned user skills, with no built-ins, and there is no sign that the built-ins were left out. The comment at rememberedSkills.ts:5-7 states this is intended, so please confirm it is the wanted behavior. If built-ins should always be offered, the no-project key would need to be fed from the built-in part of the list.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/mobile/lib/chat/useConversation.ts",
+      "line": 187,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "[lens twice] Skills state is not reset when the conversation changes, unlike the catalog",
+      "body": "The cache-key effect (useConversation.ts:302-322) resets pages, loading and savedShown, but not `skills` (state at line 187). The turn-options catalog gets an explicit reset for a new conversation (lines 216-228), and the skills state does not. If `ChatSessionScreen` is reused for another session without a remount (`app/session/[id].tsx:141` passes no key), the same effect at ChatSessionScreen.tsx:380-382 would write session A's list under session B's agent and project until B's `loadSkills` answers. I did not confirm whether the router remounts the screen on each session change, so please check. If it does not, reset `skills` in the cache-key effect.",
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Switching a chat's agent now drops the cached and shown \"/\" skills list, and loadSkills discards a read started for the outgoing agent",
+      "location": "packages/mobile/lib/chat/useConversation.ts:235",
+      "status": "closed",
+      "evidence": [
+        "packages/mobile/lib/chat/useConversation.ts:230-238",
+        "packages/mobile/lib/chat/useConversation.ts:394-409",
+        "packages/mobile/lib/chat/ChatSessionScreen.tsx:379-382",
+        "packages/mobile/lib/chat/asyncValueCache.ts:44-68",
+        "packages/mobile/lib/chat/rememberedSkills.ts:24-35"
+      ],
+      "equivalent_path": "Turn-options catalog handling at the same switch (useConversation.ts:230-234, 358-391) bumps a request counter, deletes the cache, clears state, and drops loads whose harness no longer matches. The skills path now mirrors this.",
+      "before_after": "Before: skillsCache and skills state survived a harness switch, so the outgoing agent's list was shown and remembered for the new one. After: the cache entry and state are cleared at the switch and a stale in-flight load returns [] without setting state. The stale branch also deletes the cache entry. The cache drops the pending entry on delete, since asyncValueCache.ts:66 only stores a result when the entry is still the same pending one.",
+      "visible_effect": "The \"/\" menu in the chat empties at a switch and refills for the new agent. The New task page reads the list via rememberedChatSkills, which is fed by ChatSessionScreen.tsx:381.",
+      "failure_mode": "The remember effect in ChatSessionScreen runs in the same commit as the harness change with the old skills still in state, so the outgoing list is stored under the new harness key (see finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "rememberChatSkills now stores a chat's list under its own project key only, and rememberedChatSkills falls back to the no-project list",
+      "location": "packages/mobile/lib/chat/rememberedSkills.ts:26",
+      "status": "closed",
+      "evidence": [
+        "packages/mobile/lib/chat/rememberedSkills.ts:24-35",
+        "packages/mobile/lib/spawnSkills.ts:20-24",
+        "packages/mobile/lib/chat/ChatSessionScreen.tsx:381"
+      ],
+      "equivalent_path": "The sole caller is the effect at ChatSessionScreen.tsx:380-382. The only reader is loadSpawnSkills in spawnSkills.ts:20, which merges the remembered list with the scanned one.",
+      "before_after": "Before: every chat also wrote a machine-wide key, so a project's own skills leaked to other projects. After: only a chat with no project writes the machine-wide key. A new task in a project with no remembered list of its own now starts from the list a chat with no project reported, or from the scan alone.",
+      "visible_effect": "The New task \"/\" list no longer shows another project's skills. Built-ins such as /compact are not carried over from a project chat to a new task in a different project until a standalone chat of that agent has reported.",
+      "failure_mode": "No error. The list is simply shorter until the scan answers. Offline, it is empty.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The remembered-skills keying change is sound and the new tests match the code. One gap remains: at an agent switch the screen's remember effect still stores the outgoing agent's skills under the new agent. That effect runs in the same commit as the harness change, before `setSkills([])` applies.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 4,
+      "lines": 65,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 46,
+      "costUsd": 0.19224285000000002
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "647bd68994e83060e3c415c45a15f4d50c63572b"
+  },
+  "execution": {
+    "costUsdEstimate": 0.19224285000000002,
+    "usage": {
+      "input": 8,
+      "output": 4239,
+      "cacheRead": 97047,
+      "cacheWrite": 35449
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 46,
+    "durationMs": 72127,
+    "stop": "complete",
+    "notices": []
+  }
+}

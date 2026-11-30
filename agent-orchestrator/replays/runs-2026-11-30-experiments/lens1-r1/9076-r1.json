@@ -1,0 +1,174 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r1` of ao-replay-9076-r1 against f10c84ce6b2c3ed2b0e49913f58998063a6a600e (merge-base f10c84c)",
+    "repository": {
+      "name": "ao-replay-9076-r1"
+    },
+    "base": {
+      "sha": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e",
+      "ref": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e"
+    },
+    "head": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "ao-replay/9076-r1"
+    },
+    "title": "ao-replay/9076-r1",
+    "description": "fix(devices): restart the device hub when a simulator boots outside AO\nfix(devices): catch outside reboots nobody was watching",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/ports/device.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/ports/device.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1106,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Hub is torn down even while another device's Boot is in flight",
+      "body": "`NoteBooted` replaces the hub when it sees an outside boot, and the only guards are that device's own `ownBoots` mark, `replacingHub`, `closed` and `hub != nil` (line 1106). It never checks whether `Boot` is running for a different simulator. `restartHub` cancels the hub (line 1161) and sets `p.hub = nil` (line 1168). `hubRaw` goes through `p.Hub`, which returns \"device support is not running\" while the hub is nil (lines 577-582, 1439), and nothing re-runs EnsureReady for it. If session B's `Boot` is between the hub's boot call and the grid start, the grid start fails. For a simulator B started, line 1022 then tries `p.Shutdown`, which also goes through the hub and also fails. That leaves B's simulator running with `device.Booted=false`, and nobody shuts it down. Every other hub call (List, quality, screenshot) fails for the whole restart window, which can last tens of seconds. Defer the replacement while any `ownBoots` entry exists, or retry it afterwards. Today `bootIDs` is already updated to the new boot at line 1102, so a skipped replacement is never retried. Leave `bootIDs` unchanged when the replacement is skipped.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 728,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Is simctl's lastUsedAt really moved only by a boot?",
+      "body": "The whole detection rests on `lastUsedAt` changing on every boot and only then (comment at line 692). A false positive is expensive: it restarts the hub and drops every viewer's stream, for all sessions. Is `lastUsedAt` also updated by shutdown, `simctl launch`, `install` or `openurl`? If it is, an agent's routine `simctl` calls on a running simulator would trigger repeated hub restarts. Please say how you verified this, ideally with a note in the comment. It would also help to have a guard, such as requiring the simulator to have been seen not Booted between the two sightings.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1148,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "restartHub has no test",
+      "body": "All the new tests replace `replaceHub` with a fake (`fakeReplacements`, toolchain_test.go:862), so the real `restartHub` is never run. Nothing covers cancelling and waiting on `hub.done`, clearing `p.hub`, `EnsureReady` after the clear, the `errProviderClosed` early return, the failure path that hands over to `reviveHub`, or `replacingHub` being reset by the defer. A bug there would leave the hub down or `replacingHub` stuck true, which silently disables the feature. A test with a fake hub process and `lookPath` stubs would cover it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1161,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "[lens between] Hub replacement kills the hub while another device's Boot is using it",
+      "body": "`restartHub` cancels the hub (line 1161) and clears `p.hub` (1167-1169) without checking for operations already running against that hub. `NoteBooted` can start it at any time, because `LiveLease` polls it for every leased device (`service.go:905`). It is not tied to the device being booted.\n\nSequence:\n1. Session S1 opens iOS simulator B. `Boot` sets `ownBoots[B]` (986), resets the helper (988) and posts `/api/devices/boot` (993). Later steps are the grid start (1015) and `awaitLiveStream` (1032), so this takes seconds to tens of seconds.\n2. Meanwhile the user reboots simulator A, which S2 leases, from Xcode. S2's viewer poll calls `LiveLease` and then `NoteBooted(A)`. The `BootID` differs from the recorded one, and `ownBoots[A]` is unset because the mark is per device (1106). `NoteBooted` starts `replaceHub` (1113).\n3. `restartHub` calls `hub.cancel()`, which kills the hub process tree. B's in-flight `hubJSON` call fails.\n4. If B's boot had already powered the simulator on and the failure hits the grid start at 1015, `Boot` takes the `startedHere` cleanup path and calls `p.Shutdown` (1024). That goes through `hubJSON` and `p.Hub`, which returns \"device support is not running\" while `p.hub` is nil (580-581). The shutdown fails and is only logged at 1025. The simulator stays powered on, and nobody owns it because the open failed.\n\nNothing in `NoteBooted` or `restartHub` defers the replacement while `ownBoots` has any entry or a `Boot` is in flight. So an outside reboot of one simulator can fail an unrelated session's open and leak a running simulator.\n\nFix: have `restartHub` wait while any `Boot` is running, for example a counter of in-flight Boots that `restartHub` waits on or retries after. Alternatively, make `Boot`'s cleanup tolerate the replaced hub by waiting for the new one.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "The device service tells a BootWatcher provider which boot a running leased simulator is on, on each LiveLease",
+      "location": "backend/internal/devices/service.go:905",
+      "status": "open",
+      "evidence": [
+        "backend/internal/devices/service.go:901-908",
+        "backend/internal/adapters/device/local/provider.go:1093-1115",
+        "backend/internal/adapters/device/local/provider.go:1148-1180",
+        "backend/internal/adapters/device/local/provider.go:1438-1441"
+      ],
+      "equivalent_path": "Boot's resetSimulatorHelper (provider.go:1188), which gives a fresh stream helper only for boots that go through AO",
+      "before_after": "Before: LiveLease only refreshed Booted from the cached list (service.go:901-902). After: it also calls NoteBooted for running devices. The provider compares BootID (simctl lastUsedAt) with the last recorded one and, on a change that AO did not start, restarts the hub in the background.",
+      "visible_effect": "After an outside reboot, viewers briefly drop and reconnect, and touch input works again. If detection misfires, all viewers see an unexpected stream reconnect.",
+      "failure_mode": "A simctl list failure gives an empty BootID, so NoteBooted returns early and nothing happens. If a restart fails, reviveHub retries with backoff. A restart during another device's Boot can fail that Boot (see finding).",
+      "open_question": "Does simctl's lastUsedAt change only on boot?",
+      "evidence_checked": true
+    },
+    {
+      "action": "Bounds on the new hub replacement and boot recording waits",
+      "location": "backend/internal/adapters/device/local/provider.go:1148",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:1148-1180",
+        "backend/internal/adapters/device/local/provider.go:254-258",
+        "backend/internal/adapters/device/local/provider.go:1035-1040",
+        "backend/internal/adapters/device/local/provider.go:356-384"
+      ],
+      "equivalent_path": "reviveHub (provider.go:528), which retries EnsureReady with backoff under a 2-minute context per attempt",
+      "before_after": "restartHub waits at most 5 s for hub.done, then EnsureReady runs under a 2-minute context. startHub's own readiness wait is capped at 30 s. replacingHub stays true for the whole run, so at most about 2 minutes of replacement suppression. recordBoots in Boot has its own 15 s deadline via WithoutCancel, and the hub-start recording has a 30 s deadline from p.life.",
+      "visible_effect": "LiveLease never blocks on the restart, because it is started with `go`. The simctl listing it adds runs only in goroutines or in Boot.",
+      "failure_mode": "If EnsureReady fails, restartHub logs and hands over to reviveHub, which loops until the hub is up. The hub is down for that whole time, and every device call fails with 'device support is not running'.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot marks the simulator as an expected boot, then records its boot ID afterwards",
+      "location": "backend/internal/adapters/device/local/provider.go:984",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:964-990",
+        "backend/internal/adapters/device/local/provider.go:1035-1040",
+        "backend/internal/adapters/device/local/provider.go:1121-1144"
+      ],
+      "equivalent_path": "Boot's existing simulatorBooted check (line 980), which uses simctl state at call time",
+      "before_after": "The mark is set only on the path that resets the helper, and a defer clears it on every return. The recorded boot is written just before a successful return. If recordBoots fails (simctl error, empty lastUsedAt), the old boot stays recorded, and the next NoteBooted sees a change and restarts the hub once for AO's own boot.",
+      "visible_effect": "At worst, one extra hub restart after an AO-initiated boot.",
+      "failure_mode": "The extra restart happens silently, apart from an Info log line.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change is coherent and its core logic holds up. It records each simulator's boot, notes boots from LiveLease and restarts the hub for a boot AO did not start. The new unit tests are sound on read-through. I raised three findings. First, the hub restart can break another session's in-flight Boot and leak a running simulator. Second, I'm unsure `lastUsedAt` changes only on boot, and a false positive restarts the hub for everyone. Third, `restartHub` itself is never exercised by a test. I read the code only and did not run it.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 467,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 37,
+      "costUsd": 0.9101121999999999
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e"
+  },
+  "execution": {
+    "costUsdEstimate": 0.9101121999999999,
+    "usage": {
+      "input": 12,
+      "output": 14646,
+      "cacheRead": 244020,
+      "cacheWrite": 61324
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 37,
+    "durationMs": 99582,
+    "stop": "complete",
+    "notices": []
+  }
+}

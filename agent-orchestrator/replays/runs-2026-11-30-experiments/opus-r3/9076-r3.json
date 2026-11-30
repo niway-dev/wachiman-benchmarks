@@ -1,0 +1,142 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r3` of ao-replay-9076-r3 against 9fadf374fc63d8b5808759cdfdb6bd249ed8bc24 (merge-base 9fadf37)",
+    "repository": {
+      "name": "ao-replay-9076-r3"
+    },
+    "base": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+    },
+    "head": {
+      "sha": "371e04dd49ec134916e80218e21ab431d7ac5060",
+      "ref": "ao-replay/9076-r3"
+    },
+    "title": "ao-replay/9076-r3",
+    "description": "fix(devices): record the boot a helper was made for, read before it",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.332",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 241,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Hub start now waits on an unbounded simctl list",
+      "body": "The boot snapshot used to run in a goroutine after the hub was up, with its own 30 s cap. It now runs inline before `startHub`, still holding `startMu`, and uses EnsureReady's ctx. `p.run` has no timeout of its own (`process.CommandContext`, line 126-128). The callers' budgets are 10 min (`devices/service.go:359`) and 2 min (`reviveHub`, line 558; `restartHub`, line 1173). If CoreSimulatorService is slow or hung, `xcrun simctl list` delays every hub start and revive. It can also use up the 2-minute restart budget that `startHub`'s ready wait shares, so a restart that would have worked fails and goes into backoff. Reading the snapshot before the hub starts is the right fix for the ordering. Consider giving it its own short deadline, e.g. `context.WithTimeout(ctx, 30*time.Second)` like the removed code had. A timeout already degrades to \"nothing recorded\" (line 1125-1127).",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/toolchain_test.go",
+      "line": 974,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Hub-start test doesn't cover the new ordering in EnsureReady",
+      "body": "`TestHubStartRecordsEverySimulatorsBoot` calls `currentBoots` and `storeBootsLocked` directly. The test still passes if EnsureReady reads the boots after `startHub`, or never stores them at all. That makes it a helper test, not a hub-start test. The fix for the hub path (read at line 241, store at line 257) has no regression test. The Boot path does get one in `TestBootRecordsTheBootItsHelperWasMadeFor`.",
+      "anchor": "outside"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1014,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Has simctl updated lastUsedAt by the time the hub's boot call returns?",
+      "body": "`helperBoot` is now read right after `/api/devices/boot` returns. The removed code read it after `awaitLiveStream`. If the hub can answer before CoreSimulator writes the new `lastUsedAt`, the stored value is the previous boot's. The first `NoteBooted` after Boot would then see a 'change' and replace the hub, dropping viewers on every AO boot. Does the hub's boot endpoint wait for `simctl boot` to finish, so `lastUsedAt` has already moved?",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "EnsureReady reads simulator boots synchronously before starting the hub and stores them under p.mu once the hub is set",
+      "location": "backend/internal/adapters/device/local/provider.go:241",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:237-257",
+        "backend/internal/adapters/device/local/provider.go:126-128",
+        "backend/internal/adapters/device/local/provider.go:1123-1129",
+        "backend/internal/adapters/device/local/provider.go:558",
+        "backend/internal/devices/service.go:359-361"
+      ],
+      "equivalent_path": "Previously an async goroutine ran recordBoots with a 30 s p.life-bounded ctx after p.hub was set",
+      "before_after": "Before: the boots were read some time after the hub started, so a reboot in between was taken as the helper's boot. After: they are read before startHub and stored under p.mu next to p.hub = hub. NoteBooted calls during startHub may write bootIDs, which are then overwritten with the earlier values (at worst one extra replace).",
+      "visible_effect": "NoteBooted now catches an outside reboot during hub start and replaces the hub, so touch input works.",
+      "failure_mode": "A simctl error returns nil and nothing is recorded, as before. A slow or hung simctl now blocks hub start until the caller's ctx (2 min or 10 min) ends, because p.run has no timeout of its own.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot reads the simulator's boot before the grid start creates its helper and stores it when Boot finishes",
+      "location": "backend/internal/adapters/device/local/provider.go:1012-1044",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:967-988",
+        "backend/internal/adapters/device/local/provider.go:1097-1118",
+        "backend/internal/adapters/device/local/toolchain_test.go:1077-1111"
+      ],
+      "equivalent_path": "Previously recordBoots(device.ID) ran after awaitLiveStream/restoreQuality with a fresh 15 s ctx",
+      "before_after": "ownBoots stays marked for the whole call, so a NoteBooted during Boot does not replace the hub. Boot then overwrites bootIDs with the boot read before the helper, and the deferred cleanup clears ownBoots.",
+      "visible_effect": "An outside reboot during Boot's finish now replaces the hub on the next look.",
+      "failure_mode": "If currentBoots fails, helperBoot is \"\" and nothing is stored. A grid-start error returns before the store, and the deferred cleanup still clears ownBoots.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change fixes when boots are recorded. Before, both paths took a boot snapshot after the helpers were made: after the hub started (in a background goroutine) and after the stream wait in Boot. A reboot outside AO in that window was taken as the helper's own boot, so the stale helper was never replaced. Now both paths read the boots before the helper exists and store them under p.mu. The Boot path gets a regression test that would have failed on the old code. I found no defects, only three things to consider. First, the hub-start read is now inline and unbounded, so a hung simctl delays or fails hub starts and revives. Second, the hub-start test calls the helpers directly, so the new order inside EnsureReady is untested. Third, a question: does simctl's lastUsedAt already reflect the new boot when the hub's boot call returns?",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 106,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 14,
+      "costUsd": 0.42297199999999996
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+  },
+  "execution": {
+    "costUsdEstimate": 0.42297199999999996,
+    "usage": {
+      "input": 20,
+      "output": 7149,
+      "cacheRead": 324735,
+      "cacheWrite": 42993
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 14,
+    "durationMs": 72880,
+    "stop": "complete",
+    "notices": []
+  }
+}
