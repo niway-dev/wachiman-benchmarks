@@ -1,0 +1,202 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r1` of ao-replay-9076-r1 against f10c84ce6b2c3ed2b0e49913f58998063a6a600e (merge-base f10c84c)",
+    "repository": {
+      "name": "ao-replay-9076-r1"
+    },
+    "base": {
+      "sha": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e",
+      "ref": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e"
+    },
+    "head": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "ao-replay/9076-r1"
+    },
+    "title": "ao-replay/9076-r1",
+    "description": "fix(devices): restart the device hub when a simulator boots outside AO\nfix(devices): catch outside reboots nobody was watching",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.332",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/ports/device.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/ports/device.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 710,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Does simctl's `lastUsedAt` exist, and does it change only on boot?",
+      "body": "The whole feature uses `lastUsedAt` from `xcrun simctl list devices available -j` as the boot identity (lines 692-693, 728). The repository has no other use of this field, and the tests only use JSON fixtures, so I can't tell from the code what simctl actually emits. The field I know from simctl's JSON is `lastBootedAt`. Both ways this can go wrong are silent:\n- If simctl doesn't emit `lastUsedAt`, every `BootID` is empty. `NoteBooted` then returns at line 1094 and the fix does nothing.\n- If the timestamp also moves on other use (an app install or launch, an agent-device attach, or the new hub's helper attaching), `NoteBooted` sees a \"new boot\" at line 1103. It then restarts the whole hub, which drops every viewer's stream. A helper that touches the timestamp on attach could also start a restart loop: the hub-start `recordBoots` (line 254) can read the timestamp before it moves.\n\nWas this checked against real Xcode output across a boot, an install and a launch? If `lastBootedAt` is the stable field, use that one.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1106,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A hub replacement can kill another session's Boot that is still running",
+      "body": "The replacement check only skips when the device that was noticed has a Boot running (`!p.ownBoots[device.ID]`). If session X's simulator is rebooted outside AO while session Y's `Boot` is partway through its hub calls (`/api/devices/boot`, then grid start at line 1015, then the stream wait), `restartHub` cancels the hub at line 1161. Y's hub requests then fail. If grid start fails, Boot shuts the simulator down (lines 1022-1028) and returns an error, so Y's open fails for a reboot that had nothing to do with it. One option is to hold off the replacement while any Boot is in flight (for example, while `len(p.ownBoots) > 0`). Another is to retry it after that Boot ends.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1037,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Recording the boot adds up to 15 s after the boot deadline and ignores cancellation",
+      "body": "`context.WithoutCancel(ctx)` gives `recordBoots` a fresh 15 s budget once the boot has finished. So `Boot` can return up to 15 s after `bootTimeout`, even when the caller (an `ao device open` request) has already given up. simctl is usually fast, so this rarely matters in practice. Still, the user's wait is bounded by `bootTimeout + 15s`, not by `bootTimeout`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/toolchain_test.go",
+      "line": 940,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "The tests that catch reboots nobody was watching skip outside macOS",
+      "body": "`TestOutsideBootAfterAnUnwatchedAOBootIsCaught`, `TestHubStartRecordsEverySimulatorsBoot` and `TestListCarriesSimulatorBoots` skip when GOOS isn't darwin. They have to, because `unlistedSimulators` returns early off macOS (line 697). That means the second commit's behaviour (Boot and hub start recording the boot) only runs where the backend suite runs on macOS. One option is to make the GOOS gate injectable, the way `p.run` already is, so these tests run on Linux CI too.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "LiveLease reports the listed device's boot to the provider on every look",
+      "location": "backend/internal/devices/service.go:905",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:901-908",
+        "backend/internal/devices/service.go:920-946",
+        "backend/internal/adapters/device/local/provider.go:1093-1115",
+        "backend/internal/daemon/device_wiring.go:22-24"
+      ],
+      "equivalent_path": "The existing LiveLease path already copies `listed.Booted` from the cached provider list (TTL 3 s).",
+      "before_after": "Before: only `Booted` was taken from the list. After: if the provider implements `ports.DeviceBootWatcher` and the device is booted, `NoteBooted(listed)` runs synchronously. It only takes `p.mu` and starts the replacement on its own goroutine, so it never blocks the viewer's poll.",
+      "visible_effect": "If a leased simulator turns up on a boot that the provider didn't record, the hub is restarted. Every viewer's stream drops and reconnects through Hub().",
+      "failure_mode": "If the list call fails, there is no device and nothing is noted. If the BootID is empty, the call returns at once. A Boot in service clears `s.listed`, so the next look reads fresh data.",
+      "evidence_checked": true
+    },
+    {
+      "action": "restartHub: stop the running hub and start a new one",
+      "location": "backend/internal/adapters/device/local/provider.go:1148",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:1148-1180",
+        "backend/internal/adapters/device/local/provider.go:340-353",
+        "backend/internal/adapters/device/local/provider.go:192-272",
+        "backend/internal/adapters/device/local/provider.go:528-568",
+        "backend/internal/adapters/device/local/provider.go:1015-1031"
+      ],
+      "equivalent_path": "`Close` (lines 1386-1410) uses the same cancel and 5 s wait. `reviveHub` (lines 528-568) restarts through EnsureReady.",
+      "before_after": "It cancels the hub, so the exit watcher doesn't revive it because `hubCtx.Err` is set. It waits up to 5 s for the hub to exit, clears `p.hub` if that is still the same hub, then calls EnsureReady with a 2-minute budget. On success, EnsureReady retunes the streams and records the boots. `replacingHub` is reset in the defer.",
+      "visible_effect": "While it runs, Hub() returns errors and viewers reconnect. Streams on every device, Android emulators included, are restarted.",
+      "failure_mode": "The whole operation is bounded at about 5 s plus 2 min. If EnsureReady fails for any reason other than closing, `reviveHub` retries without limit until Close. A Boot running at the same time for another device can fail (see the finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Record every simulator's boot when a hub starts (background goroutine)",
+      "location": "backend/internal/adapters/device/local/provider.go:254",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:252-258",
+        "backend/internal/adapters/device/local/provider.go:1121-1144",
+        "backend/internal/adapters/device/local/provider.go:696-736"
+      ],
+      "equivalent_path": "`retune` is also started as a goroutine from EnsureReady, after the hub is set.",
+      "before_after": "It runs one `simctl list` call with a 30 s timeout tied to `p.life`, then sets `bootIDs` for every simulator that has a non-empty boot.",
+      "visible_effect": "None directly. It decides whether a later NoteBooted counts as a reboot outside AO.",
+      "failure_mode": "If simctl fails or times out, nothing is recorded. Each device's first sighting is then recorded without a replacement, so a reboot before that sighting is missed. A reboot between hub start and this goroutine's read is also missed.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot marks its own boot as expected and records it afterwards",
+      "location": "backend/internal/adapters/device/local/provider.go:986",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:964-990",
+        "backend/internal/adapters/device/local/provider.go:1035-1041",
+        "backend/internal/adapters/device/local/toolchain_test.go:1016-1036"
+      ],
+      "equivalent_path": "`resetSimulatorHelper` on the same branch.",
+      "before_after": "The mark is set only when an iOS simulator was really off per simctl. The defer clears it on every return. On success, `recordBoots` runs for that device with its own 15 s budget that ignores cancellation.",
+      "visible_effect": "Boot can return up to 15 s after `bootTimeout`.",
+      "failure_mode": "If the Boot fails, the mark is cleared and nothing is recorded, which the test at toolchain_test.go:1016 covers. If the recording's simctl call fails, the boot stays unrecorded, and the next NoteBooted with a different id triggers a restart.",
+      "evidence_checked": true
+    },
+    {
+      "action": "BootID taken from simctl's lastUsedAt",
+      "location": "backend/internal/adapters/device/local/provider.go:710",
+      "status": "open",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:692-693",
+        "backend/internal/adapters/device/local/provider.go:728"
+      ],
+      "visible_effect": "This decides when the hub is restarted.",
+      "failure_mode": "If the field is missing, the feature does nothing. If it moves on use rather than on boot, the hub restarts without need.",
+      "open_question": "Does real `simctl list devices -j` output include `lastUsedAt`, and does it change only on boot?",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change records a boot identity for each simulator and restarts the whole device hub when a leased simulator is seen booted outside AO. The code matches the PR's claims: one replacement at a time, the expected-boot mark is cleared on every Boot exit, and boots are recorded at hub start and when Boot finishes. The main open question is the signal itself. The code uses simctl's `lastUsedAt` as the boot identity; if it is missing the feature does nothing, and if it moves on ordinary use the hub keeps restarting. Two smaller points: a replacement can break another session's Boot that is still running, and recording the boot can extend Boot past its deadline by up to 15 s.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 467,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 15,
+      "costUsd": 0.6236352
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e"
+  },
+  "execution": {
+    "costUsdEstimate": 0.6236352,
+    "usage": {
+      "input": 18,
+      "output": 11822,
+      "cacheRead": 399116,
+      "cacheWrite": 61460
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 15,
+    "durationMs": 126470,
+    "stop": "complete",
+    "notices": []
+  }
+}

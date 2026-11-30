@@ -1,0 +1,146 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r3` of ao-replay-9076-r3 against 9fadf374fc63d8b5808759cdfdb6bd249ed8bc24 (merge-base 9fadf37)",
+    "repository": {
+      "name": "ao-replay-9076-r3"
+    },
+    "base": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+    },
+    "head": {
+      "sha": "371e04dd49ec134916e80218e21ab431d7ac5060",
+      "ref": "ao-replay/9076-r3"
+    },
+    "title": "ao-replay/9076-r3",
+    "description": "fix(devices): record the boot a helper was made for, read before it",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "xhigh",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 241,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "currentBoots now blocks EnsureReady with no timeout; the old recording was bounded to 30s and off the start path",
+      "body": "The removed goroutine ran `recordBoots` after the hub was up, under `context.WithTimeout(p.life, 30*time.Second)`. `currentBoots(ctx)` now runs `xcrun simctl list` synchronously, before `startHub`, while `EnsureReady` holds `startMu`. The default `p.run` (provider.go:126-128) adds no timeout, so only the caller's deadline bounds it: 10 min from `service.startLocked` (devices/service.go:359-361) and 2 min from `reviveHub` and `restartHub` (provider.go:558-559, 1173-1175). Before, a wedged `simctl list` (a stuck CoreSimulator service) only cost the boot recording. Now it delays the whole hub start, Android included, until that deadline. `startHub` then gets a spent context, so setup ends in an error. The same call also adds a simctl round trip to every hub start.\n\nSuggested fix: give `currentBoots` its own short deadline, e.g. `ctx, cancel := context.WithTimeout(ctx, 15*time.Second); defer cancel()` at the top of the function. That restores the bound the old code had on both paths (`EnsureReady` and `Boot`).",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1015,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Is simctl's lastUsedAt unchanged by the grid start that follows this read?",
+      "body": "The old code recorded the boot after the grid start, `awaitLiveStream` and `restoreQuality`. Now it is read between `/api/devices/boot` and `/vendor/serve-sim/grid/api/start`. If starting the stream helper (or anything else in that window) moves a simulator's `lastUsedAt`, the value stored at line 1042 is already stale when Boot returns. The next `NoteBooted` (line 1107) would then see a change, and the hub would be replaced after every AO boot, with viewers reconnecting. The new test cannot answer this, because its fake simctl only changes `lastUsedAt` when the test says so. Was it checked against a real simulator that `lastUsedAt` is stable across the grid start?",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/toolchain_test.go",
+      "line": 984,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Nothing tests the new read-before-start order in EnsureReady",
+      "body": "`TestHubStartRecordsEverySimulatorsBoot` calls `currentBoots` and `storeBootsLocked` directly, as it called `recordBoots` before. It never goes through `EnsureReady`. The change at provider.go:238-257 (read before `startHub`, store only once `p.hub` is set and the provider is not closed) is therefore untested. Moving `currentBoots` back after `startHub`, or dropping `storeBootsLocked`, would leave the suite green. The comment above the test (\"A hub's helpers belong to the boots its simulators were on when it started\") promises more than the test checks. A test that drives `EnsureReady` needs fake node and npm. If that is too heavy, say so in the test comment so the name is not read as covering the start path.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "EnsureReady reads each simulator's boot synchronously before starting the hub, then stores it once the hub is assigned",
+      "location": "backend/internal/adapters/device/local/provider.go:241",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:126-129",
+        "backend/internal/adapters/device/local/provider.go:238-257",
+        "backend/internal/adapters/device/local/provider.go:668",
+        "backend/internal/adapters/device/local/provider.go:695-699",
+        "backend/internal/adapters/device/local/provider.go:1097-1118",
+        "backend/internal/devices/service.go:359-361",
+        "backend/internal/devices/service.go:905-906"
+      ],
+      "equivalent_path": "The removed `recordBoots` goroutine in EnsureReady, which ran after `p.hub = hub`. The listing path also calls `unlistedSimulators` (provider.go:668).",
+      "before_after": "Before, a goroutine on `context.WithTimeout(p.life, 30s)` read simctl after the hub was up and wrote `p.bootIDs` under `p.mu`. Now `currentBoots(ctx)` runs inline before `startHub` (line 241) and `storeBootsLocked(boots)` runs under the `p.mu` that `EnsureReady` already holds, after `p.hub = hub` and the closed check (lines 249-257). Boots are older than the helpers, so a reboot during the hub start reads as a change on the next `NoteBooted` (provider.go:1105-1110).",
+      "visible_effect": "None directly. A simulator rebooted outside AO after the hub started is caught by `NoteBooted`, which the device service calls on each look at a leased device (devices/service.go:905-906). The hub is then replaced and viewers reconnect.",
+      "failure_mode": "A simctl error makes `currentBoots` return nil, so nothing is recorded, silently, and the first `NoteBooted` per simulator only records. A hanging simctl is not bounded: `p.run` has no timeout (provider.go:126-128) and the callers' deadlines are 10 min and 2 min (devices/service.go:359-361, provider.go:558-559, 1173-1175). `startMu` is held meanwhile and the hub start is delayed. This is reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot reads the simulator's boot between the hub boot and the grid start, and stores it after restoreQuality",
+      "location": "backend/internal/adapters/device/local/provider.go:1012",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:963-974",
+        "backend/internal/adapters/device/local/provider.go:1006-1045",
+        "backend/internal/adapters/device/local/provider.go:1097-1118",
+        "backend/internal/adapters/device/local/provider.go:1134-1146",
+        "backend/internal/adapters/device/local/toolchain_test.go:1077-1111"
+      ],
+      "equivalent_path": "The removed `recordBoots(recordCtx, device.ID)` after `restoreQuality`, with its own 15s deadline on `context.WithoutCancel(ctx)`.",
+      "before_after": "Before, the boot was read after the grid start, the stream wait and the quality restore, so a reboot during the wait was recorded as the helper's boot and never noticed. Now `helperBoot` is read right after the hub boot and before the grid start (lines 1010-1015). It is stored under `p.mu` at lines 1040-1044, before the deferred `ownBoots` clear runs (lines 968-974). A reboot outside AO during the stream wait differs from the stored boot, so the next `NoteBooted` replaces the hub (provider.go:1105-1110). The new test covers this.",
+      "visible_effect": "A reboot outside AO during Boot's stream wait no longer leaves a dead touch input; the hub is replaced on the next look. The only gap is the one this PR leaves open: if the grid start itself moves lastUsedAt, every AO boot would trigger a replacement (raised as a question).",
+      "failure_mode": "When `currentBoots` fails or the boot's `lastUsedAt` is empty, `helperBoot` is \"\" and nothing is stored, silently, as before. A failure after line 1015 (grid start error) returns early and stores nothing; the `ownBoots` mark is still cleared by the defer.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change fixes a real ordering bug in Boot. The boot is now read before the helper exists, so a reboot during the stream wait is no longer recorded as the helper's own boot. The new test discriminates, because the old code would record boot-outside. Storing under p.mu, the Locked-suffix convention and the clearing of ownBoots all hold up. One defect: `currentBoots` now runs synchronously inside EnsureReady with no timeout. The old recording was a goroutine capped at 30s, so a hung simctl can now stall the hub start. There is also an unverified assumption that lastUsedAt does not move across the grid start. The EnsureReady side of the change has no test that goes through EnsureReady.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 106,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 19,
+      "costUsd": 0.3916314
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3916314,
+    "usage": {
+      "input": 26,
+      "output": 17976,
+      "cacheRead": 530119,
+      "cacheWrite": 63523
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 19,
+    "durationMs": 131568,
+    "stop": "complete",
+    "notices": []
+  }
+}

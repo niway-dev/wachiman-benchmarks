@@ -1,0 +1,141 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/8720-r1` of ao-replay-8720-r1 against fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8 (merge-base fc15acf)",
+    "repository": {
+      "name": "ao-replay-8720-r1"
+    },
+    "base": {
+      "sha": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8",
+      "ref": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8"
+    },
+    "head": {
+      "sha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316",
+      "ref": "ao-replay/8720-r1"
+    },
+    "title": "ao-replay/8720-r1",
+    "description": "perf(spawn): stop new chats waiting on repeat git downloads",
+    "author": "ronish"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/workspace/gitworktree/auto_default_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go",
+      "backend/internal/gitdefault/resolver.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/workspace/gitworktree/auto_default_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/gitdefault/resolver.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager_test.go",
+      "backend/internal/session_manager/manager.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/workspace/gitworktree/auto_default_test.go",
+      "line": 143,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "TestWorktreeRefsReuseTheRefreshLookup uses a different repo key than the refresh on macOS",
+      "body": "`newAutoDefaultWorkspace` passes `t.TempDir()` unresolved. `ResolveDefaultBranch` first runs `physicalAbs` (workspace.go:2283), which calls `EvalSymlinks`, and records the repo under that physical path (`/private/var/...` on macOS). Line 143 then calls `resolveWorktreeRefsWithBudget` with the raw `repo`, and `liveDefaultCurrent` looks that up as `filepath.Clean(repo)` (`/var/...`). The keys differ, so `current` is false and `background` is false, which sends the call to a live `Resolve`. That would give ls-remote 2 and fetch 1, and the assertion at line 151 (1 and 0) would fail. Linux CI has no tempdir symlink, so it would pass there. Production callers all pass `physicalAbs` paths (workspace.go:2211, 2246), so only the test is affected. Fix: build the workspace with `filepath.EvalSymlinks(t.TempDir())`, or pass `physicalAbs(repo)` in the test.\n\nSeparately, `TestBackgroundLookupFetchesARenamedDefault` records the window under the unresolved key through `refreshRemoteHeadInBackground(repo)`. It never exercises the window lookup that `ResolveDefaultBranch` uses on macOS, so it also depends on this.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "line": 2073,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "\"Concurrent starts launch one lookup\" is not guaranteed: check and record are separate critical sections",
+      "body": "`resolveAutomaticDefault` reads `liveDefaultCurrent` (line 2053), and `recordLiveDefault` runs only later inside `refreshRemoteHeadInBackground` (line 2075). Each takes `liveDefaultMu` separately. Two overlapping spawns on one repo, such as the first burst after a daemon start when `liveDefaultAt` is empty, can both see `current == false`, both pass `Inspect`, and both launch a lookup. That gives two `ls-remote` calls and two concurrent writers of `refs/remotes/origin/HEAD`, and one writer can fail on the ref lock and only log. The comment at lines 2072-2073 and the `ports` doc (\"at most once per recheck window\") overstate the guarantee. The cost is small. Either make the check-and-record atomic, for example with a `claimLiveDefault` that returns whether this caller claimed the window, or soften the comments.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Automatic default branch resolution during spawn now answers from Git's cached remote HEAD and refreshes it in a background goroutine",
+      "location": "backend/internal/adapters/workspace/gitworktree/workspace.go:2051",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2051-2086",
+        "backend/internal/gitdefault/resolver.go:94-111",
+        "backend/internal/gitdefault/resolver.go:196-225",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:1989-2037"
+      ],
+      "equivalent_path": "Previously ResolveDefaultBranch and resolveWorktreeRefs each called gitdefault Resolver.Resolve (live ls-remote plus fetch) on every start (workspace.go:2062, gitdefault/resolver.go:139).",
+      "before_after": "Before: two live lookups and fetches per spawn, the refresh and then worktree creation. After: inside the 10-minute window, or on the spawn refresh path with a usable cache, Inspect answers locally. Worktree creation reuses the window recorded by the refresh. With no usable cache, or past the window on the worktree path, it still waits for a live Resolve, bounded by the 5s defaultBranchResolutionBudget.",
+      "visible_effect": "Faster spawns. A remote that renames its default branch is picked up one start later. Failures of the background lookup are only logged at `w.logf`.",
+      "failure_mode": "The background lookup is bounded by a 5s timeout over ls-remote, an optional fetch and a local symbolic-ref write. When it fails, the cached default stays and the attempt is still recorded, so there is no retry for 10 minutes. Overlapping starts can launch duplicate lookups (see finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "The manager skips a refresh fetch when resolution reports Fetched, and fetches in the background when the base was fetched successfully within 10 minutes",
+      "location": "backend/internal/session_manager/manager.go:2261",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2257-2299",
+        "backend/internal/session_manager/manager.go:2340-2381",
+        "backend/internal/session_manager/chat_spawn_async.go:640-651"
+      ],
+      "equivalent_path": "The existing defaultBranchFetchedRecently 30s window and the synchronous FetchDefaultBranch under fetchCtx.",
+      "before_after": "Before: every start outside the 30s window waited for FetchDefaultBranch. After: Fetched=true skips the fetch and records both windows. A base fresh within 10 minutes is fetched through runInBackground with a 1-minute timeout, and the session is created from the local ref. Otherwise the sync fetch runs as before and records freshness on success only.",
+      "visible_effect": "New sessions can branch from a base up to about 10 minutes old, plus however long the background fetch takes, with no user-visible signal. Fetch failures are only logged.",
+      "failure_mode": "A background fetch that fails leaves the fresh timestamp unchanged, so later starts keep using the stale base until the window lapses. Shutdown cancels it through m.backgroundContext, and WaitBackgroundWorkers tracks it.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The code logic holds up. I traced the cache, window and Fetched flow through the adapter, the resolver and the manager, and found no correctness bug. Two issues: `TestWorktreeRefsReuseTheRefreshLookup` should fail on macOS because the refresh and worktree paths use different repo-path keys, and the \\\"one lookup\\\" comment overstates a check-then-record that is not atomic. Not run: this review was read-only.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 517,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 15,
+      "costUsd": 0.33924139999999997
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "fc15acf55a68d530a4b71b5ee357ffd8a6ad36a8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.33924139999999997,
+    "usage": {
+      "input": 16,
+      "output": 12992,
+      "cacheRead": 407119,
+      "cacheWrite": 67431
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 15,
+    "durationMs": 108110,
+    "stop": "complete",
+    "notices": []
+  }
+}

@@ -1,0 +1,244 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9076-r1` of ao-replay-9076-r1 against f10c84ce6b2c3ed2b0e49913f58998063a6a600e (merge-base f10c84c)",
+    "repository": {
+      "name": "ao-replay-9076-r1"
+    },
+    "base": {
+      "sha": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e",
+      "ref": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e"
+    },
+    "head": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "ao-replay/9076-r1"
+    },
+    "title": "ao-replay/9076-r1",
+    "description": "fix(devices): restart the device hub when a simulator boots outside AO\nfix(devices): catch outside reboots nobody was watching",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/ports/device.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/ports/device.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1121,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A failed or empty recordBoots after Boot leaves a stale boot ID, so AO's own boot later restarts the hub",
+      "body": "`Boot` clears the `ownBoots` mark when it returns (lines 969-975), and `recordBoots` is what moves `bootIDs[id]` to the new boot (lines 1035-1040). `recordBoots` returns silently when `unlistedSimulators` fails (simctl error, 15s timeout) or when `lastUsedAt` is empty (lines 1122-1125, 1133, 1140). `bootIDs` then still holds the previous boot, and the mark is already gone. The next `LiveLease` poll calls `NoteBooted` with the new boot. `NoteBooted` sees `changed` with no `ownBoots` entry (line 1106) and restarts the hub for a boot AO made itself. That drops every viewer and in-flight device command of every session. It is a rare path, but nothing logs it, and the log line at 1112 blames an outside boot. Suggest logging a failed record at Debug or Warn. Also keep the mark until the boot is recorded, or write the observed boot ID into `bootIDs` from `NoteBooted` while `ownBoots` is set. Line 1102 already does that, but only if a poll lands during Boot.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 730,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Is simctl's lastUsedAt moved only by a boot?",
+      "body": "The whole detection rests on `lastUsedAt` changing exactly once per boot, per the comment at line 692. Anything else that bumps it while the simulator keeps running would restart the hub for every session, with no outside boot involved. Examples would be `simctl install` or `launch`, which `Launch` and `Install` run outside `Boot`, or an app opened in the Simulator window. Has this been checked on a real simulator across install, launch and shutdown? If not, a test or a note in the comment would settle it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1093,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "No compile-time assertion that Provider implements ports.DeviceBootWatcher",
+      "body": "`LiveLease` finds the watcher with an optional type assertion (`backend/internal/devices/service.go:905`). If `NoteBooted`'s signature drifts, the assertion fails silently and the feature turns off. Line 110 already asserts `ports.DeviceProvider`. Add `var _ ports.DeviceBootWatcher = (*Provider)(nil)` next to it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/toolchain_test.go",
+      "line": 992,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "restartHub itself is never exercised",
+      "body": "Every test replaces `p.replaceHub` with a fake, so `restartHub` (provider.go:1148) has no coverage. That includes the order of cancel, wait for `done`, nil-ing `p.hub` and `EnsureReady`. It also includes `replacingHub` being reset by the defer on every exit, and the `reviveHub` fallback when `EnsureReady` fails. If the real function leaves `replacingHub` set, outside boots are never handled again, and every fake in these tests resets the flag by hand, so none would notice. One test could use a fake hub process (`done` closed after `cancel`) and a failing `lookPath`, to assert that `replacingHub` is cleared and `p.hub` is nil.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1161,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "[lens race] Hub replacement for one simulator's outside boot kills the hub under another device's in-flight Boot",
+      "body": "NoteBooted (line 1106) decides to replace the hub from a boot change on simulator A. It checks only `ownBoots[A]`, `replacingHub` and `hub != nil`. It does not check whether another Boot is running. `restartHub` then runs `hub.cancel()` (line 1161) on the hub that is serving everything.\n\nSequence:\n1. Session 2's `Boot` of simulator B is in progress. It passed the check at line 980 and called `hubJSON` for `/api/devices/boot` (line 993) or `/vendor/serve-sim/grid/api/start` (line 1015).\n2. A viewer polling `LiveLease` for session 1 sees simulator A on a new `BootID` that nobody expected (service.go:905).\n3. `NoteBooted` starts `replaceHub` (line 1113). The hub process is cancelled while B's request is open, so `hubRaw` fails at line 1457.\n4. B's `Boot` returns an error. For a grid-start failure with `startedHere`, it shuts down the simulator it just powered on (lines 1022-1028). Session 2's `ao device open` fails because of an unrelated device.\n\nNothing orders the replacement against `Boot`. `ownBoots` is per device, so it does not hold the replacement back. `hubJSON` has no retry once `p.hub` is replaced.\n\nA fix would defer `restartHub` until no `Boot` is in flight (a counter of in-flight Boots under `p.mu`). Alternatively, `Boot` could retry once when the hub it asked was replaced.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1038,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "[lens race] The own-boot mark covers all of Boot, so an outside reboot inside that window is recorded as AO's boot",
+      "body": "`Boot` sets `ownBoots[id]` at line 986. The mark stays until the deferred delete at line 972, after `awaitLiveStream` and `restoreQuality` (lines 1032-1034). While it is set, `NoteBooted` never replaces the hub for that device (line 1106). `recordBoots` then reads simctl's current `lastUsedAt` at line 1038 and stores it as the boot the helper belongs to.\n\nThe mark does not name a boot. It excuses any boot change in a window that can last up to `bootTimeout`.\n\nSequence:\n1. AO's grid start attaches a fresh helper to boot-ao (line 1015).\n2. During `awaitLiveStream` (line 1032), the user or an agent shuts the simulator down and boots it again (`xcrun simctl boot`, Xcode). lastUsedAt becomes boot-outside, and the helper is now stale.\n3. A viewer's `NoteBooted` call is excused (mark set).\n4. `recordBoots` stores boot-outside as the helper's own boot.\n5. Every later look sees the same boot-outside, so the hub is never replaced and the touch input stays dead, which is the failure this change exists to prevent.\n\nThe mark should be tied to the boot AO caused. Examples: record the boot read right after the hub's boot or grid start returns, or compare against that boot when excusing. The boot read at the end of `Boot` should not be assumed to be AO's.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1134,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "[lens race] bootIDs is overwritten last-writer-wins from snapshots that can be older than the stored value",
+      "body": "`NoteBooted` (line 1102) stores whatever `BootID` it is handed. That value comes from a list cached for up to 3 s, and concurrent `LiveLease` calls can each run `List` with no single flight (service.go:920-930). `recordBoots` (lines 1134 and 1141) stores a simctl snapshot it took before it took `p.mu`, with no comparison against what is already stored.\n\nAn older snapshot can therefore replace a newer boot:\n1. The newer boot-2 was stored by `NoteBooted`, and the hub replacement for it has already started.\n2. A slower caller then stores boot-1.\n3. The next correct look sees boot-2 != boot-1 and treats it as a new outside boot. It starts a second hub replacement, which drops every viewer's stream again.\n\nA slow `recordBoots` run at hub start can also record, as the helper's boot, a reboot that happened after the hub started and before simctl answered. That reboot is never caught.\n\nThe update could be skipped when the snapshot is older. Another option is to read simctl and store the result under one lock.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1101,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "[lens late] NoteBooted treats any differing BootID as a new boot, so a stale list result triggers a spurious hub restart",
+      "body": "NoteBooted compares only `previous != device.BootID` (1101-1103) and then stores whatever it was given, so it cannot tell an older BootID from a newer one. Its caller feeds it list results that can arrive out of order: `listedDevice` (devices/service.go:920-932) checks the cache without holding a lock across `Provider.List`. Concurrent LiveLease polls (two viewers, or a phone and the desktop) therefore both call `List` when the 3 s cache has expired. Each then writes `s.listed`, so the result that finishes last wins whichever one started first. Line 905 passes that result to `NoteBooted` whenever it is running.\n\nSequence: poll A's `simctl list` reads UDID-1 as lastUsedAt=boot-1. An agent then runs `simctl boot`, so the simulator is on boot-2. Poll B reads boot-2 and finishes first: `NoteBooted(boot-2)` sees a change and starts the hub replacement (1106-1113). Poll A's older result then arrives: `NoteBooted(boot-1)` sees a change again, which is suppressed only while `replacingHub` is set, and overwrites `bootIDs` with boot-1. The next poll reports boot-2, which is a change again, so the hub is replaced a second time.\n\nEvery restart drops every viewer's stream on every device. The same path applies to a list result still in flight when Boot ends: that Boot clears `s.listed` at service.go:867, and the in-flight list then repopulates it.\n\nSince lastUsedAt is a timestamp, the code could ignore a BootID older than the stored one. The result would otherwise be accepted in any order.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 969,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "[lens late] A boot AO started that completes after Boot returns an error is later read as an outside boot",
+      "body": "The deferred cleanup at 969-975 clears `ownBoots` when Boot fails or its ctx is cancelled, with no check on whether the hub-side boot still finishes. Is that boot ever cancelled, rather than just abandoned by the HTTP client?\n\nIf the hub keeps booting the simulator after the request is cancelled or times out, simctl moves lastUsedAt to a new BootID after the mark is gone. `recordBoots` never ran for it, because it only runs on success (1035-1040). The next LiveLease poll then calls NoteBooted with a changed BootID, no expectation and Booted=true. The provider treats the boot as one that happened outside AO and replaces the hub, even though `resetSimulatorHelper` ran for it. The cost is a hub restart that drops every viewer. Does the hub abort the boot when the request is cancelled?",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 972,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "[lens outside] Expected-boot mark is cleared under the hub's returned ID, not the ID it was set under",
+      "body": "`expectBoot(device.ID)` (986) sets the mark under the ID the caller passed. Line 1008 then overwrites `device.ID` with the hub's `res.ID` whenever the boot answer carries a non-empty `id`, and it does this for every platform. The deferred cleanup (969-975) and `recordBoots(recordCtx, device.ID)` (1038) both read `device.ID` at that later point, because the closure captures the variable. If the hub ever answers an iOS boot with an id different from the requested UDID, the mark stays set under the original UDID. The boot is also recorded under the other id. `NoteBooted` (1106) then sees `ownBoots[udid]` true for that simulator permanently and never replaces the hub for it. The simulator's real boot is also never stored, so the stale record would not catch a reboot outside AO. Does the hub always echo the requested UDID for iOS boots? If it does not, capture the id once, for example `id := device.ID` before `expectBoot`, and use it in the defer and in `recordBoots`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1106,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "[lens twice] Hub replacement ignores a Boot in flight for a different simulator",
+      "body": "The only in-flight check before the hub is replaced is `!p.ownBoots[device.ID]` (line 1106). It covers the simulator being noted and nothing else.\n\nSequence:\n1. Simulator B is shut down. `Service.boot` (service.go:851-870) calls `Provider.Boot(B)`. Boot sets `ownBoots[B]` (line 986) and posts `/api/devices/boot` to the hub (line 993).\n2. While that runs, a viewer's `LiveLease` for simulator A (service.go:901-907) calls `NoteBooted`. A was rebooted outside AO, so its `BootID` differs from `bootIDs[A]`. `ownBoots[A]` is not set, `p.hub != nil`, and `replacingHub` is false, so `replace` is true.\n3. `restartHub` calls `hub.cancel()` (line 1161) and sets `p.hub = nil` (line 1168). That is the hub B's Boot is using.\n4. B's in-flight POST fails, and `Boot` returns at line 994. For iOS, that path does not shut B down, so B can be left powered on with no lease. If the POST had already returned, the grid-start call fails in `Hub()` with \"device support is not running\" (line 581). `Boot` then shuts B down (lines 1022-1029) and the user's `ao device open` fails.\n\nWhat the user sees: opening one device fails, or leaves it running unowned, because a different leased device was rebooted from Xcode. Nothing retries `hubJSON` after the restart.\n\nThe replacement needs to wait for any in-flight Boot (for example `len(p.ownBoots) == 0`, retried on the next poll), or the Boot needs to survive a hub swap. I did not confirm whether the hub's boot request is aborted by the cancel, so the leftover-running case rests on that.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "LiveLease tells the provider which boot a leased running simulator is on (NoteBooted)",
+      "location": "backend/internal/devices/service.go:905",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:901-908",
+        "backend/internal/devices/service.go:851-871",
+        "backend/internal/devices/service.go:917-946",
+        "backend/internal/adapters/device/local/provider.go:1093-1115",
+        "backend/internal/adapters/device/local/provider.go:666-677"
+      ],
+      "equivalent_path": "The existing LiveLease flow copies listed.Booted into the lease and nothing else (service.go:901-908); Boot's resetSimulatorHelper handles boots that go through AO.",
+      "before_after": "Before: the listing only fed the Booted flag. After: a running device's listing is also passed to the provider synchronously, once per poll. NoteBooted takes p.mu briefly and starts replaceHub on a goroutine, so the poll is not blocked. The listing is cached for liveListTTL (3s) and the cache is cleared after a Boot of a device that was off (service.go:867).",
+      "visible_effect": "A simulator rebooted outside AO makes the hub restart within seconds, so viewers reconnect with a working touch input. A bad or unexpectedly moving BootID would drop every viewer and in-flight device command of every session.",
+      "failure_mode": "Android devices, devices that are off, and listings with an empty BootID are ignored (provider.go:1094). If simctl fails during listing, BootID stays empty and nothing happens, which is safe. A spurious change in the ID restarts the hub, with no user-visible explanation beyond the stream dropping.",
+      "evidence_checked": true
+    },
+    {
+      "action": "restartHub replaces the hub after an outside boot",
+      "location": "backend/internal/adapters/device/local/provider.go:1148",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:1148-1180",
+        "backend/internal/adapters/device/local/provider.go:192-272",
+        "backend/internal/adapters/device/local/provider.go:340-353",
+        "backend/internal/adapters/device/local/provider.go:524-568",
+        "backend/internal/adapters/device/local/provider.go:576-590"
+      ],
+      "equivalent_path": "reviveHub (provider.go:528) restarts a hub that crashed, and the exit watcher skips the revive when hubCtx is cancelled (provider.go:346).",
+      "before_after": "Waits at most 5s for the old hub to exit, then calls EnsureReady with a 2-minute deadline tied to p.life. EnsureReady holds startMu throughout, and its npm and probe steps have their own limits. A failure falls back to reviveHub's retry loop. The replacingHub flag is cleared by a defer on every exit path. EnsureReady relaunches recordBoots on a 30s deadline and retunes stream quality.",
+      "visible_effect": "All viewers lose the stream for the restart and reconnect through the daemon. The restart is not coordinated with an in-flight Boot of another simulator or with agent-device commands, so those can fail with a hub-stopped error.",
+      "failure_mode": "Worst-case wait is 5s plus 2min, in a background goroutine, not a user call. Calls that need the hub meanwhile either get 'device support is not running' from Hub() or queue on startMu in EnsureReady, which is not context-aware.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot marks an expected boot and records the resulting boot ID",
+      "location": "backend/internal/adapters/device/local/provider.go:965",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:955-1042",
+        "backend/internal/adapters/device/local/provider.go:1071-1144"
+      ],
+      "equivalent_path": "resetSimulatorHelper (provider.go:1188) is the existing path that gives AO-started boots a fresh helper.",
+      "before_after": "expectBoot is set only for an iOS boot AO actually starts, and is cleared by a defer on every return. The boot is recorded on success with its own 15s WithoutCancel deadline, so the added wait is bounded. On failure the old boot ID stays recorded.",
+      "visible_effect": "AO's own boots do not restart the hub. A failed record causes a later spurious restart (see finding at line 1121).",
+      "failure_mode": "recordBoots errors are swallowed without a log.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The mechanism holds up. It compares simctl's lastUsedAt per leased simulator and restarts the hub once when a boot happens outside AO. I found no blocker. The main weakness is that a failed `recordBoots` after AO's own Boot can later trigger a spurious hub restart that drops all viewers. The lastUsedAt-per-boot assumption is unverified. `DeviceBootWatcher` has no compile-time assertion. The real `restartHub` is untested, since every test swaps in a fake.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 467,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 59,
+      "costUsd": 1.4757944
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "f10c84ce6b2c3ed2b0e49913f58998063a6a600e"
+  },
+  "execution": {
+    "costUsdEstimate": 1.4757944,
+    "usage": {
+      "input": 12,
+      "output": 12671,
+      "cacheRead": 252376,
+      "cacheWrite": 57793
+    },
+    "calls": 6,
+    "callsWithOutput": 1,
+    "turns": 59,
+    "durationMs": 95635,
+    "stop": "complete",
+    "notices": []
+  }
+}
