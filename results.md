@@ -4,7 +4,7 @@ Every measurement of Wachiman against Pullfrog and CodeRabbit, in one place, wit
 and the runs behind each number. Newest first. Each line links to the full report; this page makes
 no claim the reports do not.
 
-- **Last updated:** 2026-12-03, [v1.23.0 detective against patrol](2026-12-03-detective-vs-patrol/README.md) on 6 escaped t3code bugs, one run each, blind-scored: detective caught 2, patrol 0, at 2.6 times the estimated cost ($5.87 against $2.30). By the pre-registered rule that is "worth measuring further", with the margin resting on one borderline case.
+- **Last updated:** 2026-12-03, [v1.23.0 detective against patrol](2026-12-03-detective-vs-patrol/README.md) on 6 escaped t3code bugs, one run each, blind-scored: detective caught 2, patrol 0, at 2.6 times the estimated cost (about $0.98 against $0.38 a review) and no added time. By the pre-registered rule that is "worth measuring further", with the margin resting on one borderline case. Nothing changes for a normal user (patrol stays the default); detective is an initial improvement and a promising step, not yet everything we want.
 - **Earlier on 2026-11-26:** agent-orchestrator (React + Go): three versions on the same 24 CodeRabbit review events find about half of CodeRabbit's real defects, level with each other, so no regression; the gap is in small defects, not serious bugs.
 - **Earlier on 2026-11-26:** v1.22.0 on Sonnet: the same Medium+ known bugs as v1.21.0, about 21% cheaper per review on the replay, and inside v1.9.0's spread on Martian.
 - **Earlier on 2026-11-26:** why the older versions look better on known bugs: v1.3.0's share comes from Low items; on Medium bugs it catches the fewest.

@@ -9,8 +9,12 @@
   pre-registered rule below that is **"worth measuring further"**. The margin is thin: it rests on one
   case where the patrol finding came close (see [the ssh case](#the-margin-rests-on-one-judgment)). If
   that finding counted, the difference would be 1, which is "inconclusive".
-- **Cost:** detective cost 2.6 times as much as patrol ($5.87 against $2.30 for the six cases, API-price estimate)
-  and took less wall-clock time (781 s against 896 s), because the three K9 units run in parallel.
+- **Cost and time:** detective cost 2.6 times as much as patrol ($5.87 against $2.30 for the six
+  cases, about $0.98 against $0.38 a review, API-price estimate). It adds no time: the three K9 units
+  run in parallel with the patrol call (see [time](#time-per-run)).
+- **What it means for a user:** nothing changes for a normal user. Patrol stays the default and is
+  unchanged; detective is opt-in. Detective is an initial improvement, not yet everything we want
+  from the reviewer: a promising step, measured on six cases with one run each.
 - **Design approved before the runs:** set, arms, one run per arm, blind scoring and the decision
   rule were fixed by the owner before any run; nothing below changed them.
 
@@ -93,7 +97,8 @@ reported" (the cause in the run's `contracts` but not in a finding) was not scor
 | Per arm, 6 runs | Patrol | Detective |
 | --- | --- | --- |
 | Estimated cost | $2.30 ($0.30 to $0.51 a run) | $5.87 ($0.80 to $1.29 a run) |
-| Wall-clock time (script) | 896 s (101 s to 220 s a run) | 781 s (87 s to 154 s a run) |
+| Time per run, script wall-clock, mean (min to max) | 149 s (120 s to 220 s) | 130 s (101 s to 154 s) |
+| Time per run, engine `durationMs`, mean (min to max) | 137 s (106 s to 211 s) | 118 s (87 s to 140 s) |
 | Model calls / turns | 6 / 118 | 24 / 313 |
 | Output tokens | 90,840 | 195,587 |
 | Findings | 14 | 16 |
@@ -102,7 +107,32 @@ reported" (the cause in the run's `contracts` but not in a finding) was not scor
 The "noise" row counts findings judged `no` against the case's one known defect. Some of them may be
 real other bugs; they were not judged as such.
 
-Per-finding verdicts, with arm and location, after unblinding:
+### Time per run
+
+Two measures, both per run: script wall-clock ([`runs/wallclock.tsv`](runs/wallclock.tsv), the
+driver's clock around the whole `wachiman local` command) and engine time (`execution.durationMs`
+in each run file, the review alone).
+
+| Case | Patrol script | Detective script | Patrol engine | Detective engine |
+| --- | --- | --- | --- | --- |
+| `checkpoint-ignore-probe-drops-untracked-14892` | 125 s | 111 s | 112 s | 99 s |
+| `detach-session-strands-pending-approval` | 172 s | 132 s | 160 s | 119 s |
+| `git-timeout-no-force-kill-permit-leak` | 120 s | 135 s | 106 s | 123 s |
+| `live-buffer-charged-before-coalescing-9715` | 220 s | 148 s | 211 s | 140 s |
+| `ssh-stale-pid-wrong-process` | 123 s | 101 s | 111 s | 87 s |
+| `usage-resume-agent-cancelled-on-restart-29838` | 136 s | 154 s | 121 s | 139 s |
+| **Mean** | **149 s** | **130 s** | **137 s** | **118 s** |
+
+Running the K9 units in parallel explains why detective adds no time. It does not make detective
+faster: the lower mean is run-to-run variance. Detective was faster on 4 of 6 cases and slower on 2.
+Without patrol's 211 s outlier on live-buffer, the engine means are 122 s against 113 s.
+
+### Every finding
+
+All 30 findings, with arm, verdict, severity, location, title and the scorer's reason, are in
+[`findings.md`](findings.md). **`no` there means "not this case's known defect", not "false"**: each
+case was scored against one golden only, so a `no` finding may be a real bug, a minor point or
+wrong, and this run did not judge which. The six findings that were not `no`:
 
 | Finding | Case | Arm | Verdict | Location | Title |
 | --- | --- | --- | --- | --- | --- |
@@ -113,8 +143,7 @@ Per-finding verdicts, with arm and location, after unblinding:
 | C5-F03 | ssh-stale-pid | detective | partial | `packages/ssh/src/tunnel.ts:780` | Stop script still counts a zombie server as running, so it disagrees with the new launch check |
 | C6-F03 | usage-resume | detective | caught | `apps/server/src/orchestration-v2/UsageLimitRecoveryWorker.ts:76` | Auto-resume run that the server restarts before its first provider turn is now cancelled instead of held |
 
-The other 24 findings were judged `no`; all 30 are in [`scoring/verdicts.tsv`](scoring/verdicts.tsv)
-and [`scoring/key.json`](scoring/key.json).
+The other 24 findings were judged `no`; they are listed in [`findings.md`](findings.md).
 
 ### The margin rests on one judgment
 
@@ -132,11 +161,14 @@ counts C5-F01 as caught gets patrol 1, detective 2, a difference of 1: inconclus
 ## Conclusion
 
 **Worth measuring further, by the pre-registered rule, with a margin of exactly the threshold.**
+For a normal user nothing changes: patrol stays the default and is unchanged. Detective is an
+initial improvement, not yet everything we want, and a promising step.
+
 Detective stated the cause of two escaped bugs that patrol did not, one of them the `twice`-shaped
 usage-resume bug, which both earlier product-default runs missed (v1.14.0, the
 [judge experiment](../t3code/judge-experiment/README.md) baselines); only that experiment's second
 "hazard judge" pass had caught it. It also came closer on two more
-(partial on both `between` and one `outside` case, where patrol missed). Neither arm found the
+(partial on one `between` and one `outside` case, where patrol missed). Neither arm found the
 git force-kill bug or the detach-session bug.
 
 This does not show that detective is better. It shows the effect is large enough on this sample to
@@ -170,6 +202,7 @@ arm, since one run per case has no variance estimate (on t3code #30579, three id
 | [`runs/patrol/`](runs/patrol/), [`runs/detective/`](runs/detective/) | One `wachiman local` JSON per case and arm |
 | [`runs/wallclock.tsv`](runs/wallclock.tsv) | Wall-clock seconds per run, as measured by the driver |
 | [`scoring/BRIEF.md`](scoring/BRIEF.md), [`scoring/packages/`](scoring/packages/) | What the blind scorer saw |
+| [`findings.md`](findings.md) | Every finding with its verdict, after unblinding |
 | [`scoring/verdicts.tsv`](scoring/verdicts.tsv) | The scorer's verdicts, unchanged |
 | [`scoring/key.json`](scoring/key.json) | Finding id to case and arm, read only after scoring |
-| [`scripts/drive.sh`](scripts/drive.sh), [`scripts/blind.py`](scripts/blind.py) | The run driver and the blinding script |
+| [`scripts/drive.sh`](scripts/drive.sh), [`scripts/blind.py`](scripts/blind.py), [`scripts/findings_table.py`](scripts/findings_table.py) | The run driver, the blinding script and the generator of `findings.md` |
