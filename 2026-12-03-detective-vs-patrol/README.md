@@ -158,6 +158,10 @@ arm, since one run per case has no variance estimate (on t3code #30579, three id
 - **Noise is counted, not judged.** Findings that match no golden may be real bugs or false
   positives; this run does not say which.
 - **"Noted, not reported" was not scored.**
+- **No equal-cost control.** Detective spends about $0.60 more per review than patrol. This run
+  does not show whether the K9 questions beat spending the same money on more patrol attempts
+  (patrol two or three times, findings merged), which, given the run-to-run variance above, might
+  catch some of the same cases.
 
 ## Files
 
