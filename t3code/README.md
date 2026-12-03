@@ -67,6 +67,7 @@ t3code/scripts/run-set.sh --dry-run ~/path/to/t3code-fork escaped /tmp/out -- --
 - The script reads [`cases.tsv`](cases.tsv), skips `valid=no` rows, and per case runs
   `env -u ANTHROPIC_API_KEY WACHIMAN_DIR=... wachiman local --repo-dir <clone> --commit <sha> --profile isolated:personal --format json --output <out>/<id>.json`.
   No API key is passed on. Arguments after `--` go to `wachiman local` unchanged.
+- `CASE_IDS=<id>,<id>` runs only those cases of the set (run ids, as above).
 - It does not score. Use a new output directory per variant; model and effort variants go in the
   environment (`AGENT_REVIEW_MODEL=claude-opus-5-5 AGENT_REVIEW_EFFORT=high t3code/scripts/run-set.sh ...`).
 - The arms B (focus file) and C (patched engine) of the 2026-11-12 experiment need a prepared clone or

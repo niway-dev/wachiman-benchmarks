@@ -1,0 +1,164 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 108f295 of t3code-fork against its parent (d536b05)",
+    "repository": {
+      "name": "t3code-fork"
+    },
+    "base": {
+      "sha": "d536b0580d044967dc644498d8c5a6e96464f767",
+      "ref": "d536b05"
+    },
+    "head": {
+      "sha": "108f295cc3672716c3cb8291ce487846df5ce098",
+      "ref": "108f295"
+    },
+    "title": "fix(server): bound slow-client event buffers (#9715)",
+    "description": "fix(server): bound slow-client event buffers (#9715)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.335",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration/LiveStreamBudget.test.ts",
+      "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.test.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "apps/server/src/server.test.ts",
+      "apps/server/src/ws.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "apps/server/src/ws.ts",
+      "apps/server/src/orchestration/LiveStreamBudget.test.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.test.ts",
+      "apps/server/src/server.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "line": 26,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "JSON.stringify of every live event and every projected output on the hot streaming path",
+      "body": "Each retained item is measured with `Buffer.byteLength(JSON.stringify(value))`. The WeakMap at line 19 caches raw domain events across subscriptions. It does not cache the objects built per subscriber: the projected thread events (`replace(..., (item) => item.event)` in `ThreadLiveEventCoalescer.ts:129-136`), the shell outputs (`liveBudget.replace(items, output)` in `ws.ts:1453`), and the synchronized markers. Each of those is stringified again for every connected client, and every raw event is stringified once even when no client is slow. The test sends 4 MiB messages, so a single stringify can allocate megabytes and block the event loop. AGENTS.md lists websocket and streaming overhead as a recurring regression area. A cheaper size estimate would avoid this: for example, count `text` or payload string lengths, or charge the projected item the size of the raw event it replaces. If the exact count is deliberate, this is awareness only.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "subscribeThread live path: producer fiber now calls `offerAll` with whole PubSub batches, and the synchronized marker goes through the same ordered queue and mutex instead of `offerAndWait` plus `takeAll`",
+      "location": "apps/server/src/ws.ts:1588",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:160-203",
+        "apps/server/src/ws.ts:1643-1651",
+        "apps/server/src/ws.ts:1684-1691",
+        "packages/client-runtime/src/state/threads.ts:631",
+        "packages/client-runtime/src/state/threads.ts:641"
+      ],
+      "equivalent_path": "Old path: `Queue.offer(input)`, a single processor fiber, `offerAndWait` with a Deferred, then `liveBuffer.takeAll`. New path: `mutex.withPermits` in `ThreadLiveEventCoalescer.offerAll`, marker retained and queued into `output` after `flushPending`, then `Stream.unwrap(offer(marker).pipe(Effect.as(bufferedLiveStream)))`.",
+      "before_after": "Before, the marker was drained synchronously ahead of the stream. Now the marker sits in `output` in order behind every flushed event and is delivered by `bufferedLiveStream`. Ordering is the same: all inputs offered before the marker precede it, and `flushPending` runs before the marker is queued. Events still in the PubSub subscription that the producer has not pulled yet come after the marker, as in the old code.",
+      "visible_effect": "The client receives the synchronized marker after the replayed or snapshot events and the buffered live events. If the budget overflows, the stream fails with `OrchestrationGetSnapshotError`, and the client resubscribes with `afterSequence` (`threads.ts:631`, `retryExpectedFailureAfter` at `threads.ts:641`).",
+      "failure_mode": "Overflow or a closed coalescer makes `offer` fail with `OrchestrationGetSnapshotError`. `Stream.unwrap` surfaces it as a stream error, so the client sees a failed subscription and retries. The failure is visible and recoverable. The server test checks the recovery path (`server.test.ts:8244-8248`).",
+      "evidence_checked": true
+    },
+    {
+      "action": "`LiveStreamBudget.deliver` holds each yielded batch charged until the next pull, and closes the source scope on overflow even when the RPC is waiting for an ACK",
+      "location": "apps/server/src/orchestration/LiveStreamBudget.ts:131",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration/LiveStreamBudget.ts:131-184",
+        "apps/server/src/orchestration/LiveStreamBudget.test.ts:11-46",
+        "packages/../.repos/effect-smol/packages/effect/src/unstable/rpc/RpcServer.ts:400-441",
+        "apps/server/src/server.test.ts:8209-8222"
+      ],
+      "equivalent_path": "RpcServer streaming handler: `Stream.runForEachArray` writes a chunk and then `latch.await`s the client ACK before pulling the next one, when `supportsAck` is true.",
+      "before_after": "Before, the output queue was unbounded and drained only on pull. Now `release(inFlight)` runs at the start of the next pull, which only happens after the ACK. The forked `Deferred.await(failed)` closes the source scope and releases everything except `inFlight` without needing a pull.",
+      "visible_effect": "A slow client that holds ACKs gets its producers stopped (PubSub detached) and its buffered items released, while the in-flight batch stays charged until the stream is torn down. When the ACK arrives, the next pull fails with the overflow error.",
+      "failure_mode": "If a protocol has `supportsAck: false`, the next pull follows the write immediately. The budget then does not bound data waiting in the transport. The WS path uses acks, and the new server tests hold an ACK and exercise this. The source-scope close, release and `cleanupComplete` signalling are all inside the forked handler and in the finalizer, so a failure after teardown leaves nothing charged.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Concurrent writers and closers of coalescer state (`offerAll`, `flushWindow`, `close`, and the `budget.failed` watcher)",
+      "location": "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:160",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:125-156",
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:205-229",
+        "apps/server/src/orchestration/LiveStreamBudget.ts:79-129"
+      ],
+      "equivalent_path": "The old single `process` fiber serialized everything through an input queue plus the `mutex` taken inside `process`.",
+      "before_after": "All writers of `pendingUpdates`, `windowFiber` and the `output` queue (`offerAll`, the timer `flushWindow`, and `close`) now go through the same `Semaphore(1)`. The budget's `retain` and `replace` are synchronous `Effect.suspend` blocks, so check and write have no await between them. `windowGeneration` guards a stale timer. `close` sets `closed` under the mutex and releases the pending and output items.",
+      "visible_effect": "Two overlapping offers are serialized. An overflow in one offer makes the later offer fail at `budget.check`, and `close` runs after the failing offer releases the mutex.",
+      "failure_mode": "`close` interrupted midway by scope teardown leaves `closed = true` without finishing the queue shutdown. That only happens at scope end, where the output queue is no longer consumed.",
+      "evidence_checked": true
+    },
+    {
+      "action": "subscribeShell live buffer is now budgeted: producer retains and offers, `closeLiveBuffer` clears and fails the queue, and the consumer pipeline is wrapped in `liveBudget.deliver`",
+      "location": "apps/server/src/ws.ts:1411",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/ws.ts:1411-1491",
+        "apps/server/src/ws.ts:329-341",
+        "apps/server/src/ws.ts:1509-1521",
+        "apps/server/src/server.test.ts:8256-8361",
+        "packages/../.repos/effect-smol/packages/effect/src/Queue.ts:1114-1133",
+        "packages/../.repos/effect-smol/packages/effect/src/Queue.ts:1171-1182"
+      ],
+      "equivalent_path": "Old path: unbounded `Queue.unbounded<ShellLiveInput>` plus `coalesceShellLiveStream`. The catch-up path still uses `coalesceShellStream` over `readEvents`, which is unbudgeted but bounded by the replay-gap cap.",
+      "before_after": "The marker path (`retain`, `offer`, `takeAll`, then `coalesceRetainedInputs` to `replace`) keeps the old ordering. The coalescing batches in `groupedWithin` are charged because the items stay retained until `replace`. On overflow the PubSub consumer stops through `Effect.raceFirst(liveBudget.failed)`.",
+      "visible_effect": "A shell subscriber that stalls past 1000 items or 8 MiB gets `OrchestrationGetSnapshotError` and resyncs. If the gap exceeds `SHELL_RESUME_MAX_GAP` it gets a fresh snapshot (`ws.ts:334`, `ws.ts:1509-1521`), as the new test asserts.",
+      "failure_mode": "`Queue.clear` on an already-failed queue would die through `orDie`. `closeLiveBuffer` is guarded by `liveBufferClosed` and is the only thing that closes the queue, so that is not reachable. An `offer` racing the shutdown leaves an item charged until the scope finalizer, which is harmless because the budget has already failed.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change bounds each live subscription's buffer (1000 items or 8 MiB) and fails the stream so the client resumes. I found no correctness defects. Overflow handling is covered by tests that hold an ACK, and the server-test imports and helpers I checked exist. The mutex serializes writers in the coalescer, and `retain` and `replace` are atomic. The marker ordering matches the old behaviour. Limits when overflow fires, shell path and thread path: the budget is charged by serialized size, which costs a `JSON.stringify` per event and per projected output (the one finding, a perf consideration). No `docs/` update was made.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 891,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 17,
+      "costUsd": 0.5070566
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "d536b0580d044967dc644498d8c5a6e96464f767"
+  },
+  "execution": {
+    "costUsdEstimate": 0.5070566,
+    "usage": {
+      "input": 26,
+      "output": 24474,
+      "cacheRead": 753471,
+      "cacheWrite": 74767
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 17,
+    "durationMs": 211369,
+    "stop": "complete",
+    "notices": []
+  }
+}
