@@ -1,0 +1,163 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 36f91c4 of t3code-fork against its parent (7371925)",
+    "repository": {
+      "name": "t3code-fork"
+    },
+    "base": {
+      "sha": "737192594f47d87f28b5f5a3fda3ef792a0d7972",
+      "ref": "7371925"
+    },
+    "head": {
+      "sha": "36f91c45687f97fc8e12ff89eaa8cff6f23abe8b",
+      "ref": "36f91c4"
+    },
+    "title": "fix(ssh): reconnecting keeps the remote server and its agents running (#19432)",
+    "description": "fix(ssh): reconnecting keeps the remote server and its agents running (#19432)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.335",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "packages/ssh/src/tunnel.test.ts",
+      "packages/ssh/src/tunnel.ts"
+    ],
+    "reviewed": [
+      "packages/ssh/src/tunnel.ts",
+      "packages/ssh/src/tunnel.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/ssh/src/tunnel.ts",
+      "line": 720,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A running but permanently unready managed server now blocks every reconnect",
+      "body": "Before this change, a managed server whose PID was alive but failed the 2s readiness probe was killed and relaunched. Now `server_running \"$REMOTE_PID\"` plus a failed 60s `wait_ready` ends in `exit 1`, and the PID file, port file and managed marker are all left in place. The next launch reads the same files and takes the same branch, so every reconnect waits 60s and then fails. The message says \"Retry the connection\", but retrying cannot succeed if the server is deadlocked, or if the PID was recycled by an unrelated process while the managed marker still names it. `server_running` only checks that something with that PID is alive. The only recovery is an explicit disconnect, which runs `REMOTE_STOP_SCRIPT` (tunnel.ts:773-793) and clears the files. That script also `kill`s whatever process holds the PID, so a recycled PID gets killed there. Does the UI offer Disconnect after a failed connect? If it does not, the message should say what the user must do. Alternatively, replace the server only after a failure much longer than a transient stall, or confirm the PID is the runtime-file PID before waiting on it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/ssh/src/tunnel.test.ts",
+      "line": 1141,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "low",
+      "title": "Launch-script tests depend on real wall-clock sleeps and a shortened timeout",
+      "body": "The busy-server test relies on a real `sleep 5; kill -CONT`. The not-ready test rewrites `wait_ready \"60000\"` to `1500` with `replaceAll`, so it breaks silently if the placeholder expansion changes. AGENTS.md says a test that needs a timeout to pass is wrong. Running the real generated shell gives coverage that string asserts cannot. If you keep these tests, consider making the stall and resume deterministic: have the fake server hold the response until a file appears, rather than timing SIGSTOP and SIGCONT. Also expose the readiness timeout as a build input instead of patching the generated text.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Launch script reuses its own managed server instead of treating the default runtime file as an external server",
+      "location": "packages/ssh/src/tunnel.ts:671",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:660-673",
+        "packages/ssh/src/tunnel.ts:711-728",
+        "packages/ssh/src/tunnel.ts:623-630",
+        "packages/ssh/src/tunnel.test.ts:1093-1129"
+      ],
+      "equivalent_path": "The adopt branch at tunnel.ts:674-700, which previously handled every case where the default runtime file named a live server",
+      "before_after": "Before, the managed server's own runtime file made it look external. The script probed it for 2s, killed it and recorded it as external. Now, when the runtime PID equals the recorded managed PID, it only syncs REMOTE_PORT and PORT_FILE and falls through to the managed-reuse branch. A different PID, or a missing PID file, still goes through adoption.",
+      "visible_effect": "Reconnecting no longer restarts the managed server, so its agents keep running. A zombie PID falls through to the relaunch branch because `server_running` rejects it.",
+      "failure_mode": "If the managed PID is a zombie, PORT_FILE has already been overwritten with the zombie's port. The relaunch then clears REMOTE_PORT and `pick_port` prefers that port, which is free, so this is harmless.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Skip the second readiness probe for a server that was just adopted while it is still alive",
+      "location": "packages/ssh/src/tunnel.ts:704",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:674-710",
+        "packages/ssh/src/tunnel.test.ts:1264-1302"
+      ],
+      "equivalent_path": "The external branch's own `wait_ready` at tunnel.ts:706",
+      "before_after": "Before, the adoption probe was followed by a second 2s probe in the external branch. A stall between the two cleared REMOTE_PORT and launched a second server on the same home. Now `server_running \"$ADOPTED_PID\"` short-circuits that probe. If the adopted server died during handover, the probe still runs and the script relaunches.",
+      "visible_effect": "The connection stays on the adopted server rather than starting a duplicate.",
+      "failure_mode": "If the adopted PID belongs to another user, `kill -0` fails and the probe runs as before. A pre-existing case remains: an external server that stalls during its first adoption probe is dropped and a second server is launched.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Managed server alive but not ready: wait the full 60s, then exit 1 and leave the server running",
+      "location": "packages/ssh/src/tunnel.ts:720",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:51-66",
+        "packages/ssh/src/tunnel.ts:914-919",
+        "packages/ssh/src/tunnel.ts:711-723",
+        "packages/ssh/src/tunnel.test.ts:1151-1180"
+      ],
+      "equivalent_path": "The old branch killed and relaunched after a 2s probe. The fresh-launch path at tunnel.ts:744-755 waits 60s and then kills what it started.",
+      "before_after": "Before, the wait was 2s and the server was replaced. Now the wait is 60s, and a failure exits 1 with the files and the server intact. A changed runner still kills the server and relaunches.",
+      "visible_effect": "The connect call waits up to about 2s (failed adoption probe) plus 60s, then fails with a message on stderr. That is under the 90s node-mode launch timeout and the 900s archive-mode timeout.",
+      "failure_mode": "A hung or PID-recycled managed server fails every reconnect until an explicit disconnect. See the finding on this line.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Drop a stale SSH forward from `tunnels` before closing it, so closing does not run the remote stop",
+      "location": "packages/ssh/src/tunnel.ts:1676",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:1584-1632",
+        "packages/ssh/src/tunnel.ts:1656-1693",
+        "packages/ssh/src/tunnel.ts:1771-1791",
+        "packages/ssh/src/tunnel.ts:1401-1409",
+        "packages/ssh/src/tunnel.test.ts:499-550"
+      ],
+      "equivalent_path": "`disconnectEnvironment` at tunnel.ts:1780-1791, which also deletes the entry first and then stops the remote explicitly",
+      "before_after": "Before, closing a stale entry ran the scope finalizer. That finalizer saw `tunnels.get(key) === entry`, so it ran `stopRemoteServer`, which killed the managed server on every stale-forward reconnect. Now the entry is deleted first, so the finalizer sees `stopRemote` as false, kills only the ssh process and returns.",
+      "visible_effect": "The remote server and its agents survive a dropped forward. A later disconnect still stops the server, because it runs `stopRemoteServer` even with no entry.",
+      "failure_mode": "If `createTunnelEntry` fails after the stale entry is removed, no entry exists. The manager-shutdown finalizer at tunnel.ts:1401-1409 then will not stop the remote server. The server stays running until the next connect or disconnect, which matches the new intent.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change does what the title claims. The managed server's PID is recognised in the runtime file, a just-adopted server is not probed again, zombies are rejected, and a stale forward no longer triggers the remote stop. I found no blocker. One behaviour change is worth a decision. A managed server that is alive but permanently unready now makes every reconnect wait 60s and fail. The old code replaced it after a 2s probe. The new tests run the real generated shell and cover the new branches well. They depend on real sleeps and on patching the generated timeout.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 534,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 11,
+      "costUsd": 0.3027793
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "737192594f47d87f28b5f5a3fda3ef792a0d7972"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3027793,
+    "usage": {
+      "input": 14,
+      "output": 13185,
+      "cacheRead": 275788,
+      "cacheWrite": 57329
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 11,
+    "durationMs": 110879,
+    "stop": "complete",
+    "notices": []
+  }
+}

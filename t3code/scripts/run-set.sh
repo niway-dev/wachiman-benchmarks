@@ -11,6 +11,7 @@
 #   --         everything after it goes to `wachiman local` unchanged
 # env:
 #   WACHIMAN_DIR   the Wachiman checkout to run (required; pins the engine version)
+#   CASE_IDS       optional comma-separated run ids; only those cases run (default: the whole set)
 #
 # The mac is shared: cases run strictly one after the other, and a case that fails does not stop
 # the rest. An API key is never passed on: ANTHROPIC_API_KEY is unset here and again with
@@ -20,7 +21,7 @@
 # Rows with valid=no are skipped.
 set -u
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 DRY=0
 case "${1:-}" in -n|--dry-run) DRY=1; shift ;; -h|--help) usage 0 ;; esac
@@ -46,10 +47,12 @@ fi
 
 # One line per case to run: <run-id> US <sha>. Columns are found by header name, so a column
 # added to cases.tsv does not break this. US (0x1f) is not whitespace, so empty fields survive read.
-LIST=$(awk -F'\t' -v set="$SET" '
+LIST=$(awk -F'\t' -v set="$SET" -v only="${CASE_IDS:-}" '
+  BEGIN { n = split(only, o, ","); for (i = 1; i <= n; i++) want[o[i]] = 1 }
   NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
   $col["set"] == set && $col["valid"] == "yes" {
     id = $col["id"]; sub(/-T[0-9]+$/, "", id)
+    if (n > 0 && !(id in want)) next
     sha = $col["reviewed_commit_url"]; sub(/.*\/commit\//, "", sha)
     if (!(sha in seen)) { seen[sha] = 1; printf "%s\037%s\n", id, sha }
   }' "$CASES")

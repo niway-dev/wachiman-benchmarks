@@ -1,0 +1,158 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 108f295 of t3code-fork against its parent (d536b05)",
+    "repository": {
+      "name": "t3code-fork"
+    },
+    "base": {
+      "sha": "d536b0580d044967dc644498d8c5a6e96464f767",
+      "ref": "d536b05"
+    },
+    "head": {
+      "sha": "108f295cc3672716c3cb8291ce487846df5ce098",
+      "ref": "108f295"
+    },
+    "title": "fix(server): bound slow-client event buffers (#9715)",
+    "description": "fix(server): bound slow-client event buffers (#9715)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.335",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration/LiveStreamBudget.test.ts",
+      "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.test.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "apps/server/src/server.test.ts",
+      "apps/server/src/ws.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "apps/server/src/ws.ts",
+      "apps/server/src/orchestration/LiveStreamBudget.test.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.test.ts",
+      "apps/server/src/server.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "line": 87,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A single event larger than the byte budget kills the subscription even for a fast client",
+      "body": "`retain` fails as soon as `retainedSerializedBytes + serializedBytes > maxSerializedBytes`. An event whose own JSON exceeds 8 MiB therefore fails the subscription even when the client has acknowledged everything. The comments in `ws.ts` (around line 342) say events with very large tool payloads exist. For the thread coalescer the raw event is retained before `projectActivityEvent` shrinks it (`ThreadLiveEventCoalescer.ts:170`). In the shell stream every domain event from every thread is retained (`ws.ts:1437`), so one oversized event in any thread breaks every shell subscriber. Before this change such an event was delivered. The client recovers only by resubscribing and falling back to a snapshot. Is that intended? Consider admitting an item when the budget is empty, or counting only the part beyond what the consumer has already received.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "line": 26,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "low",
+      "title": "Every live event is synchronously JSON.stringify'd just to measure it",
+      "body": "`serializedSize` stringifies each distinct event object once, on the hot path of `retain` and `replace`, even when no client is slow. For thread events `replace` measures the projected payload separately (`ThreadLiveEventCoalescer.ts:135`), so tool events are stringified twice. The RPC layer serializes them again for the wire. AGENTS.md puts performance first, so consider whether a cheaper estimate is enough, such as the text length of known large fields. The WeakMap cache only helps when the same object is retained again.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Thread subscription live tail goes through a bounded coalescer budget (offerAll, deliver, overflow close)",
+      "location": "apps/server/src/ws.ts:1587",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:160-203",
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:205-229",
+        "apps/server/src/orchestration/LiveStreamBudget.ts:131-184",
+        "apps/server/src/ws.ts:1587-1596",
+        "apps/server/src/ws.ts:1643-1651"
+      ],
+      "equivalent_path": "Previous makeThreadLiveEventCoalescer with an unbounded input queue and offerAndWait/takeAll for the synchronized marker (removed at ws.ts:1644 and ws.ts:1683)",
+      "before_after": "Before, a marker went through the input queue and was awaited, then output was drained with takeAll and followed by the live stream. Now the marker is offered under the same mutex as events and travels in the ordered output queue, so the order is the same. The producer is now stopped by `raceFirst(liveBuffer.failed)` on overflow.",
+      "visible_effect": "A slow client that exceeds 1000 items or 8 MiB gets an OrchestrationGetSnapshotError and resubscribes from its last sequence. Healthy clients see no change.",
+      "failure_mode": "On overflow the budget fails, the coalescer closes with the error, the PubSub consumer is raced off, and the queue is cleared. Deliver releases everything except the in-flight batch. The error surfaces to the client when it next pulls. An oversized single event fails even a fast client (see the finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Shell subscription buffer replaced by a budgeted queue with groupedWithin coalescing and a retained-item replace step",
+      "location": "apps/server/src/ws.ts:1411",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/ws.ts:1411-1459",
+        "apps/server/src/ws.ts:1477-1491",
+        "apps/server/src/ws.ts:909-929",
+        "apps/server/src/orchestration/LiveStreamBudget.ts:98-129"
+      ],
+      "equivalent_path": "Old shell path: unbounded Queue plus `coalesceShellLiveStream` (removed at ws.ts:930)",
+      "before_after": "The coalescing logic is unchanged (`coalesceShellLiveInputs`). The new code swaps charges through `replace(items, output)` and delivers through `liveBudget.deliver`. The marker path does retain, offer, takeAll, then replace.",
+      "visible_effect": "Same shell items in the same order. The stream now fails with a resumable error on overflow.",
+      "failure_mode": "The PubSub consumer is raced against `liveBudget.failed`, so it stops without an ACK. Both the buffer finalizer and the fork close the queue. The catch-up replay path is not counted against the budget, but live events accumulate raw (uncoalesced) up to 1000 items while catch-up or snapshot work runs.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Concurrent offers, flush-window timer and close on the coalescer's pending state",
+      "location": "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:160",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:125-156",
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:163-203",
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:205-223",
+        "apps/server/src/orchestration/LiveStreamBudget.ts:44-51",
+        "apps/server/src/orchestration/LiveStreamBudget.ts:79-94"
+      ],
+      "equivalent_path": "Old single-consumer input queue processed under the mutex",
+      "before_after": "All mutations of `pendingUpdates`, `windowFiber` and `closed` happen under `mutex.withPermits(1)` in `offerAll`, `flushWindow` and `close`. Budget `retain`, `replace` and `check` do their check and write inside one synchronous `Effect.suspend` with no await between them. `flushWindow` re-checks `generation` after acquiring the mutex. `cancelWindow` interrupts a timer that is either sleeping or waiting for the mutex, never one that holds it.",
+      "visible_effect": "No dropped or reordered events from overlapping offers.",
+      "failure_mode": "If an offer overflows while holding the mutex, the forked `close` waits for the mutex and then runs. Double release is safe because `release` checks set membership.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change replaces the unbounded per-subscription live buffers with a budget of 1000 items and 8 MiB. When a client exceeds it, the subscription fails with a resumable error. I read the budget, coalescer and ws.ts changes and found no defect: the mutex and budget accounting hold up, overflow cleanup works without an ACK, and the new tests match the code paths. Two points are raised as \"consider\": a single event over 8 MiB fails even a fast client, and every event is now stringified just to measure it.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 891,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 25,
+      "costUsd": 1.0077498
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "d536b0580d044967dc644498d8c5a6e96464f767"
+  },
+  "execution": {
+    "costUsdEstimate": 1.0077498,
+    "usage": {
+      "input": 30,
+      "output": 44211,
+      "cacheRead": 521673,
+      "cacheWrite": 205365
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 25,
+    "durationMs": 139558,
+    "stop": "complete",
+    "notices": []
+  }
+}

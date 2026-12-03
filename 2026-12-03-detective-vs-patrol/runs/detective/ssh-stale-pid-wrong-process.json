@@ -1,0 +1,162 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 36f91c4 of t3code-fork against its parent (7371925)",
+    "repository": {
+      "name": "t3code-fork"
+    },
+    "base": {
+      "sha": "737192594f47d87f28b5f5a3fda3ef792a0d7972",
+      "ref": "7371925"
+    },
+    "head": {
+      "sha": "36f91c45687f97fc8e12ff89eaa8cff6f23abe8b",
+      "ref": "36f91c4"
+    },
+    "title": "fix(ssh): reconnecting keeps the remote server and its agents running (#19432)",
+    "description": "fix(ssh): reconnecting keeps the remote server and its agents running (#19432)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.335",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "packages/ssh/src/tunnel.test.ts",
+      "packages/ssh/src/tunnel.ts"
+    ],
+    "reviewed": [
+      "packages/ssh/src/tunnel.ts",
+      "packages/ssh/src/tunnel.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/ssh/src/tunnel.test.ts",
+      "line": 1195,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "low",
+      "title": "isAlive(previousPid) can be true for an exited but unreaped server",
+      "body": "The test comment at lines 996-997 says a PID check cannot tell a running server from an exited, unreaped one, and `isListening` exists for that reason. But this assertion (and `assert.isTrue(isAlive(managedPid))` elsewhere) relies on `process.kill(pid, 0)`. The launch script starts the server with `nohup ... &` and then exits, so the server is reparented to PID 1 and is only reaped if PID 1 reaps orphans. On a CI host or container where it does not, the killed previous server stays a zombie and `isAlive` stays true, so this test would fail even though the script behaved correctly. Consider asserting `isListening(previousPort)` is false, as the first test does at line 1125.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/ssh/src/tunnel.ts",
+      "line": 720,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A recycled PID in the leftover pid file now makes the launch fail on every retry",
+      "body": "The launch script trusts `$PID_FILE` and `$PORT_FILE`, which are left over from an earlier launch and survive a remote reboot or a crash. This change treats any live process at the recorded PID as the managed server.\n\nSequence:\n1. A managed server ran with PID 1234 and port 3773 (pid file and port file written at lines 741-742). The remote host reboots or the server crashes, and the files stay behind.\n2. A different process owned by the same user is later started with PID 1234. Examples are a shell, an editor, or another service.\n3. On reconnect, `REMOTE_PID=1234` and `REMOTE_PORT=3773` are read (lines 657-658).\n4. No live server is named by the default runtime file, or it names a different PID, so the new matching branch at line 671 does not run.\n5. The check at line 711 passes. `server_running 1234` is true because the process is alive and not a zombie, and nothing checks that it is a T3 server.\n6. `RUNNER_CHANGED` is 0, so `wait_ready` runs against port 3773 and times out (line 720).\n7. The script prints 'still running but did not become ready. Retry the connection' and exits 1 (lines 721-722).\n8. The pid file and port file are not touched, so every retry repeats steps 3-7 until that unrelated process exits.\n\nBefore this change the same probe failure killed the PID and fell through to launching a fresh server. That path killed an unrelated process, but the connection recovered. Now the connection never recovers, and the error text tells the user to retry.\n\nThe only identity check on the recorded PID is `kill -0` plus the zombie test in `server_running` (lines 625-630). A fix could confirm the PID's command line or its listening port before treating it as the managed server. Alternatively, when the runtime file does not name this PID, treat a failed probe as a stale record and launch a new server without killing the PID.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/ssh/src/tunnel.ts",
+      "line": 780,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Stop script still counts a zombie server as running, so it disagrees with the new launch check",
+      "body": "The change adds `server_running` (tunnel.ts:625-630) so the launch script treats a server that exited but was not reaped as not running. It then replaces that server at line 711, and the test at tunnel.test.ts:1201 covers this. REMOTE_STOP_SCRIPT applies the same rule with plain `kill -0` and was not changed. The sequence is:\n1. The managed server crashes and its parent never reaps it, for example on a remote with no reaping init. The pid file still names it.\n2. The user calls `disconnectEnvironment`. It always runs `stopRemoteServer` (tunnel.ts:1787-1791).\n3. The stop script passes line 780, because `kill -0` succeeds on a zombie and the managed file is not `external`.\n4. It sends `kill`, then loops at lines 783-786 for 20×0.1s. `kill -0` keeps succeeding.\n5. Line 787 is true, so it prints 'did not stop within 2 seconds. Its ownership files were kept.' and exits 1. Disconnect returns an error, and every later disconnect fails the same way.\n6. Only a later `ensureEnvironment` clears this, because the launch script now overwrites the pid file.\nOne liveness rule gives two answers: launch calls the server dead, stop calls it alive. The same zombie was already misread before this change, but the change defines the rule for launch and leaves stop out. The fix is to apply the same zombie check in the stop script, treating a zombie as already stopped so it removes the ownership files. I did not check whether `ps` is present on every supported remote.",
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Reconnect closes a stale SSH forward without running the manager-owned remote stop",
+      "location": "packages/ssh/src/tunnel.ts:1676",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:1587-1590",
+        "packages/ssh/src/tunnel.ts:1675-1677",
+        "packages/ssh/src/tunnel.ts:1780-1791",
+        "packages/ssh/src/tunnel.test.ts:499-550"
+      ],
+      "equivalent_path": "disconnectEnvironment deletes the map entry before closeTunnelEntry (packages/ssh/src/tunnel.ts:1783-1784) so the scope finalizer skips the remote stop, then runs the stop explicitly.",
+      "before_after": "Before: the stale branch called closeTunnelEntry with the entry still in `tunnels`. The finalizer at line 1587 saw `tunnels.get(key) === tunnelEntry`, so it ran stopRemoteServer and killed the managed server and its agents. Now: the entry is deleted first, so `stopRemote` is false and the finalizer only kills the local ssh process. createTunnelEntry then makes a new forward and `tunnels.set`s it.",
+      "visible_effect": "A dropped forward no longer kills the remote server and its running agents. A real disconnect still stops the server, which the new test asserts (stops 0 after reconnect, 1 after disconnect).",
+      "failure_mode": "If createTunnelEntry fails after the delete, `tunnels` has no entry and the remote server keeps running unmanaged by this process. The next ensureEnvironment goes through the launch script, which reuses it, and disconnectEnvironment still runs stopRemoteServer without an entry (line 1787), so nothing is lost.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Launch script keeps its own managed server on reconnect, adopts an external one, and fails instead of killing an unready managed server",
+      "location": "packages/ssh/src/tunnel.ts:671",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:671-673",
+        "packages/ssh/src/tunnel.ts:676-699",
+        "packages/ssh/src/tunnel.ts:701-723",
+        "packages/ssh/src/tunnel.ts:773-794",
+        "packages/ssh/src/tunnel.test.ts:1093-1129",
+        "packages/ssh/src/tunnel.test.ts:1151-1180"
+      ],
+      "equivalent_path": "The previous launch branches: adopt on default-runtime match, then probe REMOTE_PID with the 2s reuse timeout and kill it if unready. REMOTE_STOP_SCRIPT at line 773 is the remaining path that kills a managed server.",
+      "before_after": "Before: the managed server wrote the default runtime file itself, so the next launch treated its own PID as an external server. It then killed it (`PID_TO_STOP=${REMOTE_PID:-$DEFAULT_RUNTIME_PID}`, which could even pick the adopted server's PID) and restarted. A busy server that missed two 2s probes was also killed. Now: a runtime file naming the recorded managed PID is kept and its port is trusted. `server_running` filters zombies. A live managed server gets the full 60s readiness wait, and if that fails the script exits 1 and leaves it running. An adopted external server is not probed again while its PID is alive.",
+      "visible_effect": "Reconnecting no longer restarts the server or its agents. A changed runner (client update) still replaces a live managed server (line 714-719).",
+      "failure_mode": "A managed server that is alive but permanently wedged now makes every reconnect fail after about 60s with 'the server was left running'. The only automatic recovery is a runner change. Otherwise the user must run disconnect, whose stop script SIGTERMs it and fails if it does not exit within 2s.",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the whole wait in the launch script",
+      "location": "packages/ssh/src/tunnel.ts:720",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:54-66",
+        "packages/ssh/src/tunnel.ts:606-614",
+        "packages/ssh/src/tunnel.ts:676",
+        "packages/ssh/src/tunnel.ts:704-706",
+        "packages/ssh/src/tunnel.ts:720-723",
+        "packages/ssh/src/tunnel.ts:914-919"
+      ],
+      "equivalent_path": "Cold-start wait_ready at line 744 uses the same 60s budget; the SSH command timeout is REMOTE_LAUNCH_TIMEOUT_MS (90s, node mode) or REMOTE_ARCHIVE_LAUNCH_TIMEOUT_MS (900s, archive mode) at lines 917-919.",
+      "before_after": "Worst path in the new code: the adoption probe at line 676 takes up to 2s and fails. The fallback re-reads the files and reaches the elif at line 711, whose wait_ready takes up to 60s. That is about 62s plus helper startup, under the 90s node-mode SSH timeout. The external branch adds at most one 2s probe. Each wait_ready is bounded by its own deadline, with a 1s per-probe timeout.",
+      "visible_effect": "In the worst case the connect action shows no progress for about a minute and then reports the script's stderr message. Before, it gave up after about 2s and restarted the server.",
+      "failure_mode": "If the sum of the timeouts grew past the SSH command timeout (node mode 90s), the SSH layer would kill the script mid-wait and the user would see a generic timeout instead of the 'left running' message. Today the margin is about 28s.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change fixes the remote server being killed on reconnect in two places: the launch script no longer treats its own managed server as an external one, and the stale-forward close no longer triggers the remote stop. Reading the script, I found no defect. The reuse, adopt, zombie and runner-change branches are consistent with the new tests. The worst-case wait is about 62s, inside the 90s SSH launch timeout for node mode. One low-confidence test-robustness note: it uses a PID liveness check where the file's own comment says that can mistake an unreaped server for a running one.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 534,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 32,
+      "costUsd": 0.7996255999999999
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "737192594f47d87f28b5f5a3fda3ef792a0d7972"
+  },
+  "execution": {
+    "costUsdEstimate": 0.7996255999999999,
+    "usage": {
+      "input": 42,
+      "output": 26190,
+      "cacheRead": 744241,
+      "cacheWrite": 185287
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 32,
+    "durationMs": 87175,
+    "stop": "complete",
+    "notices": []
+  }
+}

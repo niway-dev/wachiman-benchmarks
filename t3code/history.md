@@ -13,11 +13,14 @@ Engines:
 - **E2** = [wachiman `fd99401`](https://github.com/niway-dev/wachiman/commit/fd9940100be9287807480cec93ccba07b887131b) (main on 2026-11-11; the reports record no local change), with the 60 s snapshot timeout. The timeout later got a fix: [wachiman PR 195](https://github.com/niway-dev/wachiman/pull/195), merged as [`7b1b6c9`](https://github.com/niway-dev/wachiman/commit/7b1b6c9e5007496b263823b163e48be32553c34d).
 
 - **E3** = [wachiman `aef4422`](https://github.com/niway-dev/wachiman/commit/aef442293e0c5c56366078dd236c001f3c2b4e68) (1.14.0, origin/main on 2026-11-13), with the same local `TIMEOUT_MS` change as E1.
+- **E4** = [wachiman `888c479`](https://github.com/niway-dev/wachiman/commit/888c479e23e87ac44a05650f047640ad7cf7e348) (tag v1.23.0), no local change.
 
 ## Runs
 
 | Date | Engine | Reviewer | Variant | Set | Caught of valid | Partial | Noted, not reported | Est. cost | Run files |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-03 | E4 (v1.23.0) | Sonnet 5.5, high | **`--mode detective`** (patrol plus the three K9 units), product defaults otherwise; blind-scored | escaped, 6 cases (two per K9 unit) | **2 of 6** ([#19432](https://github.com/pingdotgg/t3code/pull/19432), [#29838](https://github.com/pingdotgg/t3code/pull/29838)) | 2 (#9715, #14892) | not scored | $5.87 | [`2026-12-03-detective-vs-patrol/`](../2026-12-03-detective-vs-patrol/README.md) |
+| 2026-12-03 | E4 (v1.23.0) | Sonnet 5.5, high | **`--mode patrol`** (the default), control for detective; blind-scored | escaped, 6 cases (two per K9 unit) | **0 of 6** | 1 (#19432, borderline: see the report) | not scored | $2.30 | [`2026-12-03-detective-vs-patrol/`](../2026-12-03-detective-vs-patrol/README.md) |
 | 2026-11-13 | E3 | Sonnet 5.5, high | **run 2**, product defaults (control for the judge) | escaped, the 13 cases added 2026-11-13 | **1 of 13** ([#21046](https://github.com/pingdotgg/t3code/pull/21046)) | 1 (#17145) | 3 (#14892, #25239, #16926) | $6.15 | [`runs/baseline-run2/`](judge-experiment/runs/baseline-run2/) |
 | 2026-11-13 | E3 | Sonnet 5.5, high | **run 1**, product defaults | escaped, the 13 cases added 2026-11-13 | **1 of 13** ([#21046](https://github.com/pingdotgg/t3code/pull/21046)) | 1 (#17145) | 3 (#14892, #25239, #16926) | $6.65 | [`runs/baseline/`](judge-experiment/runs/baseline/) |
 | 2026-11-12 | E2 (wachiman 1.12.0) | Sonnet 5.5, high | first runs, product defaults (verify off, 1 batch); only the model changed | replay, all 5 PRs (21 reachable defects) | **4 PRs comparable with Opus: bugs 4 + 1 partial, minors 2** (Opus: bugs 5 + 1 partial, minors 2 partial); **#33758: 1 of 6** (T1) | see the comparison | unknown | $2.00 ($1.47 on the 4 comparable PRs + $0.53) | [`replays/sonnet-vs-opus.md`](replays/sonnet-vs-opus.md) and each `<pr>/sonnet-high/` |

@@ -1,0 +1,145 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 519d64f of t3code-fork against its parent (adb0420)",
+    "repository": {
+      "name": "t3code-fork"
+    },
+    "base": {
+      "sha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4",
+      "ref": "adb0420"
+    },
+    "head": {
+      "sha": "519d64f6cec0a0f9ed18fbca4a3f8695cac44506",
+      "ref": "519d64f"
+    },
+    "title": "fix(server): settled and idle-released threads no longer stay Waiting (#19355)",
+    "description": "fix(server): settled and idle-released threads no longer stay Waiting (#19355)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.335",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration-v2/EventSink.ts",
+      "line": 546,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "Compare-and-set against re-encoded row can never match for rows written under an older schema",
+      "body": "`writeIfProviderThreadUnchanged` compares the stored `payload_json` string to `encodeProviderThreadPayload(expected)`, where `expected` was decoded from that same row. The `OrchestrationV2ProviderThread` schema fills `contextUsage`, `nativeMetadata`, `goal` and `pendingBackgroundTasks` with decoding defaults for historical rows (packages/contracts/src/orchestrationV2.ts:978-990). Re-encoding such a row emits keys the stored JSON lacks, so the strings differ. The doc on `encodeProviderThreadPayload` says it encodes the thread \"exactly as its projection row stores `payload_json`\", which holds only for rows the current schema last wrote. A row not rewritten since a schema addition would make all three attempts in `writeReleasedBackgroundWorkEvents` (ProviderSessionManager.ts:846) report a conflict. The roster would stay and only the `roster-conflict` warning would show. Rows with live rosters are usually rewritten by the adapter, and startup recovery clears the rest, so the window is narrow. Would comparing the specific fields this write owns (for example `json_extract(payload_json, '$.pendingBackgroundTasks')` plus `updatedAt`) be more robust than whole-string equality? Alternatively, narrow the doc comment.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 1066,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Roster is read before the old process is stopped, so tasks it reports afterwards are not cleared",
+      "body": "`readReleasedBackgroundTasks` snapshots the task ids at line 1066. The old process is still alive until `closeScopeWithin` at line 1086. Between those lines, `failSubscribers` (line 1081) only appends a failure signal behind events already queued for run subscribers (`publishToSubscribers`, lines 561-573; `failSubscribers`, lines 575-592). A run subscriber can still ingest a queued `provider_thread.updated` for the old session after the snapshot. If that event lists a task that started after the snapshot, for example `task-B` when the snapshot held only `task-A`, the cleanup at line 854 filters out only `task-A`. `task-B` stays in `pendingBackgroundTasks` and the thread keeps showing Waiting, which is the #15239 symptom this change fixes. A queued event that carries the full old row could also be ingested after the cleanup commit and put the cleared tasks back. The ingestor writes the whole `providerThread` payload (ProviderEventIngestor.ts:577-583). I did not read the subscriber/ingest code, so I could not confirm that such events are still ingested at that point. Question: does anything stop ingestion of events from the released runtime before the snapshot, or re-read the roster after the scope has closed?",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "On session release (idle, detach, close), read the background-task rosters of the released session's provider threads, then clear those tasks via a compare-and-set provider-thread write",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1066",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:785-828",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:839-886",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1049-1100",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:2454-2533",
+        "apps/server/src/orchestration-v2/Orchestrator.ts:8564-8590",
+        "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts:552-579",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:607-610"
+      ],
+      "equivalent_path": "Orchestrator.ts clears rosters on settle for threads with no live session (8564-8590). ProviderRuntimeRecoveryService.ts clears all rosters on startup (552-579). Both overwrite `pendingBackgroundTasks: []` and also reset `status` where relevant.",
+      "before_after": "Before: a released Claude/Muse session left `pendingBackgroundTasks` on its provider threads, so the thread showed Waiting until a restart. After: the roster is read right after the live entry is removed, and the process's task ids are filtered out after the scope closes. The write commits only if the stored row still equals what was read, with up to 3 retries. Server shutdown and runtimes without `backgroundTasksEndWithProcess` are skipped.",
+      "visible_effect": "The thread stops showing Waiting after a detach or idle release; tasks reported by a replacement session with the same id are preserved.",
+      "failure_mode": "The roster read is wrapped in catchCause, so a failure there logs a warning and returns []. The write failure goes through the existing release-record retry in `retryReleaseRecords`. Exhausting 3 CAS conflicts logs a warning and leaves the roster in place (the previous behaviour). Retried writes filter by task id, so a replacement that reuses a task id would lose it, but the Claude adapter already clears its own persisted roster on a new process (ClaudeAdapterV2.ts:4164-4195) and does not re-adopt it. The provider-thread `status` is not reset here (unlike Orchestrator.ts:8580), but idle and detach releases happen only with no busy turns.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Write the provider-thread update only if the stored row JSON still equals the row the writer read",
+      "location": "apps/server/src/orchestration-v2/EventSink.ts:529",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/EventSink.ts:529-560",
+        "apps/server/src/orchestration-v2/EventSink.ts:473-527",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:2203-2248",
+        "packages/contracts/src/orchestrationV2.ts:957-993"
+      ],
+      "equivalent_path": "`writeIfProviderThreadOwner` (EventSink.ts:473) and `writeIfRunCurrent` (EventSink.ts:413). Both run the check and `eventStore.append` plus `applyStoredEvents` inside `commitThenPublish`, and publish only when committed. The new method follows the same shape.",
+      "before_after": "Before: no CAS exists for the provider-thread row, so a read-modify-write would overwrite a concurrent adapter update. After: the SELECT and the append run in one transaction, and the payload string is compared whole because not every writer moves `updatedAt`.",
+      "visible_effect": "A concurrent provider update is not lost; the cleanup rereads and retries.",
+      "failure_mode": "A mismatch returns committed:false with no events published. Rows written under an older schema may never match (reported as a finding). Row-missing returns a mismatch because `rows[0]?.payload_json` is undefined.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change clears the background-task roster of a released Claude or Muse session through a new compare-and-set provider-thread write. It reads the roster as soon as the live entry is removed, skips server shutdown and runtimes that don't opt in, and writes after the scope closes. I found no blocking defects. The call sites match the existing orchestrator and recovery cleanups, and the tests cover detach, idle release, runtimes that opt out, a replacement session and a raced write. One low-confidence note: the whole-row JSON comparison could never match a row last written under an older schema, because the schema's decoding defaults add keys on re-encode. That would leave the roster in place with only a warning. I did not run any code.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 455,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 70,
+      "costUsd": 1.0635975
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+  },
+  "execution": {
+    "costUsdEstimate": 1.0635975,
+    "usage": {
+      "input": 82,
+      "output": 30039,
+      "cacheRead": 1826360,
+      "cacheWrite": 232163
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 70,
+    "durationMs": 118655,
+    "stop": "complete",
+    "notices": []
+  }
+}

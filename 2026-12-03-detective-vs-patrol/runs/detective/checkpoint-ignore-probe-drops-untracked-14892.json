@@ -1,0 +1,162 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 6d266ea of t3code-fork against its parent (a3de2ae)",
+    "repository": {
+      "name": "t3code-fork"
+    },
+    "base": {
+      "sha": "a3de2ae057b93c9097cf5abef0e581b4302bc0b7",
+      "ref": "a3de2ae"
+    },
+    "head": {
+      "sha": "6d266ea683ecc46c17aed5d68a093221be093862",
+      "ref": "6d266ea"
+    },
+    "title": "fix(server): checkpoints skip a project folder its parent repo ignores (#14892)",
+    "description": "fix(server): checkpoints skip a project folder its parent repo ignores (#14892)",
+    "author": "Jonas B."
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.335",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/CheckpointService.test.ts",
+      "apps/server/src/orchestration-v2/CheckpointService.ts",
+      "apps/server/src/vcs/GitVcsDriver.test.ts",
+      "apps/server/src/vcs/GitVcsDriver.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/CheckpointService.ts",
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/orchestration-v2/CheckpointService.test.ts",
+      "apps/server/src/vcs/GitVcsDriver.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/vcs/GitVcsDriver.ts",
+      "line": 969,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Ignore check runs after the scratch index is built, so an ignored workspace does the expensive work every capture before bailing",
+      "body": "`filterIgnoredPaths(input.cwd, [\".\"])` only depends on `cwd`, but it runs after the `headExists` block (lines 865-967). That block copies `.git/index`, runs `read-tree --reset HEAD`, then `ls-files -v -z` and possibly `sparse-checkout check-rules`. For an ignored workspace nothing is kept: lines 1018-1024 throw whenever the scratch index has no entries under `.`, so that work is wasted on every baseline and turn capture. Every non-ignored capture also pays one extra `git check-ignore` spawn. Running the check first would let an ignored workspace with no tracked files skip the index build, but tracked or staged files still need the index. That makes it a cost trade-off, not a correctness issue, so decide whether it is worth restructuring.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/CheckpointService.ts",
+      "line": 411,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "medium",
+      "title": "Catching every VcsUnsupportedOperationError drops the warning log and also hides non-ignore causes",
+      "body": "`VcsUnsupportedOperationError` is not specific to the ignored-workspace case. `CheckpointStore.resolveCheckpoints` (checkpointing/CheckpointStore.ts:86-93) also raises it when no repo is detected or the driver has no checkpoint ops. `VcsDriverRegistry.resolve` (VcsDriverRegistry.ts:193) raises it for an undetected repo. In `capture`, those cases used to hit the `Effect.catch` that logs 'orchestration V2 checkpoint capture failed' and report `error`. Now they return `missing` with no log. In `captureBaseline` (line 293-295) the error is swallowed silently, and previously it surfaced as `CheckpointBaselineCaptureError`. If the race with `isGitCheckpointable` is rare this is fine, but at least log at debug level so a skipped checkpoint is traceable. A dedicated error tag, or matching on the `detail`, would limit the skip to the ignored case.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriver.test.ts",
+      "line": 345,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Staged-only seeding path is tested only with plain ASCII names and an existing HEAD",
+      "body": "The riskiest new code is the `diff --cached --raw` to regex rewrite to `update-index --index-info` round trip (lines 997-1009). Its comment claims quoted paths and non-UTF-8 names round-trip. The `ignored later` cases use only `staged.txt` and `committed.txt`, and the fixture always has a HEAD commit. Nothing covers a staged-only file with a space, a non-ASCII name or a quote (all quoted by `core.quotePath=true`). Nothing covers an unborn-HEAD repository, where `headExists` is false and `read-tree` is skipped. A staged-only file with a space or non-ASCII name in the table would exercise the quoting claim.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriver.ts",
+      "line": 1038,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Workspace ignored after an earlier checkpoint: does the turn diff report untracked files as deleted?",
+      "body": "The `workspaceIgnored` flag is re-evaluated on every capture from the current ignore rules (line 969), and `-u` (line 1038) leaves out untracked files. Take a workspace that was not ignored at the baseline capture (ordinal 0, `add -A`), and whose untracked file `sub/new.txt` is therefore in the baseline tree. The user then adds `sub/` to `.gitignore`. At the next turn's `capture`, the workspace is ignored and `sub/` still has tracked files, so line 1018 does not fail and the code stages with `-u`. The new checkpoint tree lacks `sub/new.txt` and the capture reports success, so `CheckpointService.capture` marks it `ready` (CheckpointService.ts:403-436 only maps errors). Its `previousExists` is true (CheckpointService.ts:438-451), so `diffCheckpoints` compares the full baseline with the partial tree (CheckpointService.ts:458-465). The file that the ignore rule hid may then show up as a deletion the turn never made, with no warning. Is this intended? If not, consider returning the unsupported/error status when `workspaceIgnored` and the previous checkpoint exists, or filtering the diff.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "captureCheckpoint now probes whether the workspace dir is ignored (`git check-ignore --no-index .`), seeds staged-only additions into the scratch index, uses `add -u` instead of `add -A`, and fails with VcsUnsupportedOperationError when no tracked entries remain under cwd",
+      "location": "apps/server/src/vcs/GitVcsDriver.ts:969",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriver.ts:693-738",
+        "apps/server/src/vcs/GitVcsDriver.ts:841-845",
+        "apps/server/src/vcs/GitVcsDriver.ts:969-1025",
+        "apps/server/src/vcs/GitVcsDriver.ts:1027-1044",
+        "apps/server/src/checkpointing/CheckpointStore.ts:102-107"
+      ],
+      "equivalent_path": "The pre-existing captureCheckpoint flow in the same function (HEAD to scratch index, `add -A -- .`, write-tree, commit-tree, update-ref) at GitVcsDriver.ts:847-1149",
+      "before_after": "Before, an ignored workspace made `git add -A -- .` fail with VcsProcessExitError, which was recorded as an error checkpoint. Now the non-ignored path is unchanged apart from one extra check-ignore spawn. The ignored path builds the index as before, adds staged-only paths, and either throws Unsupported before write-tree and update-ref, so no ref is created, or stages tracked edits with `-u`. The scratch index is removed by the existing cleanup (cleanupTempIndex, line 841).",
+      "visible_effect": "Ignored project folders yield no checkpoint ref, and the caller maps that to status 'missing'. Tracked files in an ignored folder keep being checkpointed, but new untracked files are intentionally excluded.",
+      "failure_mode": "If `check-ignore` exits with a code other than 0 or 1, or times out (20s), filterIgnoredPaths fails (GitVcsDriver.ts:718-726) and every capture fails, where before it would have succeeded. Failure is logged and recorded as an 'error' checkpoint, not silent.",
+      "evidence_checked": true
+    },
+    {
+      "action": "CheckpointService treats VcsUnsupportedOperationError from captureCheckpoint as a skipped checkpoint (baseline: void; turn capture: status 'missing')",
+      "location": "apps/server/src/orchestration-v2/CheckpointService.ts:287",
+      "status": "open",
+      "evidence": [
+        "apps/server/src/orchestration-v2/CheckpointService.ts:287-296",
+        "apps/server/src/orchestration-v2/CheckpointService.ts:322-351",
+        "apps/server/src/orchestration-v2/CheckpointService.ts:403-436",
+        "apps/server/src/checkpointing/CheckpointStore.ts:86-93"
+      ],
+      "equivalent_path": "The existing non-git branches in captureBaseline (line 271-273) and capture (line 387-401), which return nothing or a 'missing' checkpoint",
+      "before_after": "Before, any capture failure became CheckpointBaselineCaptureError for the baseline and an 'error' checkpoint with a warning log for a turn. Now the Unsupported tag alone is swallowed without a log, and other failures behave as before. With no baseline ref, materializeBaselineCheckpoint reports 'missing' via hasCheckpointRef=false (line 348), and later turn captures also return 'missing'.",
+      "visible_effect": "The checkpoint status is 'missing' instead of 'error' for an ignored workspace. I did not read how the web client renders 'missing' versus 'error'.",
+      "failure_mode": "The error is swallowed with no log. Other tags still propagate as before, which the new test asserts for VcsProcessTimeoutError.",
+      "open_question": "How do the web and mobile clients render a scope whose checkpoints are all 'missing', and is that acceptable for an ignored project?",
+      "candidates": [
+        "apps/web/src",
+        "packages/client-runtime"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change is sound and the tests are good: capture on an ignored workspace now skips cleanly (status 'missing') instead of failing with a git error. I found three minor items. The ignore check runs after the scratch index is built, which wastes work on an ignored workspace. The blanket catch of VcsUnsupportedOperationError drops the warning log and also hides non-ignore causes. The staged-only path round-trip is untested for quoted names and an unborn HEAD. I did not read how the web and mobile clients render a 'missing' checkpoint status, so that contract is left open.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 4,
+      "lines": 262,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 38,
+      "costUsd": 0.796652
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "a3de2ae057b93c9097cf5abef0e581b4302bc0b7"
+  },
+  "execution": {
+    "costUsdEstimate": 0.796652,
+    "usage": {
+      "input": 50,
+      "output": 29734,
+      "cacheRead": 773345,
+      "cacheWrite": 168751
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 38,
+    "durationMs": 98749,
+    "stop": "complete",
+    "notices": []
+  }
+}
