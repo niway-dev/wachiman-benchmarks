@@ -328,6 +328,32 @@ gives 0.887 and 0.900 on heldout; the difference is +0.013 (paired bootstrap 95%
 +0.030). Mean v2 scores are 1.3 to 1.5 for negatives and 2.4 to 2.6 for positives; 51% of negatives
 and 93% of positives have a highest score of 2 or more.
 
+# Pilot: does a K9 unit catch more when given Jev's file order?
+
+**Answer: no difference on this pilot.** Both arms caught the same bugs in the same runs.
+
+- **Engine:** Wachiman 1.24.0 plus a local, unreleased change that adds an optional reading order to each K9 unit's prompt. The order is "Jev score of that unit + 0.3 x log(1 + changed lines)", precomputed from `answers.v2.csv`, so the engine never calls Jev. The order says it is a hint and that every file must still be covered.
+- **Mode and credential:** `--mode detective`, Claude Sonnet 5.5 high, on the owner's Claude subscription. Costs below are API-price estimates.
+- **Cases:** the two escaped t3code cases with the largest PRs, picked by size before looking at Jev's rank:
+  - `provider-env-duplicate-row-deletes-stored-secret` (#18505, 15 code files). Jev ranks the bug file second.
+  - `mcp-csrf-bound-to-session-id-breaks-hosted-approval` (#33632, 20 code files). Jev ranks the bug file ninth.
+- **Runs:** 3 per arm per case, interleaved, 12 in total.
+- **Scoring:** a Sonnet judge saw the 82 findings shuffled, without arm or run, against the catalogue's golden cause (`k9-order-pilot/verdicts.tsv`, `blind-key.json`).
+
+| Case | Arm | Runs that caught the bug | Findings stating it, per run | Mean cost |
+| --- | --- | ---: | --- | ---: |
+| #33632 CSRF | detective | 3 of 3 | 2, 1, 2 | $2.95 |
+| #33632 CSRF | detective + Jev order | 3 of 3 | 3, 3, 3 | $2.84 |
+| #18505 secret | detective | 0 of 3 | 0, 0, 0 | $2.56 |
+| #18505 secret | detective + Jev order | 0 of 3 | 0, 0, 0 | $2.59 |
+
+**Reading it.**
+
+- On #33632, detective already catches the bug without help, even though Jev ranks the bug file ninth. The order adds duplicate findings of the same bug, not a new catch.
+- On #18505, Jev points both the `outside` and `twice` units at the right file first. They still miss the bug in all six runs. There, the bottleneck is seeing the mechanism (two same-named rows share one secret slot), not finding the file.
+- Two cases are too few to rule an effect in or out. This pilot shows no sign that a reading order alone turns a miss into a catch.
+- In 3 of the 6 runs on #33632, the main review call of the second batch failed or ran out of room, and its K9 units were skipped or dropped. Both arms were affected.
+
 # Reading the result
 
 - As a PR filter (send only some PRs to detective), Jev does not beat counting changed lines, in
