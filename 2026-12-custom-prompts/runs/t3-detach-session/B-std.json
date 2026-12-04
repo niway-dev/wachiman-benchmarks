@@ -1,0 +1,142 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of B-std against 9c15c6da2f666f3a72cded1ee0cac8801e5a1081 (merge-base 9c15c6d)",
+    "repository": {
+      "name": "B-std"
+    },
+    "base": {
+      "sha": "9c15c6da2f666f3a72cded1ee0cac8801e5a1081",
+      "ref": "9c15c6da2f666f3a72cded1ee0cac8801e5a1081"
+    },
+    "head": {
+      "sha": "d2502807ce846aaa3503d5f1ff7ec939445c7d8e",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration-v2/EventSink.ts",
+      "line": 546,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Compare-and-set compares a re-encoded decoded row with stored JSON text, which can differ for older rows",
+      "body": "`expectedJson` is made by encoding a row that was *decoded* from `payload_json` (line 536), and it is compared as a string with the stored text (line 546). The provider-thread schema fills defaults on decode: `pendingBackgroundTasks`, `contextUsage`, `nativeMetadata` and `goal` use `withDecodingDefault` (`packages/contracts/src/orchestrationV2.ts:978-990`). A stored row written before one of those keys existed lacks it, but re-encoding writes it, for example `\"goal\":null`. The two strings then never match, so `committed` is always false. The caller in `ProviderSessionManager.ts` retries 3 times, then logs `provider-session-release-roster-conflict` and leaves the roster in place, so the thread keeps showing Waiting (#15239). The tests only seed rows through the same encoder, so they cannot show this. Does a row written by an older build and not rewritten since reach this path? If it can, compare a stable key instead, such as the decoded value with the default-filled fields, or a version or sequence column. Another option is to compare in SQL on the specific fields this writer owns.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 800,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Only currently attached threads are read, so threads detached earlier from a shared session keep their roster",
+      "body": "`readReleasedBackgroundTasks` looks at `entry.attachedThreadIds` plus the one thread whose detach triggered the release. For a session with `supportsMultipleProviderThreads`, a plain detach removes the thread from `attachedThreadIds` and keeps the session alive (`ProviderSessionManager.ts:2524-2535`). That thread's roster is not cleared at detach. When the session is released later, the thread is no longer in the set, so its tasks, which died with the process, stay and keep the thread Waiting. Does any runtime that sets `backgroundTasksEndWithProcess` also support multiple provider threads per session? Claude is modelled as exclusive in the tests. I did not check Muse. If one does, the read could use every provider thread bound to `providerSessionId` instead of the attached set.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Release of a live provider session now clears the background-task roster its dead process left on provider threads",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1066",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:777-886",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:892-953",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1049-1105",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:2524-2535"
+      ],
+      "equivalent_path": "writeReleasedRuntimeRequestEvents / writeReleasedSessionEvents in the same writeReleaseRecords; both settle records of a released session after removeLiveEntry and scope close",
+      "before_after": "Before: release wrote the session as stopped and cancelled runtime requests, and left pendingBackgroundTasks in place, so the thread stayed Waiting. After: the roster is read right after the entry leaves the live map (before a replacement can report tasks), then removed by task id after scope close, through a CAS write retried 3 times. The retryReleaseRecords path re-runs the same write with the captured task ids, so it is idempotent. server_shutdown and runtimes without the opt-in flag are skipped.",
+      "visible_effect": "The thread leaves Waiting once the session is released by detach, idle release or close.",
+      "failure_mode": "A read failure is caught and logged and nothing is cleared. A CAS conflict after 3 attempts only logs a warning, so the stale roster stays. See the finding on EventSink.ts:546 for a case where the CAS can never succeed. Failed writes make writeReleaseRecords fail, which triggers the existing release-records retry.",
+      "evidence_checked": true
+    },
+    {
+      "action": "New EventSink.writeIfProviderThreadUnchanged: read-compare-then-append inside one transaction, publishing only if committed",
+      "location": "apps/server/src/orchestration-v2/EventSink.ts:529",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/EventSink.ts:257-279",
+        "apps/server/src/orchestration-v2/EventSink.ts:529-560",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:2203-2248",
+        "packages/contracts/src/orchestrationV2.ts:957-993"
+      ],
+      "equivalent_path": "writeIfRunCurrent and writeIfProviderThreadOwner in the same file, which use the same commitThenPublish wrapper",
+      "before_after": "The write and publish steps match the siblings: normalize, append, apply, then publish under the publish lane. It differs in guarding on the whole encoded payload instead of an owner or current-run key. The SELECT runs inside sql.withTransaction, so a concurrent writer cannot interleave on the same SQLite connection or transaction. The written payload is the full cached providerThread with only pendingBackgroundTasks and updatedAt changed, but the CAS guarantees nothing else changed since it was read.",
+      "visible_effect": "Clients get the provider-thread.updated event only when the write committed.",
+      "failure_mode": "A SQL error is mapped to EventSinkWriteError. A mismatch returns committed=false with no error, so the caller must retry or log (it does).",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The cleanup of background-task rosters on session release is well scoped. The roster is read before a replacement session can open and is cleared only by task id. The write is a compare-and-set, so it cannot overwrite updates made in between. The flag is opt-in per adapter, set on Claude and Muse only. I found no defect that blocks the merge. There are two open questions. (1) The CAS compares a re-encoded decoded row against stored JSON text, so a row written before the schema's default-filled fields were added may never match and its roster stays. (2) Threads detached earlier from a multi-thread session are not read at release. The new tests cover the replacement-session and mid-write-race cases, but they cannot catch the first concern, and none exercises the three-attempt exhaustion path.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 455,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 23,
+      "costUsd": 0.2918585
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9c15c6da2f666f3a72cded1ee0cac8801e5a1081"
+  },
+  "execution": {
+    "costUsdEstimate": 0.2918585,
+    "usage": {
+      "input": 26,
+      "output": 9635,
+      "cacheRead": 562740,
+      "cacheWrite": 55673
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 23,
+    "durationMs": 86953,
+    "stop": "complete",
+    "notices": []
+  }
+}

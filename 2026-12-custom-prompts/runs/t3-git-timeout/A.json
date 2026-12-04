@@ -1,0 +1,160 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of A against 3117be980bebd268b9cc6dc8b8609547f7ae3a15 (merge-base 3117be9)",
+    "repository": {
+      "name": "A"
+    },
+    "base": {
+      "sha": "3117be980bebd268b9cc6dc8b8609547f7ae3a15",
+      "ref": "3117be980bebd268b9cc6dc8b8609547f7ae3a15"
+    },
+    "head": {
+      "sha": "8c81dffcc8f54474a402816c98f0c75da047e4e4",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2661,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Pull waits on a background fetch with no bound of its own",
+      "body": "`yield* Fiber.await(pending)` has no timeout. The awaited fiber lives for up to `STATUS_UPSTREAM_FETCH_TIMEOUT` (5 min, line 85) plus the SIGKILL grace. It can also sit in `statusFetchProcesses.withPermits(1)` (line 1302) behind four stalled fetches, each holding a slot for up to 5 min. The pull's own `timeoutMs: 30_000` (line 2673) only starts after this await. When the remote is hung, a user clicking Pull sees a spinner for minutes before the pull can even start. Before this change the status fetch was cut off at 5 s, so the pull was never held up this long. Bound the await, for example `Fiber.await(pending).pipe(Effect.timeoutOption(...))` with a limit near the pull timeout, and then continue. The `isRefLockFailure` fallback below (lines 2684-2721) already exists to handle a lock held by another fetch. The ordering test at test.ts:581-604 only covers a fetch that finishes, so it would not catch a hang.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2685,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "`remote` is read twice and the second declaration shadows the first",
+      "body": "`const [remote, ...]` at line 2685 shadows the `const remote` declared at line 2655. `branch.<ref>.remote` is therefore read again with another git spawn. Reuse the outer value. Also, the key format `${gitCommonDir}\\0${remoteName}` is now built by hand in three places: lines 1278, 1519 and 2658. If they drift apart, the pull silently stops waiting for the status fetch. Share one helper.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 1280,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "medium",
+      "title": "Failure backoff is now implemented twice",
+      "body": "`statusRemoteRefreshFailures` now carries `retryAt`, and `fetchRemoteForStatus` returns early during the cooldown (line 1280). The `Cache` TTL logic at lines 1551-1556 still derives a failure cooldown from the same map. When the early return fires, the cache records a success with a 15 s TTL, so `fetchRemoteForStatus` is re-entered every 15 s and returns immediately. The cache's failure branch now only matters for a fetch that failed within the 5 s wait window. Keeping two backoff mechanisms with different clocks (Cache TTL against `Clock.currentTimeMillis`) is easy to desynchronise. Pick one.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Status poll fetch moved to a deduplicated, detached, permit-limited fiber; the waiter only waits 5 s",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:1258",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1278-1322",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1049-1066",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2235-2254",
+        ".repos/effect-smol/packages/platform/node-shared/src/NodeChildProcessSpawner.ts:484-491"
+      ],
+      "equivalent_path": "Old `fetchRemoteForStatus` ran `executeGit` inline with `timeoutMs` = 5 s, so a slow fetch was killed at the deadline. `statusDetails` and `statusDetailsRemote` still call it through `refreshStatusUpstreamIfStale` and the Cache, ignoring errors (lines 2235-2254).",
+      "before_after": "Before: the fetch was killed at 5 s and a failure was recorded by the caller. After: the waiter times out at 5 s, `Effect.timeoutOption` returns None and the fetch keeps running in a fiber forked into the service scope (limit 5 min, 4 concurrent slots, `forceKillAfter` 1 s). The failure and success bookkeeping moved into the fiber. A cooldown check at line 1280 skips new fetches.",
+      "visible_effect": "Status reads return after at most about 5 s and use the last fetched refs. Ahead/behind counts can stay stale until the long fetch ends, and a slow fetch is no longer killed at 5 s.",
+      "failure_mode": "A hung transport holds a worker slot for 5 min. Four stalled slots queue every other repo's status fetch, but the waiters still return at 5 s with only a debug log. The deduplicating map entry is removed in `onExit` and the failure map is capped. Waiter interruption does not cancel the fetch because `Fiber.join` does not interrupt the child. The kill path was checked in NodeChildProcessSpawner.ts:484-491, where the escalation uses a real timer.",
+      "evidence_checked": true
+    },
+    {
+      "action": "pullCurrentBranch waits for an in-flight status fetch on the same repository and remote before pulling",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:2655",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2655-2662",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2672-2732",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1302",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:3914-3938"
+      ],
+      "equivalent_path": "`fetchRemote` (line 3914) retries once on a ref-lock failure without waiting for any in-flight fetch. The old pull called `statusDetails` and ran `git pull` with no coordination.",
+      "before_after": "Before: pull started its own fetch immediately and could collide with the status fetch's ref locks. After: pull reads the status locally, awaits the pending fetch fiber with no timeout, then runs `git pull --ff-only` under `LC_ALL=C`. On a lock failure it retries only the configured upstream, guarded by an unchanged branch and HEAD.",
+      "visible_effect": "The pull error detail now uses `fetchFailureDetail` (for example the stale-lock message) and falls back to 'git pull failed'. Pull no longer refreshes the upstream through status before running.",
+      "failure_mode": "The unbounded `Fiber.await` can delay the pull by up to about 5 min, or longer if it queues behind stalled slots (reported as a finding). The retry safely refuses to run if the branch or HEAD moved.",
+      "evidence_checked": true
+    },
+    {
+      "action": "New `forceKillAfterMs` option threaded from ExecuteGitInput to ChildProcess.make",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:969",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:969",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1288-1293",
+        ".repos/effect-smol/packages/platform/node-shared/src/NodeChildProcessSpawner.ts:19-22",
+        ".repos/effect-smol/packages/platform/node-shared/src/NodeChildProcessSpawner.ts:484-491"
+      ],
+      "equivalent_path": "Other `execute` callers pass nothing, so `forceKillAfter` is undefined. The spawner then waits at most 1 s after SIGTERM and never escalates (NodeChildProcessSpawner.ts:19, 484-486).",
+      "before_after": "Before: a git process that ignores SIGTERM could outlive the timeout. After: only the status fetch sets 1 s, and the process group is SIGKILLed after that.",
+      "visible_effect": "None directly. It keeps the worker slot from being held by an unkillable child.",
+      "failure_mode": "The test at test.ts:678-707 exercises it with a real SIGTERM-ignoring fake git. Escalation uses a real timer, so `TestClock.adjust` is enough for the test to terminate.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change detaches the status-poll fetch so a 5 s waiter deadline no longer kills a healthy ref writer, and makes pull wait for that fetch. I found one real problem: the new `Fiber.await(pending)` in `pullCurrentBranch` has no bound of its own, so a hung remote can delay a user's Pull by minutes. The rest is cleanup: a shadowed `remote` variable, a hand-built key repeated in three places, and two overlapping failure-backoff mechanisms. The new tests mostly cover the described behaviours. I did not run anything.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 686,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 19,
+      "costUsd": 0.3421634
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "3117be980bebd268b9cc6dc8b8609547f7ae3a15"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3421634,
+    "usage": {
+      "input": 16,
+      "output": 12408,
+      "cacheRead": 365889,
+      "cacheWrite": 72585
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 19,
+    "durationMs": 96273,
+    "stop": "complete",
+    "notices": []
+  }
+}
