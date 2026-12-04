@@ -76,7 +76,7 @@ export function spentTokens(): number {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function apiKey(): string {
+export function apiKey(): string {
   const file = process.env.TYPESAFE_API_KEY_FILE;
   if (!file) throw new Error("set TYPESAFE_API_KEY_FILE to a file that holds the API key");
   return readFileSync(file, "utf8").trim();
@@ -87,7 +87,7 @@ type Outcome =
   | { kind: "rejected"; status: number; body: string }
   | { kind: "gave-up"; status: number; body: string };
 
-async function callJev(key: string, state: string, questions: Record<string, unknown>): Promise<Outcome> {
+export async function callJev(key: string, state: string, questions: Record<string, unknown>): Promise<Outcome> {
   const payload = JSON.stringify({ model: MODEL, state, questions });
   let last = { status: 0, body: "no attempt" };
   for (let attempt = 0; attempt < 6; attempt++) {
