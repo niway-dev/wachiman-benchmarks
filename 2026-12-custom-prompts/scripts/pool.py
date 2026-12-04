@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Build a blind findings pool from every run output.
 
-usage: scripts/pool.py [--seed N]
+usage: scripts/pool.py [--seed N]            rebuild the whole pool (reshuffles every item id: only before judging starts)
+       scripts/pool.py --append [--seed N]   keep pool.tsv and pool-key.tsv as they are; add the findings of runs not yet
+                                             in pool-key.tsv with ids that continue the sequence, and write their ids to
+                                             judging/new-items.txt
 reads  runs/<case>/<arm>[.rN].json  (every set, arm and repeat; the contaminated C-dev / C-std runs are skipped)
 writes judging/pool.tsv      item_id, case, file, line, severity_as_reported, text
        judging/pool-key.tsv  item_id, set, case, arm, repeat      (never give this file to the judge)
@@ -106,8 +109,41 @@ def parse_name(path):
     return case, m.group(1), (m.group(2) or "r1")
 
 
+def append(seed):
+    """Add the runs absent from pool-key.tsv, shuffled among themselves; existing rows are not touched."""
+    key_path, pool_path = os.path.join(OUT, "pool-key.tsv"), os.path.join(OUT, "pool.tsv")
+    seen, last = set(), 0
+    for row in csv.DictReader(open(key_path), delimiter="\t"):
+        seen.add((row["case"], row["arm"], row["repeat"]))
+        last = max(last, int(row["item_id"].split("-")[1]))
+    items = []
+    for path in sorted(glob.glob(os.path.join(RUNS, "*", "*.json"))):
+        case, arm, rep = parse_name(path)
+        if arm in CONTAMINATED or (case, arm, rep) in seen:
+            continue
+        doc = json.load(open(path))
+        it = wachiman_findings(doc) if "findings" in doc else claude_findings(doc.get("result") or "")
+        for file_, line, sev, text in it:
+            if text:
+                items.append((case, file_, line, sev, text, "demo-shop" if case in DEMO else "hard", arm, rep))
+    random.Random(seed).shuffle(items)
+    esc = lambda s: str(s).replace("\\", "\\\\").replace("\t", "\\t").replace("\r", "").replace("\n", "\\n")
+    ids = []
+    with open(pool_path, "a") as p, open(key_path, "a") as k:
+        for i, (case, file_, line, sev, text, st, arm, rep) in enumerate(items, last + 1):
+            iid = f"f-{i:04d}"
+            ids.append(iid)
+            p.write("\t".join([iid, case, esc(file_), esc(line), sev, esc(text)]) + "\n")
+            k.write("\t".join([iid, st, case, arm, rep]) + "\n")
+    with open(os.path.join(OUT, "new-items.txt"), "w") as f:
+        f.write("".join(i + "\n" for i in ids))
+    print(f"{len(ids)} new findings appended after f-{last:04d}")
+
+
 def main():
     seed = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else 66
+    if "--append" in sys.argv:
+        return append(seed)
     items = []
     for path in sorted(glob.glob(os.path.join(RUNS, "*", "*.json"))):
         case, arm, rep = parse_name(path)
