@@ -1,0 +1,149 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of B-std against d7be14e00a8693f1d947113a4e25c5ca05505f23 (merge-base d7be14e)",
+    "repository": {
+      "name": "B-std"
+    },
+    "base": {
+      "sha": "d7be14e00a8693f1d947113a4e25c5ca05505f23",
+      "ref": "d7be14e00a8693f1d947113a4e25c5ca05505f23"
+    },
+    "head": {
+      "sha": "bc9b6b167b2d48e8610612d2109a3d2eb41d518e",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Check stock before taking the write lock",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "packages/application/src/checkout.ts"
+    ],
+    "reviewed": [
+      "packages/application/src/checkout.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/application/src/checkout.ts",
+      "line": 138,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Stale stock computed outside the transaction is written back inside it (lost update, overselling)",
+      "body": "`stockWrites` holds absolute values (`product.stock - quantity`) computed at lines 114-127 from `store.reader`, which runs outside the transaction. Line 138 writes those values inside the transaction without re-reading stock. `requireSession` (line 129) is async, so another checkout can commit between the early read and `BEGIN IMMEDIATE`. Example: stock is 5 and two customers each buy 5. Both read 5 and both compute 0. The first commits 0. The second's transaction re-prices but never re-checks stock, and writes 0 again, so 10 units are sold from 5. Likewise, stock 10 with two orders of 3 should end at 4, but both write 7. The old code read stock through `tx` after the write lock was taken, which `packages/infra-db/src/checkout-store.ts:29-34` documents as the guarantee that stock 'cannot change under' a checkout. A restock or admin edit between the two reads is also overwritten. Fix: keep the authoritative check and `nextStock` inside the transaction, reading products via `tx`. If you want a fail-fast pre-check, make it a read-only check and discard its computed values.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/application/src/checkout.ts",
+      "line": 129,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Authentication now runs after stock and product checks, so anonymous callers get stock details",
+      "body": "`requireSession` was the first step of `checkout` and is now after the pricing and stock loop. An unauthenticated request now gets `ProductNotFound` or `InsufficientStock` (with `available` and `requested`, mapped to a 409 at `apps/shop-api/src/router.ts:102`) before it gets Unauthorized. `quoteCart` is public, but it does not expose exact stock counts, and this does. The test at `packages/application/src/checkout.test.ts:198` only passes because the product has stock. Authenticate first. It is a cheap check, and it also avoids doing the pricing work for anonymous requests.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/application/src/checkout.ts",
+      "line": 98,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Docstring and comments no longer describe the code",
+      "body": "The `checkout` docstring (lines 98-104) says that in ONE transaction it 'checks and decrements stock'. Stock is now checked outside it. The comment at line 112 says the check happens 'before the write lock is taken', which is exactly the race described above. The pricing is also now done twice (lines 114 and 133), which the docstring does not mention. Update these once the stock check is fixed.",
+      "anchor": "outside"
+    },
+    {
+      "path": "packages/application/src/checkout.ts",
+      "line": 117,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "medium",
+      "title": "Duplicate pricing round-trip and non-null assertion",
+      "body": "`priceOrder` now runs twice per checkout: the early pass loads products, promotions and the coupon, and the transactional pass loads them again. The early pass's price result is discarded, and only its stock values are used. The `!` at line 117 re-introduces the lookup assertion in a new place. If a fast-fail is wanted, a small read-only stock check is simpler than a full early `priceOrder`.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Checkout reads products and computes new stock values before the transaction, then applies them inside it",
+      "location": "packages/application/src/checkout.ts:114-138",
+      "status": "closed",
+      "evidence": [
+        "packages/application/src/checkout.ts:114-138",
+        "packages/infra-db/src/checkout-store.ts:29-34",
+        "packages/infra-db/src/checkout-store.ts:72-77",
+        "packages/infra-db/src/checkout-store.ts:120-128"
+      ],
+      "equivalent_path": "Previous code in the same function priced via `tx` inside the transaction and called `nextStock` on tx-read stock, then `tx.saveStock`. The store takes `BEGIN IMMEDIATE` before the first read.",
+      "before_after": "Before, the read, the check and the write all ran under the write lock. Now the read and check run outside it, and only the write runs inside, using values computed from the earlier read.",
+      "visible_effect": "Concurrent orders for the same product can both succeed against the same stock. Stock is then overwritten with a stale value and the product is oversold, with no error shown.",
+      "failure_mode": "`requireSession` is awaited between the early read and the transaction. This lets another checkout's transaction commit in between, and this one then overwrites its stock value.",
+      "evidence_checked": true
+    },
+    {
+      "action": "`requireSession` moved after pricing and stock checks",
+      "location": "packages/application/src/checkout.ts:129",
+      "status": "closed",
+      "evidence": [
+        "packages/application/src/checkout.ts:114-129",
+        "apps/shop-api/src/router.ts:102-106",
+        "apps/shop-api/src/router.ts:139"
+      ],
+      "equivalent_path": "`requireSession` was previously the first step. `quoteCart` is public and has no session step.",
+      "before_after": "Before, anonymous callers were rejected immediately. Now they receive ProductNotFound or InsufficientStock details first.",
+      "visible_effect": "An unauthenticated API caller can probe exact stock levels through the 409 response from `/rpc` checkout.",
+      "failure_mode": "No auth failure is reported until the stock checks pass.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "Moving the stock check before the write lock introduces an overselling race. Stock values computed from an unlocked read are written back inside the transaction without a re-check. This is a blocker in a critical path. `requireSession` also moved after the stock check, so anonymous callers can see stock levels. The docstring and comment are now stale, and `priceOrder` runs twice per checkout.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 1,
+      "lines": 41,
+      "maxRisk": 11,
+      "status": "reviewed",
+      "turns": 6,
+      "costUsd": 0.0738496
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "d7be14e00a8693f1d947113a4e25c5ca05505f23"
+  },
+  "execution": {
+    "costUsdEstimate": 0.0738496,
+    "usage": {
+      "input": 6,
+      "output": 3251,
+      "cacheRead": 33776,
+      "cacheWrite": 15180
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 6,
+    "durationMs": 27741,
+    "stop": "complete",
+    "notices": []
+  }
+}

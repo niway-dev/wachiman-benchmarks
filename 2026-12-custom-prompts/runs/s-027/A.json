@@ -1,0 +1,142 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of A against 3408faa9dd01758fdbcf364a331c86e5885e5272 (merge-base 3408faa)",
+    "repository": {
+      "name": "A"
+    },
+    "base": {
+      "sha": "3408faa9dd01758fdbcf364a331c86e5885e5272",
+      "ref": "3408faa9dd01758fdbcf364a331c86e5885e5272"
+    },
+    "head": {
+      "sha": "6594a2e31fe3f0771ace27f9f16b62016329c40d",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Check stock before taking the write lock",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "packages/application/src/checkout.ts"
+    ],
+    "reviewed": [
+      "packages/application/src/checkout.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/application/src/checkout.ts",
+      "line": 138,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Stock is decided from a read outside the transaction, then written inside it: concurrent checkouts oversell and lose decrements",
+      "body": "`stockWrites` is computed at lines 114-127 from `store.reader`, which runs before `store.transaction`. Line 138 then writes those precomputed absolute values (`product.stock - quantity`) inside the transaction. The transaction re-reads products through `priceOrder(tx, ...)` at line 133, but it ignores the stock from that read, so nothing re-checks stock under the write lock. `CheckoutStoreLive` documents that `BEGIN IMMEDIATE` exists so 'the stock ... a checkout reads cannot change under it' (packages/infra-db/src/checkout-store.ts:29-31). This change breaks that guarantee.\n\nBetween the early read and the transaction there is now an `await` point, `requireSession(headers)` at line 129, which is an async session lookup. Two requests can interleave there. Example: product stock is 5 and two customers each order 3. Both early reads see 5 and both pass `nextStock`. Both then write 2. Two orders for 6 units are stored, stock ends at 2 instead of being rejected, and 3 units are never decremented. The old code read and wrote stock under the lock, so the second request failed with `InsufficientStock`. The same happens across processes or connections, because the early read has no lock at all.\n\nFix: keep the early check only as an optional fast-fail. Inside the transaction, recompute `nextStock` from the stock returned by `priceOrder(tx, ...)` and write that value, as the old code did.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/application/src/checkout.ts",
+      "line": 129,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Session is now checked after pricing and stock, so anonymous callers get product and stock errors before Unauthenticated",
+      "body": "`requireSession` moved from the first step to after `priceOrder` and the stock loop. A request with no session can now get `ProductNotFound` or `InsufficientStock`, which carries `available` stock. `InsufficientStock` is mapped to a 409 whose data includes the product id and the available count (apps/shop-api/src/router.ts:102-106). The unauthenticated path did not reach any store read before this change. Also, an unauthenticated request now does DB reads before it is rejected. The test at packages/application/src/checkout.test.ts:194 only uses an in-stock cart, so it does not catch the new ordering. Authenticate first, as the previous code did. Checkout is documented as a signed-in use case (line 99).",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/application/src/checkout.ts",
+      "line": 112,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "No test covers the stale stock write, and the comments are now wrong",
+      "body": "The existing 'insufficient stock rolls everything back' and 'selling exactly the stock' tests run sequentially against one in-memory store, so they pass whether or not stock is re-checked under the lock. Add a test where stock changes between the early read and the transaction. The in-memory store in packages/application/src/testing.ts could be made to change stock between `reader` and `transaction`. The comment at lines 112-113 ('fails fast') also hides that the written value is stale. The docblock at lines 98-104 still says stock is checked and decremented in ONE transaction, which is no longer true.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "checkout reads products and decides stock decrements before opening the write transaction",
+      "location": "packages/application/src/checkout.ts:114",
+      "status": "closed",
+      "evidence": [
+        "packages/application/src/checkout.ts:114-127",
+        "packages/application/src/checkout.ts:129",
+        "packages/application/src/checkout.ts:133",
+        "packages/application/src/checkout.ts:138",
+        "packages/infra-db/src/checkout-store.ts:29-31",
+        "packages/infra-db/src/checkout-store.ts:120-128",
+        "packages/infra-db/src/checkout-store.ts:74-77"
+      ],
+      "equivalent_path": "Previous code in the same function: priceOrder(tx, ...) and nextStock ran inside store.transaction, which is BEGIN IMMEDIATE (packages/infra-db/src/checkout-store.ts:120-128), then saveStock.",
+      "before_after": "Before: stock was read and decremented under the write lock. After: stock is read outside the lock, and absolute values computed from that read are written inside the lock (line 138). The in-transaction priceOrder result's `products` is discarded.",
+      "visible_effect": "Under concurrent orders, both succeed even when combined quantity exceeds stock, and stock is under-decremented. The user sees a successful order, with no error.",
+      "failure_mode": "Silent oversell and lost update. There is no error, and the stored stock is wrong.",
+      "evidence_checked": true
+    },
+    {
+      "action": "requireSession is moved after pricing and stock checks",
+      "location": "packages/application/src/checkout.ts:129",
+      "status": "closed",
+      "evidence": [
+        "packages/application/src/checkout.ts:114-129",
+        "apps/shop-api/src/router.ts:102-106",
+        "packages/application/src/checkout.test.ts:194-202"
+      ],
+      "equivalent_path": "Old checkout called requireSession first. requireAdmin in packages/application/src/session.ts:26-31 also authenticates before any other work.",
+      "before_after": "Before: Unauthenticated was returned first. After: ProductNotFound, InsufficientStock (with the available count) or a coupon lookup can happen first for an anonymous caller.",
+      "visible_effect": "An anonymous client probing checkout can learn stock levels through the 409 OUT_OF_STOCK data.",
+      "failure_mode": "Information disclosure. Unauthenticated requests also cost DB reads.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change moves the stock check outside the `BEGIN IMMEDIATE` transaction but still writes the precomputed stock values inside it. Two concurrent checkouts can then both pass the check, oversell, and leave stock under-decremented. That is a blocker. It also moves `requireSession` after pricing and the stock check, so anonymous callers can see stock-level errors and trigger DB reads before being rejected. The tests run sequentially and would not catch either problem.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 1,
+      "lines": 41,
+      "maxRisk": 11,
+      "status": "reviewed",
+      "turns": 8,
+      "costUsd": 0.11617050000000001
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "3408faa9dd01758fdbcf364a331c86e5885e5272"
+  },
+  "execution": {
+    "costUsdEstimate": 0.11617050000000001,
+    "usage": {
+      "input": 10,
+      "output": 6151,
+      "cacheRead": 74305,
+      "cacheWrite": 18884
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 8,
+    "durationMs": 41290,
+    "stop": "complete",
+    "notices": []
+  }
+}
