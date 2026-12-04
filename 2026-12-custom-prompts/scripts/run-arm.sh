@@ -3,8 +3,8 @@
 # appends to runs/costs.tsv: case arm cost_usd seconds model.
 # usage: run-arm.sh <case> <A|B-dev|B-std|D|D-dev|C-dev-isolated|C-std-isolated> <work-dir> [repeat, e.g. r2]
 # D = detective mode (--mode detective) on the A repo; D-dev = detective on the B-dev repo.
-# E0|E1|E2 = the worktree engine (WACHIMAN_ENGINE_DIR, bin/wachiman, the launcher the installed command uses)
-#   on the A repo, patrol, no focus file: E0 WACHIMAN_EXPERIMENT unset, E1 targeted-reads, E2 targeted-reads,lean-instructions.
+# E0|E1|E2|E3 = the worktree engine (WACHIMAN_ENGINE_DIR, bin/wachiman, the launcher the installed command uses)
+#   on the A repo, patrol, no focus file: E0 WACHIMAN_EXPERIMENT unset, E1 targeted-reads, E2 targeted-reads,lean-instructions, E3 lean-instructions.
 # With a repeat tag, files and the costs.tsv arm are <arm>.<repeat>.
 set -uo pipefail
 case_id=$1; arm=$2; work=$3; rep=${4:-}
@@ -27,9 +27,9 @@ case $arm in
     secs=$(( $(date +%s) - start ))
     cost=$(jq -r '.execution.costUsdEstimate // empty' "$OUT/$tag.json" 2>/dev/null)
     ;;
-  E0|E1|E2)
+  E0|E1|E2|E3)
     ENGINE_DIR=${WACHIMAN_ENGINE_DIR:-/home/cristian/Documents/Workspace/Personal/wachiman-workspace/wachiman/.claude/worktrees/lean-patrol}
-    case $arm in E0) exp="" ;; E1) exp=targeted-reads ;; E2) exp=targeted-reads,lean-instructions ;; esac
+    case $arm in E0) exp="" ;; E1) exp=targeted-reads ;; E2) exp=targeted-reads,lean-instructions ;; E3) exp=lean-instructions ;; esac
     d=$work/$case_id/A
     base=$(cat "$work/$case_id/base-A.sha")
     echo "engine $("$ENGINE_DIR/bin/wachiman" --version) commit $(git -C "$ENGINE_DIR" rev-parse --short HEAD) experiment='${exp}'" > "$OUT/$tag.stderr.log"

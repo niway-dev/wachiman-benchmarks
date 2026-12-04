@@ -4,7 +4,7 @@
 usage: scripts/pool.py [--seed N]            rebuild the whole pool (reshuffles every item id: only before judging starts)
        scripts/pool.py --append [--seed N]   keep pool.tsv and pool-key.tsv as they are; add the findings of runs not yet
                                              in pool-key.tsv with ids that continue the sequence, and write their ids to
-                                             judging/new-items.txt
+                                             judging/new-items.txt (or the name given with --ids-file)
 reads  runs/<case>/<arm>[.rN].json  (every set, arm and repeat; the contaminated C-dev / C-std runs are skipped)
 writes judging/pool.tsv      item_id, case, file, line, severity_as_reported, text
        judging/pool-key.tsv  item_id, set, case, arm, repeat      (never give this file to the judge)
@@ -135,7 +135,8 @@ def append(seed):
             ids.append(iid)
             p.write("\t".join([iid, case, esc(file_), esc(line), sev, esc(text)]) + "\n")
             k.write("\t".join([iid, st, case, arm, rep]) + "\n")
-    with open(os.path.join(OUT, "new-items.txt"), "w") as f:
+    ids_name = sys.argv[sys.argv.index("--ids-file") + 1] if "--ids-file" in sys.argv else "new-items.txt"
+    with open(os.path.join(OUT, ids_name), "w") as f:
         f.write("".join(i + "\n" for i in ids))
     print(f"{len(ids)} new findings appended after f-{last:04d}")
 

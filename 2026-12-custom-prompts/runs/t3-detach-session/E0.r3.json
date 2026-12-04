@@ -1,0 +1,141 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of A against adb04202b25c1c45255e76be9f03f0b346b9c5c4 (merge-base adb0420)",
+    "repository": {
+      "name": "A"
+    },
+    "base": {
+      "sha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4",
+      "ref": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+    },
+    "head": {
+      "sha": "f248f63d57be74abef3a93fd44f9e8ba14af26dd",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration-v2/EventSink.ts",
+      "line": 546,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Compare-and-set re-encodes the decoded row, so rows stored before a defaulted field never match",
+      "body": "`writeIfProviderThreadUnchanged` compares the stored `payload_json` string with `encodeProviderThreadPayload(expected)`. `expected` is the decoded row from `getThreadRecords`. `OrchestrationV2ProviderThread` gives `pendingBackgroundTasks`, `contextUsage`, `nativeMetadata` and `goal` a `withDecodingDefault` (packages/contracts/src/orchestrationV2.ts:978-990). The comments there say older rows lack these fields. A row stored without `goal` or `contextUsage` decodes to `null` and re-encodes with `\"goal\":null`. The string differs from the stored JSON, so `committed` is always false. After three attempts the release logs `provider-session-release-roster-conflict` and the roster stays, which is the Waiting state this PR is meant to fix. This affects only threads whose last provider-thread write predates one of those fields and that are idle at release. Comparing the raw stored string against the raw string the writer read, or comparing a decode of each side, would remove the dependence on re-encoding. A test that seeds a row without the defaulted fields would show whether this happens.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 869,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Release clears the roster without recording the cancelled work, unlike startup recovery",
+      "body": "Startup recovery, which the comment at line 780 cites, clears the same roster and also calls `recordCancelledBackgroundWork(..., cancelledRosterTaskWork(task))` (ProviderRuntimeRecoveryService.ts:559-562). The next turn is then told that its background work was cancelled. The new release path only removes the tasks, so the agent is not told a dev server or monitor died when a session is closed, detached or released. Is dropping that note deliberate for these release reasons? If so, the comment at line 780 should say it is not recorded.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "On session release (detach, idle, close), remove the released process's background tasks from its provider threads' rosters",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1066",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:777-886",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1066-1072",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:2528-2533",
+        "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts:559-578"
+      ],
+      "equivalent_path": "Startup recovery in ProviderRuntimeRecoveryService.ts:559-578 clears pendingBackgroundTasks for provider threads and records the cancelled work. Before the write, the new path reads the rosters (read happens after removeLiveEntry, before closing the scope). After it, `writeReleaseRecords` runs the roster write as a third step. Retries via retryReleaseRecords reuse the same release list and re-read the row each attempt.",
+      "before_after": "Before: the roster stayed after release and the thread showed Waiting (#15239). After: tasks seen at release are removed by task id with a compare-and-set write, retried 3 times. A task a replacement session reported is kept. Tasks are matched on id and session id only, so a replacement that reuses the same task id would also be removed.",
+      "visible_effect": "Thread stops showing Waiting after a Claude or Muse session is released. Opencode-style runtimes that do not opt in are unchanged.",
+      "failure_mode": "A read failure is logged and gives an empty list. After 3 CAS conflicts, or any write failure, a warning is logged. A write failure also fails the release record and is retried with backoff. Silent drop of the cancelled-work note, and legacy rows never matching, are raised as findings.",
+      "evidence_checked": true
+    },
+    {
+      "action": "New EventSink.writeIfProviderThreadUnchanged compare-and-set write",
+      "location": "apps/server/src/orchestration-v2/EventSink.ts:529",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/EventSink.ts:529-560",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:2203-2248",
+        "packages/contracts/src/orchestrationV2.ts:978-990"
+      ],
+      "equivalent_path": "writeIfProviderThreadOwner (EventSink.ts:473-527) and writeIfRunCurrent (413-471) use the same commitThenPublish shape. They compare chosen columns. The new one compares the whole payload_json string.",
+      "before_after": "Row read and compared inside the commit transaction, events appended and applied only on a match, and published only if committed. Same as siblings, except there is no command id and no guardUserInputCancellations (not needed for provider-thread updates).",
+      "visible_effect": "A provider update landing between read and write is not overwritten. The caller sees committed=false and retries.",
+      "failure_mode": "The string comparison can produce false conflicts for rows whose stored JSON differs from the re-encoded form (see finding). A failed commit surfaces as EventSinkWriteError.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The mechanism works and the tests cover the main release paths: detach, idle, opt-out, and a replacement's task surviving. I raised two things. The compare-and-set compares a re-encoded decoded row with the stored JSON, so rows written before `goal`, `contextUsage` or `nativeMetadata` existed may never match and keep the roster after three retries and a warning. The release path also clears tasks without recording them as cancelled work the way startup recovery does.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 455,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 15,
+      "costUsd": 0.25754570000000004
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+  },
+  "execution": {
+    "costUsdEstimate": 0.25754570000000004,
+    "usage": {
+      "input": 18,
+      "output": 8798,
+      "cacheRead": 378122,
+      "cacheWrite": 52687
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 15,
+    "durationMs": 82887,
+    "stop": "complete",
+    "notices": []
+  }
+}

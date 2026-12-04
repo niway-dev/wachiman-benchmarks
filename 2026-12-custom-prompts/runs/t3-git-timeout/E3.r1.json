@@ -1,0 +1,149 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of A against 3117be980bebd268b9cc6dc8b8609547f7ae3a15 (merge-base 3117be9)",
+    "repository": {
+      "name": "A"
+    },
+    "base": {
+      "sha": "3117be980bebd268b9cc6dc8b8609547f7ae3a15",
+      "ref": "3117be980bebd268b9cc6dc8b8609547f7ae3a15"
+    },
+    "head": {
+      "sha": "8c81dffcc8f54474a402816c98f0c75da047e4e4",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2661,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "pullCurrentBranch waits on a background status fetch with no bound of its own",
+      "body": "`Fiber.await(pending)` runs before the pull and outside the pull's 30 s `timeoutMs` (line 2673). The pending fiber can run for `STATUS_UPSTREAM_FETCH_TIMEOUT` (5 min) plus 1 s force-kill. The fiber also includes `statusFetchProcesses.withPermits(1)` (line 1302), and that permit wait is not covered by the 5 min limit. A fetch queued behind four stalled ones therefore waits for the permit before its own 5 min starts. With a hung remote, the user's Pull used to fail after ~30 s with a timeout. Now it can sit with no feedback for 5+ minutes, and longer when several repositories are queued, before `git pull` starts. The wait is also not cancelled when the status poll that started the fetch is long gone. Give the await its own limit, for example `Effect.timeoutOption` around `Fiber.await` of about the pull timeout. Or skip the wait when the pending fetch has not yet acquired a permit. If the intent is that a pull waits up to 5 min, say so in the comment and surface it to the user.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2685,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Lock-failure fallback re-reads and shadows the already-read `remote`",
+      "body": "`const [remote, mergeRefs, ...]` inside the `if` block shadows the `remote` read at line 2655, and `readConfigValue(cwd, branch.<ref>.remote)` is run a second time. Reuse the outer value, or rename the inner one. The shadowing makes the later `remote && mergeRef` check ambiguous to read.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Status fetch now runs as a detached fiber in the service scope, shared per (gitCommonDir, remote), behind a 4-permit semaphore and a 5 min safety timeout. The caller waits at most 5 s.",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:1258",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1278-1322",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1517-1557",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1049-1066",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1079-1082"
+      ],
+      "equivalent_path": "Old fetchRemoteForStatus ran executeGit inline with a 5 s timeout, so each poll deadline killed the git process (and could leave a ref lock behind). The failure counter and Cache TTL were driven by Effect.tap/tapError in refreshStatusRemoteCacheEntry.",
+      "before_after": "Before: timeout interrupted and killed git. After: the waiter times out via timeoutOption and logs at debug, while the fetch continues. Success clears the failure entry and failure records count and retryAt inside the fiber. A cooldown gate at 1280 returns early.",
+      "visible_effect": "Status shows last fetched refs after 5 s while the fetch finishes in the background. A failed fetch is backed off even when it fails after the waiter returned. A failure within 5 s still reaches the Cache through Fiber.join and sets its TTL.",
+      "failure_mode": "Hung transport is killed after 5 min plus 1 s (forceKillAfter). Fiber interruption on scope close deletes the statusFetches entry via onExit. Timeout failure is recorded and backed off.",
+      "evidence_checked": true
+    },
+    {
+      "action": "pullCurrentBranch waits for an in-flight status fetch of the branch's remote, then runs pull, and on a ref-lock failure retries a single-ref `git pull --ff-only -- <remote> <mergeRef>`.",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:2655",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2655-2732",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1300-1302",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:580-596",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:551-583"
+      ],
+      "equivalent_path": "Previously executeGit(pull) with fallbackErrorDetail 'git pull failed'. The failure then carried the classified reason and a fixed detail.",
+      "before_after": "Before: pull started at once and failed on a lock. After: waits for the pending fiber, pulls, and on isRefLockFailure retries only when remote and a single merge ref exist and HEAD and branch are unchanged. The final error now uses fetchFailureDetail(stderr) ?? 'git pull failed', with the reason and exit code kept.",
+      "visible_effect": "Pull succeeds past unrelated-branch locks. An upstream lock yields the 'could not update a local reference' message. Pull latency can grow by the wait for the status fetch.",
+      "failure_mode": "The wait before the pull has no own bound (up to 5 min plus the permit queue) and is silent to the user. Each of the two pull attempts has a 30 s timeout. A status poll that starts a new fetch during the pull can still cause a lock failure, and the fallback only retries once.",
+      "evidence_checked": true
+    },
+    {
+      "action": "New forceKillAfterMs option is passed through ExecuteGitInput into ChildProcess.make forceKillAfter.",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:969",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:966-970",
+        "apps/server/src/vcs/GitVcsDriver.ts:53",
+        "apps/server/src/vcs/GitVcsDriverCore.test.ts:678-707"
+      ],
+      "equivalent_path": "Other spawners pass forceKillAfter (processRunner.ts:309, externalLauncher.ts:688). The option type allows undefined.",
+      "before_after": "Before: SIGTERM only with a 1 s wait. After: with a value, wait that long then SIGKILL and wait 1 s.",
+      "visible_effect": "A git that ignores SIGTERM is killed, so the worker slot is released.",
+      "failure_mode": "When unset it behaves as before. Cleanup is bounded by forceKillAfter plus 1 s.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "Two findings; both are on pullCurrentBranch. The first (fix, medium confidence) is that the new wait on an in-flight status fetch has no bound of its own. The pull's 30 s timeout starts only after that wait, which can last up to 5 min plus the semaphore queue. The second (consider) is that the lock-failure fallback re-reads and shadows `remote`. The detached, shared status fetch with its cooldown gate and force-kill otherwise looks consistent, and the added tests cover it. I read the code only and did not run the tests.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 686,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 24,
+      "costUsd": 0.3219237
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "3117be980bebd268b9cc6dc8b8609547f7ae3a15"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3219237,
+    "usage": {
+      "input": 20,
+      "output": 13579,
+      "cacheRead": 445312,
+      "cacheWrite": 56625
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 24,
+    "durationMs": 107029,
+    "stop": "complete",
+    "notices": []
+  }
+}
