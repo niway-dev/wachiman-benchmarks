@@ -70,3 +70,6 @@ Caught = a finding names the key's cause in the key's file, lines within +-10. F
 - One run per arm and case. Every arm caught all 4 planted defects and none raised a medium-or-higher false positive on s-012, so recall does not differ on this set; arms differ in cost and in noise (standards findings).
 - C ran with `CLAUDE_CONFIG_DIR=~/.claude-personal`: the owner's global CLAUDE.md, rules, hooks and skills were loaded (several C answers came in Spanish; the model list shows a Haiku sub-call). Wachiman passes `--restricted --strict-mcp-config --tools`; C did not. C cost is inflated by that context and C is not isolated like Wachiman.
 - Wachiman prints no line confirming the focus file was read. Evidence: `instructionChanges.baseSha` in the B output equals the commit that adds the file.
+
+## Phase 2, step 1: C rerun isolated (demo-shop)
+`C-dev-isolated` / `C-std-isolated` mirror the engine's own isolation (`--restricted --strict-mcp-config --tools Read,Grep,Glob,Bash`, an engine-style `--settings` file, `--disable-slash-commands`, `--no-session-persistence`, small-model env set to Sonnet). Output is English and `modelUsage` lists only claude-sonnet-5-5. The first C runs are kept and marked `-contaminated` in `results.tsv`. Isolated totals: C-dev 0.1772 and C-std 0.2160 USD, 4/4 caught each (cost per caught 0.0443 and 0.0540).

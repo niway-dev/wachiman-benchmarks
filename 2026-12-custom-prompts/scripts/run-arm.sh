@@ -19,13 +19,14 @@ case $arm in
     secs=$(( $(date +%s) - start ))
     cost=$(jq -r '.execution.costUsdEstimate // empty' "$OUT/$arm.json" 2>/dev/null)
     ;;
-  C-dev|C-std)
+  C-dev|C-std|C-dev-isolated|C-std-isolated)
     d=$work/$case_id/A
     base=$(cat "$work/$case_id/base-A.sha")
-    pf=$HERE/prompts/$([ "$arm" = C-dev ] && echo dev.md || echo standards.md)
+    case $arm in C-dev*) pf=$HERE/prompts/dev.md ;; *) pf=$HERE/prompts/standards.md ;; esac
+    iso=(); isoenv=(); case $arm in *-isolated) isoenv=(ANTHROPIC_DEFAULT_HAIKU_MODEL=$MODEL ANTHROPIC_SMALL_FAST_MODEL=$MODEL); iso=(--restricted --strict-mcp-config --disable-slash-commands --no-session-persistence --settings "$HERE/scripts/c-isolated.settings.json" --tools "Read,Grep,Glob,Bash" --disallowedTools "Read(//proc/**),Grep(//proc/**),Glob(//proc/**)") ;; esac
     prompt="Review the change between $base and HEAD in this repository (run \`git diff $base..HEAD\`). $(cat "$pf") Report each problem as: severity (high/medium/low), file:line, and a short explanation."
-    ( cd "$d" && printf '%s' "$prompt" | env -u ANTHROPIC_API_KEY CLAUDE_CONFIG_DIR="$HOME/.claude-personal" claude -p --output-format json \
-        --model "$MODEL" --effort "$EFFORT" --max-budget-usd 3 \
+    ( cd "$d" && printf '%s' "$prompt" | env -u ANTHROPIC_API_KEY ${isoenv[@]+"${isoenv[@]}"} CLAUDE_CONFIG_DIR="$HOME/.claude-personal" claude -p --output-format json \
+        --model "$MODEL" --effort "$EFFORT" --max-budget-usd 3 ${iso[@]+"${iso[@]}"} \
         --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" ) > "$OUT/$arm.json" 2> "$OUT/$arm.stderr.log"
     rc=$?
     secs=$(( $(date +%s) - start ))
