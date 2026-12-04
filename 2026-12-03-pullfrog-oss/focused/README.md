@@ -100,7 +100,7 @@ On the same private copy and the same commit, we asked Pullfrog for a second rev
 | Pullfrog, second run (GPT-6.2 Sol, high) | Not reported: already flagged by the earlier review | Found | Found | not in the log | 8.2 min |
 
 - The agent's status says it found the earlier review's cache-race finding and looked at other failure cases instead, so the missing race is not a miss.
-- It posted three P1 findings: the repeated aliases, the search path (naming the dropped result OID), and a third that is not among the known bugs and that we have not checked: `to_regtype` needs `USAGE` on the schema, so a role that reads a composite through a view can get an error after its write committed.
+- It posted four P1 findings: the repeated aliases, the search path (naming the dropped result OID), and two that are not among the known bugs and that we have not checked. One: `to_regtype` needs `USAGE` on the schema, so a role that reads a composite through a view can get an error after its write committed. Two: the Slonik driver still decodes row values in build order, without the live layout. It also listed two non-blocking items about domains over domains and arrays of domains.
 - It ran the repository's tests and started a disposable PostgreSQL 18 server to confirm findings: 76 shell calls in 7.0 minutes of agent time, against 14 calls in 3.5 minutes on Opus 5.5. No subagents in either run.
 - Its log reports 138k input, 4.02M cache-read and 16k output tokens for the review, and no dollar figure.
 - The agent differs with the model (Codex here, Claude Code on Opus), so the two reruns do not isolate the model. A clean comparison needs a pull request with no earlier review on it.
