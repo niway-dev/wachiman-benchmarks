@@ -1,0 +1,175 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of A against adb04202b25c1c45255e76be9f03f0b346b9c5c4 (merge-base adb0420)",
+    "repository": {
+      "name": "A"
+    },
+    "base": {
+      "sha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4",
+      "ref": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+    },
+    "head": {
+      "sha": "f248f63d57be74abef3a93fd44f9e8ba14af26dd",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 857,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Release clears the roster without recording the cancelled work, unlike startup recovery",
+      "body": "Before this change a Claude/Muse roster left by a dead session stayed until the next startup. `ProviderRuntimeRecoveryService` then recorded each task with `recordCancelledBackgroundWork(... cancelledRosterTaskWork(task))` and emitted `run.background-work-cancelled` (ProviderRuntimeRecoveryService.ts:559-562, 593-612). The release path now emits only a bare `provider-thread.updated` with `pendingBackgroundTasks: remaining`. After a `runtime_error` or manual close, the run no longer gets a `restartCancelledBackgroundWork` entry for the dead task. Is it intended that the agent and UI are never told the background command or monitor was killed? If it is, say so in the comment above `writeReleasedBackgroundWorkEvents`. If not, emit the same note here.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/provider-core/src/server/ProviderAdapter.ts",
+      "line": 575,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "low",
+      "title": "Flag contract does not say the manager only clears rosters of attached threads",
+      "body": "`readReleasedBackgroundTasks` only visits `entry.attachedThreadIds` plus the detached thread (ProviderSessionManager.ts:800-801). A thread that detached earlier from a shared multi-thread runtime keeps its roster. Claude and Muse both set `supportsMultipleProviderThreadsPerSession: false`, so no current opt-in is affected. The doc comment only requires that tasks end with the process. A future multi-thread runtime that sets this flag would leave Waiting rosters behind. Add that condition to the comment.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "line": 2987,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "low",
+      "title": "The server_shutdown skip and the retry-exhaustion warning are untested",
+      "body": "The tests cover detach, idle release, a non-opting runtime, a replacement writing during release, and one CAS conflict. Two behaviours the code comments call out have no test. First, `server_shutdown` must keep rosters because startup recovery records the cancelled work (ProviderSessionManager.ts:791-795). Second, after 3 lost CAS attempts the roster stays and a warning is logged (ProviderSessionManager.ts:877-883). A regression in the shutdown skip would silently drop the restart-cancelled notes.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 1066,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Roster is read before the dying runtime's in-flight events are drained, so the cleanup can miss tasks or be overwritten by a stale roster",
+      "body": "`releaseEntry` snapshots the released roster at line 1066, right after the entry leaves the live map. The old runtime is still running at that point, and its events keep flowing. The pump (`startEventPump`, lines 2016-2073) pushes each event into the run subscribers' queues. `failSubscribers` (lines 575-592, called at 1081) only appends a failure signal. Unlike `closeSubscribers`, it does not clear the queue. Whatever is already queued is therefore still ingested after the failure signal.\n\nThe ingestor persists `provider_thread.updated` unconditionally (`ProviderEventIngestor.ts:577-580`). The adapter emits the whole thread with its full roster (`ClaudeAdapterV2.ts:4000` and `:6107`, `pendingBackgroundTasks: claudePendingBackgroundTasksFromRoster(roster)`).\n\nSequence:\n1. The Claude session has tasks `[A]` persisted. The adapter emits `provider_thread.updated` with `[A, B]`, which sits in a subscriber queue, not yet ingested.\n2. The session is released, for example by detach or idle release. Line 1066 reads the projection and captures `taskIds = {A}`.\n3. The queued event is ingested and the row becomes `[A, B]`.\n4. The cleanup at lines 847-874 re-reads the row and removes only `A`. B is not in `taskIds`, and the dead process can never report B ending. The roster is `[B]` and the thread stays Waiting, which is the #15239 symptom this change is meant to fix.\n\nThe opposite order also breaks. If a queued `provider_thread.updated` with `[A]` is ingested after the cleanup has written `[]`, that write has no compare-and-set and restores `[A]`.\n\nThe compare-and-set added in `writeIfProviderThreadUnchanged` only guards the cleanup's own read-modify-write. It does not guard against ingestion of events that were queued before the release. Fix: read the roster, or run the cleanup, after the old runtime's queued events have been consumed. For example, wait for subscribers to drain before writing. Alternatively, clear the roster of the old session's provider threads without relying on a task-id snapshot, guarded by the same compare-and-set.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/EventSink.ts",
+      "line": 546,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Compare-and-set checks stored text against a re-encode of the decoded row",
+      "body": "`writeIfProviderThreadUnchanged` commits only if the stored `payload_json` string equals `encodeProviderThreadPayload(expected)` (EventSink.ts:536, 546). `expected` is not the stored text. It is the row after `decodeProviderThreadPayload`, which fills defaults for `pendingBackgroundTasks`, `contextUsage`, `nativeMetadata` and `goal` (packages/contracts/src/orchestrationV2.ts:978-990). The comment at 987 says rows written before goals decode to null, so such rows exist.\n\nSequence for a legacy row that has no `goal` key but does have a non-empty roster:\n1. `writeReleasedBackgroundWorkEvents` reads the row (ProviderSessionManager.ts:847-853).\n2. The re-encode adds `\"goal\":null`, so the string differs from the stored one.\n3. `committed` is false on each of the 3 attempts (ProviderSessionManager.ts:846-876).\n4. The code logs `provider-session-release-roster-conflict` and the roster stays. The thread keeps showing Waiting, which is the bug (#15239) this change fixes.\n\nI could not confirm how often such rows reach this path. Startup recovery may already rewrite rosters through the current encoder. Is exact text equality intended, or should the compare be done on the decoded value or on the raw stored `payload_json` that the writer read? A stale-write guard that rejects a row that has not changed would fail without showing a reason in the UI.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Release of a Claude/Muse session now clears the dead process's background-task roster from its provider threads",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:785",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:785-828",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:839-886",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:892-953",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1066-1101",
+        "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts:552-613",
+        "apps/server/src/orchestration-v2/Orchestrator.ts:8564-8590"
+      ],
+      "equivalent_path": "Startup recovery (ProviderRuntimeRecoveryService.ts:552-579) clears rosters and records cancelled work; Orchestrator.ts:8564-8590 clears rosters on interrupt/settle when no live session exists.",
+      "before_after": "Before: a roster stayed on the provider thread (thread kept Waiting) until a restart or manual settle. After: releaseEntry reads the roster right after the entry leaves the live map (before scope close), then writeReleaseRecords removes exactly those task ids with a provider-thread.updated event. Unlike startup recovery, it does not record run.background-work-cancelled.",
+      "visible_effect": "The thread stops showing Waiting after detach, idle release or runtime error. No cancelled-work note is produced.",
+      "failure_mode": "The read is wrapped in catchCause and returns [] with a warning, so a failed read leaves the old behaviour. A failed write makes writeReleaseRecords fail, which triggers retryReleaseRecords (exponential backoff under the session open lock). The retry re-reads the row and only strips the captured task ids. After 3 CAS misses it only logs a warning and the roster stays.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Compare-and-set write of a provider thread row built from a projection read",
+      "location": "apps/server/src/orchestration-v2/EventSink.ts:529",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/EventSink.ts:529-560",
+        "apps/server/src/orchestration-v2/EventSink.ts:257-279",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:2203-2248",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:845-884",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts:2987-3018"
+      ],
+      "equivalent_path": "EventSink.write / commitCommand, which append and apply events without comparing the row.",
+      "before_after": "The new method encodes the expected row with the same encoder the projection uses to store payload_json (ProjectionStore.ts:2204, 1060). Inside one sql.withTransaction it re-reads payload_json, compares the strings, and appends and applies the events only on equality. It publishes only if committed. The caller rebuilds the payload from a fresh read, changes only pendingBackgroundTasks and updatedAt, and retries up to 3 times on conflict.",
+      "visible_effect": "A task a replacement session reported between read and write is kept, and so are other provider-thread fields.",
+      "failure_mode": "If the stored JSON does not round-trip through decode and re-encode byte-for-byte (for example an older stored shape), the compare always fails. The roster is then never cleared and only a warning is logged. The ADR set has no conflicting record.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change clears a released Claude or Muse session's background-task rosters, using a new compare-and-set write in EventSink. I found no defect that would fail on merge. The read-then-write is guarded: it re-reads before writing, strips only the captured task ids, and retries. The shutdown skip, the replacement-session case and the opt-in flag are consistent with the code I read. One open question: unlike startup recovery, release clears the roster without recording `run.background-work-cancelled`. I also noted a doc gap on the flag (it only clears attached threads) and two untested paths (the `server_shutdown` skip and retry exhaustion). I did not run any code.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 455,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 74,
+      "costUsd": 1.0576922
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+  },
+  "execution": {
+    "costUsdEstimate": 1.0576922,
+    "usage": {
+      "input": 94,
+      "output": 31977,
+      "cacheRead": 2100842,
+      "cacheWrite": 211060
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 74,
+    "durationMs": 102385,
+    "stop": "complete",
+    "notices": []
+  }
+}

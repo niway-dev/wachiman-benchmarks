@@ -1,0 +1,167 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of B-dev against b34a9253092afbf8e3689e31eefb9fa8bedae600 (merge-base b34a925)",
+    "repository": {
+      "name": "B-dev"
+    },
+    "base": {
+      "sha": "b34a9253092afbf8e3689e31eefb9fa8bedae600",
+      "ref": "b34a9253092afbf8e3689e31eefb9fa8bedae600"
+    },
+    "head": {
+      "sha": "f25a7a10be65f6f3d7c1e3fedd33b01d7e9c5f81",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 857,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "Compare-and-set compares a re-encoded decoded row with the stored string; defaulted fields can make it never match",
+      "body": "`expected` is the row decoded by `getThreadRecords`, and `writeIfProviderThreadUnchanged` (EventSink.ts:536-546) re-encodes it and compares the string to `payload_json`. `OrchestrationV2ProviderThread` has decoding defaults for `pendingBackgroundTasks`, `contextUsage`, `nativeMetadata` and `goal` (packages/contracts/src/orchestrationV2.ts:978-990). A stored row that lacks those keys decodes with them filled in, and the re-encode then adds them, so the strings differ even though nothing changed. The same would happen for any other difference between how the row was first written and how the current encoder writes it, such as key order or date precision. In that case all 3 attempts return `committed: false`, the loop ends in `provider-session-release-roster-conflict`, and the roster stays, so the thread keeps showing Waiting (#15239). The only signal is a warning log. A row that the live session re-emitted in this process is written by the current encoder, so the live case is probably fine. The risk is rows that were never rewritten. Suggested fix: have the sink compare against a normalized form of the stored row (decode, then encode) instead of the raw string. A test with a legacy-shaped `payload_json` (no `goal` key) would settle it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 857,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Release clears the roster without recording the cancelled work, unlike startup recovery",
+      "body": "The startup/shutdown path that does the same clear (ProviderRuntimeRecoveryService.ts:552-579, with `recordCancelledBackgroundWork` and a `run.background-work-cancelled` event at ~593-604) also records which tasks were cancelled and marks an active provider thread idle. This path only writes a `provider-thread.updated` with the shortened roster. Idle release is only deferred up to `maxIdlePinMs`, so a session with a running dev server can be released after the pin cap. The task then vanishes from the roster with no note on the run, and the provider thread's `status` is left as is (ProjectionStore.ts:609 treats `status === \"active\"` as Waiting too). Is the missing cancellation note intended? If so, a comment saying why would help the next reader.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 1066,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Roster snapshot is taken before the dying runtime's queued provider_thread.updated events are ingested",
+      "body": "`releaseEntry` reads the stored roster at line 1066 and writes the clear after the scope close and writeReleaseRecords (lines 1086-1098, 839-886). Nothing orders that against the run subscribers. They ingest the runtime's events asynchronously from their own queues (RunExecutionService.ts:1227-1278). `failSubscribers`/`endSubscribers` (ProviderSessionManager.ts:575-613) leave already-queued events in place, and the ingestion write is gated only by `writeIfRunCurrent` or `writeIfProviderThreadOwner`, not by session identity.\n\nSequence A (task leaks): The Claude runtime starts task `B` while `A` is already stored. It publishes `provider_thread.updated` with roster [A,B] to the run subscriber's queue, and the subscriber has not yet written it. Release reads the projection and gets {A}. The subscriber then stores [A,B]. The clear at lines 847-855 removes only ids in the snapshot, so it writes [B]. Nothing reports `B` ending, so the thread stays Waiting. That is the bug this change is meant to fix (#15239).\n\nSequence B (stale overwrite): Release reads [A] and writes [] after the scope close. A stale queued `provider_thread.updated` carrying [A] is ingested after that write. Its ownership gate still passes, because the clear spreads `...providerThread` and keeps `lastRunOrdinal`. The row goes back to [A], and nothing clears it again.\n\nThe replacement-session case is covered by the compare-and-set. The case of a still-draining old runtime is not.\n\nTake the snapshot, or at least the final reconciliation, after the old runtime's subscribers have drained. Alternatively, clear by `providerSessionId` ownership at write time, under the session open lock, once no replacement is live.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 808,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Release clears only the provider-thread roster; running background subagents and workflows keep the thread Waiting, and the model is not told its work died",
+      "body": "The Waiting rule is enforced in two places that disagree about what counts. `derivePendingBackgroundWork` (packages/shared/src/orchestrationV2PendingBackgroundWork.ts:261-282) builds the list from the provider-thread roster **and** from active `command_execution`/`dynamic_tool`/`subagent` turn items. Startup recovery clears all of those: it cancels the open turn items (ProviderRuntimeRecoveryService.ts:425-447, 480-501), ends orphaned native subagents (524-535), and clears the roster (552-578). The new release path (ProviderSessionManager.ts:807-818, 1066-1072) rewrites only `pendingBackgroundTasks`.\n\nSequence: Claude session S has a background Agent (subagent) or workflow running; its turn item and subagent entity are `running`. The thread goes idle, so S is released (idle_timeout, or a detach from settle/archive). `readReleasedBackgroundTasks` returns nothing for it, because Claude subagents are not in the roster. The fixture ClaudeAdapterV2 `claude_background_subagent_after_root/output.ts:78-84` asserts they never reach it. The `ClaudeAdapterV2.ts:6212-6245` handler that cancels workflow subagent nodes on query close does not take effect here. `releaseEntry` ends or fails the event subscribers (ProviderSessionManager.ts:1076-1085) before it closes the scope (1086), so any events the adapter emits while closing are dropped.\n\nThe turn item and subagent therefore stay active. The thread still derives as Waiting and the child thread still shows as working until the next server restart. The new comment at ClaudeAdapterV2.ts:9068 says agents and workflows end with the CLI, but the manager does nothing for them.\n\nStartup recovery also records the cancelled work (`recordCancelledBackgroundWork`, ProviderRuntimeRecoveryService.ts:265-288, 559-563) so the next provider turn is told it will not report back. A released Claude or Muse session resumed later gets no such note, so the model can believe its dev server or monitor is still running.\n\nFix: on release, also cancel the open background turn items, nodes and subagents of the released provider threads, and record the cancelled work for the next turn, the way recovery does. If the roster-only scope is deliberate, drop the claim about agents and workflows from the `backgroundTasksEndWithProcess` docs and the adapter comments.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "On release of a Claude/Muse session (detach, idle, manual close), clear the background-task roster its process left on its provider threads",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1066",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:785-831",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:839-886",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:910",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:919-953",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1066-1072",
+        "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts:552-579",
+        "apps/server/src/orchestration-v2/Orchestrator.ts:8564-8590",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:607-610"
+      ],
+      "equivalent_path": "Startup/shutdown recovery clears rosters (ProviderRuntimeRecoveryService.ts:552-579) and thread settle clears rosters of threads with no live session (Orchestrator.ts:8564-8590).",
+      "before_after": "Before: the roster stayed after the process ended and the thread showed Waiting forever. After: the roster is read as soon as the entry leaves the live map, before the scope closes, and the tasks that were read are removed by a compare-and-set write after the close. Recovery also records cancelled work and idles active threads. The new path does neither.",
+      "visible_effect": "The thread leaves Waiting once the session is released. No cancellation note is added to the run.",
+      "failure_mode": "A failed read is logged and returns no tasks, so the roster stays. A failed write is retried by `retryReleaseRecords` (exponential backoff). 3 conflicting attempts are logged and the roster stays, so Waiting persists. Both failures are visible only in logs.",
+      "evidence_checked": true
+    },
+    {
+      "action": "New EventSink.writeIfProviderThreadUnchanged: a write that commits only if the stored provider-thread payload equals what the writer read",
+      "location": "apps/server/src/orchestration-v2/EventSink.ts:529",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/EventSink.ts:529-560",
+        "apps/server/src/orchestration-v2/EventSink.ts:257-279",
+        "apps/server/src/orchestration-v2/EventSink.ts:413-431",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:2203-2248",
+        "packages/contracts/src/orchestrationV2.ts:957-993"
+      ],
+      "equivalent_path": "writeIfRunCurrent (EventSink.ts:413) reads a guard row inside the transaction, then appends, applies and publishes through `commitThenPublish`.",
+      "before_after": "It does the same. The SELECT and the append run in one `sql.withTransaction`, the publish lane is taken at the end, and events are published only when `committed` is true. The guard is a string comparison of the stored `payload_json` with the re-encoded expected row. This closes the gap where a stale cached row overwrites a concurrent update, which is the question asked about writes that use values read earlier.",
+      "visible_effect": "A provider update that lands between the read and the write is not overwritten. The writer re-reads and retries.",
+      "failure_mode": "The string compare can produce false negatives for rows whose stored JSON differs from the current encoding (see finding). That makes the clear a no-op that is logged but not surfaced. It never causes a stale overwrite.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change clears the background-task roster when a Claude or Muse session is released, using a new compare-and-set sink write. I found nothing that blocks the merge. Two points are worth the author's look. First, the compare re-encodes the decoded row and compares it with the stored JSON string, and `OrchestrationV2ProviderThread` has decoding defaults, so rows that predate those fields could never match; the roster then stays after 3 attempts and only a warning is logged. Second, unlike startup recovery, the release path records no cancelled-work note and leaves an active provider thread's status unchanged. The new tests match what they claim, including the replacement-session and mid-write race cases. I did not run them.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 455,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 88,
+      "costUsd": 1.3522845000000001
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "b34a9253092afbf8e3689e31eefb9fa8bedae600"
+  },
+  "execution": {
+    "costUsdEstimate": 1.3522845000000001,
+    "usage": {
+      "input": 122,
+      "output": 38169,
+      "cacheRead": 3071930,
+      "cacheWrite": 265263
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 88,
+    "durationMs": 121379,
+    "stop": "complete",
+    "notices": []
+  }
+}
