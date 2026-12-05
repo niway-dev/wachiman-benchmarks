@@ -15,7 +15,7 @@ Tiers are split by cost and never chain on their own.
 
 | Tier | Reads | Cost |
 | --- | --- | --- |
-| 1 | Frozen labelled data committed under `<suite>/data/` | $0, no network |
+| 1 | Frozen labelled data committed under `<suite>/data/` | $0, no network when the engine is already installed |
 | 2 | Our own production reviews | a few dollars, needs `--cap-usd` |
 | 3 | Full reviews through other projects' runners | $10 or more, needs `--cap-usd` |
 
@@ -27,7 +27,7 @@ A tier that is not built yet prints "not built yet" and exits 2.
 | --- | --- |
 | `--tier N` | 1, 2 or 3. Required. |
 | `--version vX.Y.Z` | The engine tag to measure. Required. |
-| `--dry-run` | Print the planned calls and the estimated cost; make no call and write nothing. |
+| `--dry-run` | Print the planned calls and the estimated cost; make no call and write nothing. The engine is never extracted or installed: the plan reads the tag from git only. With `--rescore` the figure is an estimate (an upper bound) because the Jev cache cannot be checked without the engine. |
 | `--cap-usd N` | Spend limit in dollars. Work that may spend money refuses to start without it. |
 | `--rescore` | Tier 1 of `ranker`: re-score with Jev when the tag's prompt or model changed. Needs `TYPESAFE_API_KEY`, `--cap-usd` and `--states <file>`. |
 | `--wachiman <path>` | Local clone of `niway-dev/wachiman`. Else `WACHIMAN_REPO`, else the `wachiman` folder next to this repository's checkout. |
@@ -38,7 +38,9 @@ A tier that is not built yet prints "not built yet" and exits 2.
 
 The tag is read from the local clone with `git archive` into `~/.cache/wachiman-rerun/engine/<tag>/` (or
 `$WACHIMAN_RERUN_CACHE/engine/<tag>/`), installed once, and its own code is imported from there. A marker file
-holds the commit; the extract is redone if the tag moves. A tag before `src/ranker/` exists stops with exit 1.
+holds the commit; the extract is redone if the tag moves. The archive is taken by the verified commit, and the install
+is `bun install --frozen-lockfile`. A tag without a `bun.lock` stops with exit 1; set
+`WACHIMAN_RERUN_ALLOW_UNLOCKED=1` to install it unlocked, knowingly. A tag before `src/ranker/` exists stops with exit 1.
 Run `git fetch --tags` in the clone when a tag is missing.
 
 ## Output
@@ -68,11 +70,14 @@ text stays outside the repository.
 ## Adding a suite
 
 1. Create `rerun/<suite>/t<N>.ts` for each tier, exporting `plan(ctx, engine)` and `run(ctx, engine)` as in
-   `lib/types.ts` (`TierModule`). `plan` reports the calls and estimated cost; `run` returns the inputs, figures,
+   `lib/types.ts` (`TierModule`). `ctx` is a `TierContext`; `engine` for `plan` is a function returning
+   `Promise<Engine>`, while `run` gets the `Engine` itself. `plan` returns a `Plan` (calls, estimated cost, whether it
+   is paid, a note) and must not call `engine()` under `--dry-run`: read a file of the tag with `ctx.engineFile(path)`
+   instead. `run` returns the inputs, figures,
    report, summary (20 lines at most) and a one-line headline.
 2. Register the tier in `suites.ts`.
 3. Import the engine's code from `engine.dir`; never copy a rule. `no-copy.test.ts` fails on a re-definition.
 4. Keep frozen inputs under `rerun/<suite>/data/`, and write the suite's README.
 
-Tests: `bun test rerun`. The integration tests need a clone of `niway-dev/wachiman` with the `v1.25.0` tag, and say
-so and skip when they do not find one.
+Tests: `bun test rerun`. The acceptance tests need a clone of `niway-dev/wachiman` with the `v1.25.0` tag; they skip
+with a printed reason when they do not find one, and fail instead when `RERUN_REQUIRE_ENGINE=1` is set.
