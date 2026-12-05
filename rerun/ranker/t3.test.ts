@@ -343,6 +343,22 @@ describe("running the two runners", () => {
     expect(r.results.figures.spentUsd).toBeCloseTo(0.8 + 40, 6);
   });
 
+  test("a malformed demo-shop result fails that scenario, counts its budget and the tier still writes its report", async () => {
+    const h = harness();
+    const inner = h.deps.spawn!;
+    h.deps.spawn = async (cmd, opts) => {
+      const res = await inner(cmd, opts);
+      if (cmd.includes("s-001")) write(join(dataDir, "demo-shop", `rerun-${TAG}-2026-12-05-jev`, "s-001.json"), "{not json");
+      return res;
+    };
+    const r = await run(h, ["--only", "demo-shop", "--cap-usd", "100"], "badjson");
+    const runs = r.results.figures.sources["demo-shop"].runs;
+    expect(runs.map((x: any) => x.status)).toEqual(["failed", "ran", "ran"]);
+    expect(runs[0].error).toContain("unreadable result");
+    expect(runs[0].costUsd).toBeGreaterThan(0);
+    expect(r.report).toContain("Probably minor");
+  });
+
   test("malformed martian metrics fail the source, and the tier still writes its report", async () => {
     const h = harness();
     const inner = h.deps.spawn!;

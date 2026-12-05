@@ -159,6 +159,7 @@ export async function plan(ctx: TierContext): Promise<Plan> {
 interface DemoRun {
   id: string;
   status: "ran" | "failed" | "not-run-cap";
+  error?: string;
   kind?: string;
   costUsd?: number;
   findings?: number;
@@ -238,7 +239,16 @@ async function runDemoShop(ctx: TierContext, engine: Engine, ids: string[], shim
       runs.push({ id, status: "failed" });
       continue;
     }
-    const json = readJson<{ findings?: DemoFinding[]; execution?: { costUsdEstimate?: number } }>(file);
+    let json: { findings?: DemoFinding[]; execution?: { costUsdEstimate?: number } };
+    try {
+      json = readJson<{ findings?: DemoFinding[]; execution?: { costUsdEstimate?: number } }>(file);
+    } catch (e) {
+      // The run may have spent up to its budget, so the cap counts the budget; the other scenarios still run.
+      spent.usd += budget;
+      ctx.deps.err?.(`demo-shop ${id}: unreadable result: ${(e as Error).message}`);
+      runs.push({ id, status: "failed", costUsd: budget, error: `unreadable result; cost unknown, counted at its budget $${budget.toFixed(2)}` });
+      continue;
+    }
     // The ranker step is one of the review's calls, so its Jev cost is already inside costUsdEstimate.
     const cost = json.execution?.costUsdEstimate ?? 0;
     // The file was removed before the spawn, so it is this run's: its spend counts toward the cap even when the run failed.
