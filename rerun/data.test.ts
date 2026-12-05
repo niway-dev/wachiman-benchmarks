@@ -16,9 +16,20 @@ const disallowedKeys = (row: Record<string, unknown>): string[] => {
   return Object.keys(row).filter((k) => !allowed.has(k));
 };
 
+/** The longest string a row of another repository may carry: ids and labels, never a sentence of finding text. */
+const MAX_VALUE_LENGTH = 120;
+
+/** The keys of a row from another repository whose string value is longer than a label or an id can be. */
+const longValues = (row: Record<string, unknown>): string[] =>
+  row.run === PUBLIC_REPO ? [] : Object.entries(row).filter(([, v]) => typeof v === "string" && v.length > MAX_VALUE_LENGTH).map(([k]) => k);
+
 const committed = (): string[] => {
   const p = Bun.spawnSync(["git", "-C", ROOT, "ls-files", "--cached", "--others", "--exclude-standard", "rerun"]);
-  return p.stdout.toString().split("\n").filter(Boolean);
+  // A failed `git ls-files` must fail the scan, not pass it with nothing to scan.
+  if (p.exitCode !== 0) throw new Error(`git ls-files failed (${p.exitCode}): ${p.stderr.toString().trim()}`);
+  const files = p.stdout.toString().split("\n").filter(Boolean);
+  if (files.length === 0) throw new Error("git ls-files returned no files under rerun/");
+  return files;
 };
 
 const rowsOf = (file: string): Record<string, unknown>[] => {
@@ -39,8 +50,19 @@ describe("committed data holds no finding text (AC8)", () => {
     const bad: string[] = [];
     rowsOf(file).forEach((row, i) => {
       for (const k of disallowedKeys(row)) bad.push(`row ${i + 1}: ${k}`);
+      for (const k of longValues(row)) bad.push(`row ${i + 1}: ${k} is longer than ${MAX_VALUE_LENGTH} characters`);
     });
     expect(bad.slice(0, 5)).toEqual([]);
+  });
+
+  test("the scan rejects a long string value in a row of another repository", () => {
+    expect(longValues({ run: "other/repo", pr: "1", id: "x".repeat(121) })).toEqual(["id"]);
+    expect(longValues({ run: "other/repo", pr: "1", id: "x".repeat(120) })).toEqual([]);
+    expect(longValues({ run: PUBLIC_REPO, id: "x".repeat(500) })).toEqual([]);
+  });
+
+  test("git lists the files of rerun/", () => {
+    expect(committed()).toContain("rerun/data.test.ts");
   });
 
   test("the scan rejects a row with finding text", () => {

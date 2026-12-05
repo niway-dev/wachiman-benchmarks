@@ -11,15 +11,16 @@ tag. Command: `bun rerun/run.ts ranker --tier N --version vX.Y.Z`. Contract, fla
 
 ## Tier 1
 
-The data in `data/` is frozen: three Martian sets (held-out, first, second) and 201 findings of `niway-dev/wachiman`
-reviews that were labelled by hand. Each row has Jev's scores (`behaves`, `importance`), computed with the prompt
+The data in `data/` is frozen: four sets listed in `data/sets.json`. Three come from the Martian benchmark work:
+`martian-heldout`, `martian-first` and `agent-orchestrator-second-set`. The fourth, `wachiman-real`, holds 201
+findings of `niway-dev/wachiman` reviews that were labelled by hand. Each row has Jev's scores (`behaves`, `importance`), computed with the prompt
 and model written in `data/sets.json`.
 
 For each set it replays these rules and prints, per set, the findings moved to "Probably minor", the goldens
 hidden, and the High or Critical goldens hidden:
 
 - the shipped rule, `s < MINOR_THRESHOLD` of the tag, where `s = behaves + importance`;
-- candidates `s < 4.1` and `s < 5.1`;
+- candidates `s < 4.1` and `s < 5.1`, except the one equal to the shipped threshold, which is not repeated;
 - importance only, `imp < T` for T in 0.5, 1.0, 1.5, 2.0, 2.5.
 
 For the real-review set it also gives the eligible Consider count and how many moved per hand label (real-bug,

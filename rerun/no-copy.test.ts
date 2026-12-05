@@ -20,8 +20,26 @@ describe("no rule code under rerun/ (AC3)", () => {
   const DEFINITIONS = [
     /\b(function|const|let|var)\s+(averageRanks|rankFindings|sectionOfScore|isRankerEligible|confidenceValue)\b/,
     /\bMINOR_THRESHOLD\s*=/,
-    /\b(averageRanks|rankFindings|isRankerEligible)\s*[=:]\s*(\(|function|async)/,
+    /\b(averageRanks|rankFindings|isRankerEligible|movedRows|prStats)\s*[=:]\s*(\(|function|async|\w+\s*=>)/,
+    // A method or object-property shorthand: `name(args) {` or `name(args): Type {`, which defines and does not call.
+    /\b(averageRanks|rankFindings|isRankerEligible|movedRows|prStats|sectionOfScore)\s*\([^)]*\)\s*(:\s*[^={;]+)?\{/,
   ];
+
+  test("the patterns catch definitions in every form and let calls through", () => {
+    const hits = (line: string) => DEFINITIONS.some((d) => d.test(line));
+    for (const line of [
+      "  averageRanks(xs) {",
+      "  rankFindings(rows: Row[]): Ranked[] {",
+      "const o = { movedRows(rows, t) { return rows; } };",
+      "  prStats: (rows, t) => ({}),",
+      "  movedRows: function (rows) {",
+      "  prStats: rows => rows,",
+      "function rankFindings(rows) {",
+    ])
+      expect(hits(line)).toBe(true);
+    for (const line of ["const s = m.replay.prStats(rows, t);", "if (rankFindings(rows)) {", "  movedRows(rows, t).forEach((r) => {", "  movedRows(rows: Row[], threshold: number): Set<Row>;"])
+      expect(hits(line)).toBe(false);
+  });
 
   test.each(DEFINITIONS.map((d) => d.source))("no file matches %s", (source) => {
     const re = new RegExp(source);
