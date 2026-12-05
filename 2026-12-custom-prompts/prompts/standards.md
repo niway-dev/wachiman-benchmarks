@@ -1,0 +1,1 @@
+review my code and make sure it follows good practices and patterns. SOLID, KISS, YAGNI, DRY and clean code in general. tell me where the patterns are used wrong or where it should use one and doesnt. keep it simple, no overengineering. also check separation of concerns and that each thing does one thing.

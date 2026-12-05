@@ -1,0 +1,141 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of A against adb04202b25c1c45255e76be9f03f0b346b9c5c4 (merge-base adb0420)",
+    "repository": {
+      "name": "A"
+    },
+    "base": {
+      "sha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4",
+      "ref": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+    },
+    "head": {
+      "sha": "f248f63d57be74abef3a93fd44f9e8ba14af26dd",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration-v2/EventSink.ts",
+      "line": 546,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Compare-and-set depends on decode→encode being byte-identical to the stored JSON",
+      "body": "The CAS compares `payload_json` as stored with `encodeProviderThreadPayload(expected)`, where `expected` was decoded from that row by `getThreadRecords`. The two strings match only if decoding then re-encoding reproduces the stored text exactly. That holds for rows written by `ProjectionStore.ts:2204`, which uses the same encoder. A row written by an older build with a different key order, or with fields the schema now drops or defaults, would never match. The write would then return `committed: false` on all 3 attempts, and the release would only log `provider-session-release-roster-conflict`. The thread would stay Waiting (#15239). Is the round trip guaranteed stable for rows persisted before this change? A comparison on decoded values, or on a version column, would not depend on it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 1066,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "Roster is snapshotted before the old process stops, so tasks started in the close window stay",
+      "body": "`readReleasedBackgroundTasks` runs before `closeScopeWithin` (line 1086), and the old runtime keeps emitting until its scope closes. A task the dying process reports after the snapshot is not in `taskIds`, so it is never cleared. The comment says the read happens 'as soon as the session leaves the live map', which is the best point available without also re-reading after close. A task that appears in that window would reproduce the stuck-Waiting symptom. This is probably rare; if it is accepted, the comment could say so.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "On session release (idle, manual, detach), remove background tasks the dead process left from its provider threads' pendingBackgroundTasks",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:839",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:785-828",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:839-886",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1059-1103",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:2528-2533"
+      ],
+      "equivalent_path": "startup recovery clears rosters after server shutdown (referenced in the comment at ProviderSessionManager.ts:780); release-time writeReleaseRecords already settled runtime requests and session status",
+      "before_after": "Before: release wrote only session-stopped and request records, so the roster stayed and the thread showed Waiting. After: the roster is read before scope close (1066) and cleared after (910) with a CAS write that retries 3 times, only for runtimes that set backgroundTasksEndWithProcess (Claude, Muse). Server shutdown and OpenCode are excluded.",
+      "visible_effect": "The thread leaves Waiting once the session is released, because the provider-thread.updated event is published through EventSink.",
+      "failure_mode": "A read failure is caught and logged, so the roster is not cleared. Write failure is run via Effect.exit, so the other release writes still happen, and it surfaces in the combined exit and the retryReleaseRecords path. CAS conflict after 3 attempts logs a warning and leaves the roster. Rows that do not round-trip through the encoder would never commit (see finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Persist a provider-thread row only if the stored row still equals the one read (writeIfProviderThreadUnchanged)",
+      "location": "apps/server/src/orchestration-v2/EventSink.ts:529",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/EventSink.ts:257-279",
+        "apps/server/src/orchestration-v2/EventSink.ts:529-560",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:2203-2206"
+      ],
+      "equivalent_path": "EventSink.write and commitThenPublish at EventSink.ts:257 (same transaction and publish-lane ordering)",
+      "before_after": "The SELECT-compare-append-apply sequence runs inside sql.withTransaction via commitThenPublish, and publishes only if committed. This matches other writers' ordering. The new compare step uses the whole row, so an update that does not move updatedAt is still detected. The write replaces the whole payload with `...providerThread` plus pendingBackgroundTasks and updatedAt, which is safe because the compare guarantees nothing changed since the read.",
+      "visible_effect": "No event is published on conflict; the caller retries from a fresh read.",
+      "failure_mode": "A missing row (rows[0] undefined) is treated as a mismatch and returns committed:false without error.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change clears dead-process background-task rosters on session release, using a compare-and-set provider-thread write with retries. The ordering and transaction handling match the existing writers, and the tests cover detach, idle release, runtimes that opt out, a replacement session, and a racing update. I found two low-confidence concerns. The first is whether decode→encode reproduces stored rows exactly, since the CAS compares JSON text. The second is that tasks started between the pre-close snapshot and process exit are not cleared.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 455,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 8,
+      "costUsd": 0.1300396
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+  },
+  "execution": {
+    "costUsdEstimate": 0.1300396,
+    "usage": {
+      "input": 10,
+      "output": 4815,
+      "cacheRead": 116296,
+      "cacheWrite": 28096
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 8,
+    "durationMs": 41432,
+    "stop": "complete",
+    "notices": []
+  }
+}

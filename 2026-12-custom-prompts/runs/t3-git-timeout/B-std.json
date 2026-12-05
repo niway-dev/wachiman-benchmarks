@@ -1,0 +1,153 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of B-std against 9d57ba4314aecd53d9a42e077789e254d2a67cc8 (merge-base 9d57ba4)",
+    "repository": {
+      "name": "B-std"
+    },
+    "base": {
+      "sha": "9d57ba4314aecd53d9a42e077789e254d2a67cc8",
+      "ref": "9d57ba4314aecd53d9a42e077789e254d2a67cc8"
+    },
+    "head": {
+      "sha": "47bf0b600c9b431ee98b0c6d26b9a2dc1fa77dfd",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2661,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Pull waits on the status fetch with no bound of its own",
+      "body": "`yield* Fiber.await(pending)` sits outside the pull's 30s `timeoutMs`. The fetch it waits on is bounded only by `STATUS_UPSTREAM_FETCH_TIMEOUT` (5 min, line 85) plus 1s force-kill. That fetch may also still be queued for one of the 4 `statusFetchProcesses` permits (line 925). The queue wait is not counted in the 5 min, because the timeout starts inside `executeGit`. A stalled remote therefore makes a user-triggered Pull wait about 5 to 10 minutes with no progress or error. The test at GitVcsDriverCore.test.ts:709 shows a queued fetch starting only after 300s. Consider bounding this wait. For example, use `Effect.timeoutOption` and fall through to the pull, which now has the lock-failure fallback. Or interrupt or skip the stalled fetch. This is a tradeoff against the lock-contention problem the wait solves, so it is a judgement call.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2685,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Retry block shadows `remote` and re-reads the same config value",
+      "body": "`remote` is already read at line 2655 in the same function scope. The destructuring `const [remote, mergeRefs, ...]` inside the `if` shadows it and runs `readConfigValue(branch.<ref>.remote)` a second time. Reuse the outer `remote` and drop it from the `Effect.all`. The pull body has also grown to about 80 lines, mixing the wait, the pull, the guarded retry and error mapping. Consider extracting the retry-eligibility check or the retry into a small helper so `pullCurrentBranch` stays readable.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 1278,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Same remote key and two cooldown mechanisms duplicated",
+      "body": "The key `${gitCommonDir}\\0${remoteName}` is now built in three places: line 1278, `statusRemoteRefreshFailureKey` (line 1518) and line 2658. A change to one that misses the others would silently break the pull's wait or the failure lookup. Backoff is also tracked twice. The Cache TTL (line 1551) reads `count` from the map, while `retryAt` is checked separately at line 1280. Use one key helper that takes `(gitCommonDir, remoteName)`. Consider whether the `retryAt` check can replace the failure-TTL branch of the Cache.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 1292,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "medium",
+      "title": "Unnamed limits for fetch force-kill and worker slots",
+      "body": "`forceKillAfterMs: 1_000` (line 1292) and `Semaphore.make(4)` (line 925) are bare literals. The surrounding timeouts are named constants (`STATUS_UPSTREAM_FETCH_TIMEOUT` and similar). The tests depend on both values. The 4 is hard-coded in the test at GitVcsDriverCore.test.ts:715. Name them next to the other `STATUS_UPSTREAM_*` constants.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Status fetch moves to a detached, de-duplicated background fiber. Callers wait at most 5s and treat a timeout as success.",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:1258",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1281-1322",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1054-1066",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1517-1557"
+      ],
+      "equivalent_path": "Previous fetchRemoteForStatus called executeGit with a 5s timeout. The Cache wrapped it and recorded failures via tapError.",
+      "before_after": "Before, a 5s timeout killed the fetch, which could leave ref locks. Now the fetch runs up to 5 min in `serviceScope`, de-duplicated per `gitCommonDir` and remote in `statusFetches`. It is limited to 4 concurrent processes and killed 1s after the timeout. The waiter's join is bounded to 5s and returns success on timeout. Failures are recorded inside the fiber, and `retryAt` makes later waiters return early during cooldown.",
+      "visible_effect": "Status keeps using the last fetched refs when the fetch is slow. A debug log says the fetch is still running.",
+      "failure_mode": "A hung transport holds a slot for 5 min and 1s. Queued fetches for other repos wait behind it, and their own 5-min timer starts only after they get a slot. Status stays responsive because waiters return after 5s. Ahead/behind counts may be stale for that period, silently except for a debug log.",
+      "evidence_checked": true
+    },
+    {
+      "action": "pullCurrentBranch waits for an in-flight status fetch of the same repo and remote before pulling.",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:2655",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2655-2662",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2672-2683",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:85",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:925"
+      ],
+      "equivalent_path": "Status fetch path (`statusFetches` map) and `statusDetails`, which pull previously called. Pull now uses `readStatusDetailsLocal` and no longer triggers a status fetch.",
+      "before_after": "Before, pull ran `statusDetails`, which could start a status fetch, and then ran the pull directly. Now pull reads local status, awaits any pending fetch fiber without a timeout, then runs the pull. A ref-lock failure triggers one guarded retry limited to the upstream ref.",
+      "visible_effect": "The Pull action's spinner lasts as long as the pending fetch, up to 5 min plus the permit queue wait, then the pull's 30s.",
+      "failure_mode": "A stalled remote delays Pull for minutes without error or progress. Fiber.await returns the Exit on fetch failure, so a failed fetch does not fail the pull.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change moves the status fetch into a detached, de-duplicated background fiber with a 5-minute lifetime, a 4-slot semaphore and a retryAt cooldown. It also makes pull wait for that fiber and retry once on a ref-lock failure. I found no correctness defect in the added code. My findings are: the pull's wait on the fetch has no bound of its own (it can last about 5 to 10 minutes), a shadowed `remote` that re-reads the same config, the remote key built in three places, two overlapping backoff mechanisms, and bare literals for the force-kill delay and worker slots. The tests cover the new paths well, including locks, cancellation, backoff and slot release. I did not re-check the tests' exact timing arithmetic.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 686,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 21,
+      "costUsd": 0.31495049999999997
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9d57ba4314aecd53d9a42e077789e254d2a67cc8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.31495049999999997,
+    "usage": {
+      "input": 16,
+      "output": 12541,
+      "cacheRead": 371610,
+      "cacheWrite": 60939
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 21,
+    "durationMs": 101386,
+    "stop": "complete",
+    "notices": []
+  }
+}

@@ -1,0 +1,132 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `head` of A against adb04202b25c1c45255e76be9f03f0b346b9c5c4 (merge-base adb0420)",
+    "repository": {
+      "name": "A"
+    },
+    "base": {
+      "sha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4",
+      "ref": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+    },
+    "head": {
+      "sha": "f248f63d57be74abef3a93fd44f9e8ba14af26dd",
+      "ref": "head"
+    },
+    "title": "head",
+    "description": "Apply the change",
+    "author": "bench"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration-v2/EventSink.ts",
+      "line": 546,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Compare-and-set re-encodes a decoded row, so rows stored before a schema default never match",
+      "body": "Does the compare-and-set work for rows written before `goal`, `contextUsage` or `nativeMetadata` existed? `expectedJson` is built by encoding the row that `getThreadRecords` returned, which is already decoded. The schema (`packages/contracts/src/orchestrationV2.ts:978-990`) uses `withDecodingDefault` for `pendingBackgroundTasks`, `contextUsage`, `nativeMetadata` and `goal`, and its comment says historical JSON decodes to those defaults. Re-encoding such a row writes the defaults (`goal: null` and so on) explicitly. The stored `payload_json` still lacks those keys, so the string comparison at line 546 fails. `writeReleasedBackgroundWorkEvents` retries 3 times and logs `provider-session-release-roster-conflict`. It then leaves the roster in place, and the thread keeps showing Waiting (#15239). That is the bug this PR fixes. The row is only unstuck once something else rewrites it. The released session is gone, so nothing may do that. Comparing a decoded-then-encoded value with the raw stored text is the fragile step. Could the comparison decode the stored `payload_json` and compare decoded values, or re-encode both sides? Alternatively, add a test that seeds a legacy-shaped payload through raw SQL.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Clear released session's pending background tasks from provider-thread rosters on release (non-shutdown) for runtimes opting in",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:777",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:785-828",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:839-886",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1066-1072",
+        "apps/server/src/orchestration-v2/EventSink.ts:529-560",
+        "packages/contracts/src/orchestrationV2.ts:978-990"
+      ],
+      "equivalent_path": "Startup recovery clears rosters and records cancelled work after server shutdown; the manager's existing release writes (session stopped status and request settlement) in writeReleaseRecords.",
+      "before_after": "Before: release only recorded the session as stopped and settled requests, so rosters stayed and the thread stayed Waiting. After: rosters are read before the session leaves the live map, then tasks are removed with a compare-and-set write (3 attempts) after release, skipped on server_shutdown and for runtimes without backgroundTasksEndWithProcess.",
+      "visible_effect": "Thread no longer stuck in Waiting after an idle release, detach or manual close of a Claude or Muse session.",
+      "failure_mode": "Read failures are logged and treated as no tasks. Write conflicts after 3 retries are logged as a warning and the roster stays. Rows whose stored JSON differs from its re-encoding never commit (see finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Write that uses values read earlier (provider thread row read, then rewritten with the roster minus released tasks)",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:857",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/EventSink.ts:536-551",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:846-876",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts:2987-3018"
+      ],
+      "equivalent_path": "eventSink.write for provider-thread.updated, which overwrites the whole row without a check.",
+      "before_after": "The new path re-reads the row, compares the stored payload_json inside the transaction, and writes only if unchanged, so a concurrent roster update from a replacement session is not lost. It writes the whole row, but only after the unchanged check.",
+      "visible_effect": "A replacement session's tasks survive.",
+      "failure_mode": "Three conflicts in a row leave the stale roster (warned). A false mismatch from a legacy-shaped row leaves it indefinitely.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change clears a released session's background-task rosters, using a new compare-and-set write in the event sink. The logic reads sound, and the tests cover detach, idle release, runtimes that opt out, and two replacement-session races. One concern: the compare re-encodes a decoded row and compares it with the raw stored JSON. Rows written before schema defaults existed (`goal`, `contextUsage`, `nativeMetadata`) can never match. The roster then stays after 3 retries and a logged warning, which is the stuck-Waiting bug this PR targets.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 455,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 7,
+      "costUsd": 0.10882350000000002
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+  },
+  "execution": {
+    "costUsdEstimate": 0.10882350000000002,
+    "usage": {
+      "input": 8,
+      "output": 3863,
+      "cacheRead": 86775,
+      "cacheWrite": 24600
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 7,
+    "durationMs": 31247,
+    "stop": "complete",
+    "notices": []
+  }
+}
