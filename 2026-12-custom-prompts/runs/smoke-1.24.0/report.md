@@ -2,7 +2,7 @@
 
 - Engine: `wachiman`, version 1.24.0, commit e51522eb85
 - Arms: A. Cases: s-001, t3-git-timeout. Repeats: 1. Model claude-sonnet-5-5, effort high.
-- Spend: $0.50 of a $3.50 budget (runs and judge).
+- Spend: $0.61 of a $3.50 budget (runs and judge).
 - Baseline: engine 1.24.0 (the numbers in the README), limited to the same arms and cases as this run. The baseline has 1 run per case for demo-shop and up to 3 for the hard cases, so counts of runs differ unless you rerun with the same repeats.
 
 ## Comparison
@@ -22,4 +22,12 @@ Distinct counts are (case, cluster) pairs. Recall, 1 pass is the mean over singl
 
 ## Judge calibration
 
-Not run for this label. The baseline verdicts came from a different judge setup, so the scripted judge's labels may not match them. Run `scripts/calibrate-judge.sh --label smoke-1.24.0`.
+The baseline verdicts came from a different judge setup, so the scripted judge was re-run on a fixed random sample of baseline items (seed 66, 10 sampled over s-001, t3-git-timeout, spread over cases and verdicts) and compared with the baseline verdicts.
+
+| Measure | Agreement |
+|---|---|
+| Exact verdict | 8/10 (80%) |
+| Real or real-minor versus not | 10/10 (100%) |
+| Same cluster, where both say real or real-minor | 5/5 (100%) |
+
+Items judged 10 of 10 sampled. Judge spend $0.12. The baseline cluster names of the case were given to the judge, as in a rerun, so cluster agreement measures reuse, not independent naming.

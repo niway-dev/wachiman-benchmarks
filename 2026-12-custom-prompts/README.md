@@ -81,7 +81,39 @@ Blind judging: `scripts/pool.py` pools every finding with a shuffled id, a judge
 Caught = a finding names the key's cause in the key's file (demo-shop: lines within +-10). A finding in the right file about another cause is not caught. FP (s-012 only) = medium or higher (Wachiman blocker/fix; C high/medium). Standards findings = style, patterns, naming, docs/comments, commit messages. Hard cases: caught = key items named (10 for ao-9055, 1 for each t3 case). A key item named only in passing inside a finding about something else is counted and flagged in `note`. Wachiman cost = `execution.costUsdEstimate`; C cost = `total_cost_usd`. No run hit its budget cap.
 
 ## How to rerun
-Measure a new engine version against the numbers above by running the same arms on the same cases, then re-pooling and judging only the new findings.
+One command reruns the arms, judges the findings with a scripted judge, scores the keys and prints a comparison with the baseline above:
+
+```
+scripts/rerun.sh --label v1.25.0 --wachiman /path/to/wachiman/bin/wachiman --arms A,C-dev-isolated --repeats 3 --budget 15
+scripts/rerun.sh --label v1.25.0 --dry-run          # plan and estimated cost, spends nothing
+scripts/calibrate-judge.sh --label v1.25.0          # re-judge 30 baseline findings, report agreement
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--label` | required | Name of the run. Output goes to `runs/<label>/`; the baseline under `runs/` is never touched |
+| `--wachiman` | `wachiman` on PATH | Command that starts the engine. A local checkout works: `/path/to/wachiman/bin/wachiman` (the launcher the installed command uses) |
+| `--arms` | `A` | Comma list of `A`, `B-dev`, `B-std`, `D`, `D-dev`, `C-dev-isolated`, `C-std-isolated`, `E0` to `E3` (E arms need `WACHIMAN_ENGINE_DIR`) |
+| `--repeats` | 3 | Repeats per case and arm |
+| `--cases` | all 8 | Comma list of the five demo-shop cases and the three in `hard-cases.tsv` |
+| `--work-dir` | `$HOME/.cache/wachiman-bench-tmp/work` | Full clones of the demo-shop and the hard-case sources (`src/`) and the scratch repos (`<label>/`). `TMPDIR` for every run is `$HOME/.cache/wachiman-bench-tmp` (override: `BENCH_TMPDIR`) |
+| `--budget` | 15 | USD. No run or judge call starts once runs plus judge spend reach it; a rerun with the same label resumes and skips finished runs |
+| `--dry-run` | off | Print the plan and the estimate from baseline per-run costs (about $0.02 per judged finding for the judge) |
+
+Other environment: `BENCH_PROFILE` (Wachiman profile with your own key, default `personal`), `BENCH_CLAUDE_CONFIG_DIR` (Claude Code config dir with your own key, default `$HOME/.claude-personal`), `DEMO_SHOP_URL`.
+
+What it writes to `runs/<label>/`: `<case>/<arm>[.rN].json`, `costs.tsv`, `judge-costs.tsv`, `meta.json` (wachiman `--version`, the git commit and dirty flag of the checkout the command lives in, Claude Code version, model), `judging/` (`pool.tsv`, `pool-key.tsv`, `verdicts.tsv`, ids `n-NNNN`) and `report.md`.
+
+How it judges and scores:
+- The judge (`prompts/judge.md`, `claude -p`, claude-sonnet-5-5, isolated like the C arms, your own key) sees the scratch repo at head and one batch of pooled findings per call, never the arm. It gets the baseline cluster names of the case and must reuse one when it is the same defect. `judging/keys/` holds the known defects of the hard cases; the demo-shop key comes from the scenario `key.yml`. The rubric was reconstructed from "Scoring" and the verdict columns, so it is not the original judge.
+- Demo-shop: caught = the judge matched the key and the finding is in the key's file within +-10 lines; false positive (s-012) = a medium-or-higher finding. Hard cases: `matches_known` from the judge.
+- `report.md` compares, per arm, the baseline limited to the same cases with this label: cost per run, distinct real, real-minor, false, key hits, and recall (mean of one pass against all passes). It reuses `scripts/balance.py`.
+- `scripts/calibrate-judge.sh` re-judges a seeded sample of baseline findings and writes the agreement (exact verdict, real-or-minor versus not, same cluster) to `runs/<label>/calibration.md`, which `report.md` includes. Read it before trusting a difference: the baseline verdicts came from another judge setup.
+
+Tests of the pure parts (arguments, plan, budget gate, estimate, judge parsing, scoring, calibration, report join), no spend: `python3 -m unittest discover -s scripts -p 'test_bench_lib.py'`.
+
+### Reference: the individual scripts
+The command above calls these. Each still works alone (`run-arm.sh` reads `RUNS_DIR`, `WACHIMAN_CMD`, `BENCH_TMPDIR`, `BENCH_PROFILE`, `BENCH_CLAUDE_CONFIG_DIR`).
 
 | Script | What it does | Needs |
 |---|---|---|
@@ -101,4 +133,4 @@ Measure a new engine version against the numbers above by running the same arms 
 | `scripts/three-phase/verify.ts`, `run-verify.sh <engine-copy> <hard-work> <3P or V-all>...` | Runs the engine's verifier on 3P or V-all, with a cost gate ($0.60 per call, $8 per job) | `bun`, a scratch copy of the engine source that exports `verifyFindings`, built hard cases |
 | `scripts/three-phase/assemble.py` | Writes `three-phase/summary.tsv` and `scoring.tsv` | Verifier output and verdicts |
 
-Two steps are manual: the judge pass over `judging/new-items*.txt` (write `judging/verdicts-*.tsv`), and the scoring of the key for `results.tsv`. Raw outputs are `runs/<case>/<arm>[.rN].json`. The tests are `scripts/three-phase/test_r1.py` and `test_candidates.py`.
+Without `rerun.sh`, two steps are manual: the judge pass over `judging/new-items*.txt` (write `judging/verdicts-*.tsv`), and the scoring of the key for `results.tsv`. Raw outputs are `runs/<case>/<arm>[.rN].json`. The tests are `scripts/three-phase/test_r1.py` and `test_candidates.py`.
