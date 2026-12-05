@@ -233,7 +233,7 @@ async function runDemoShop(ctx: TierContext, engine: Engine, ids: string[], shim
       cwd: dir,
       env: { ...env, WACHIMAN_BUDGET_USD: String(budget) },
     });
-    if (res.code !== 0 || !existsSync(file)) {
+    if (!existsSync(file)) {
       ctx.deps.err?.(`demo-shop ${id}: report.ts exited ${res.code} and left no result`);
       runs.push({ id, status: "failed" });
       continue;
@@ -241,7 +241,13 @@ async function runDemoShop(ctx: TierContext, engine: Engine, ids: string[], shim
     const json = readJson<{ findings?: DemoFinding[]; execution?: { costUsdEstimate?: number } }>(file);
     // The ranker step is one of the review's calls, so its Jev cost is already inside costUsdEstimate.
     const cost = json.execution?.costUsdEstimate ?? 0;
+    // The file was removed before the spawn, so it is this run's: its spend counts toward the cap even when the run failed.
     spent.usd += cost;
+    if (res.code !== 0) {
+      ctx.deps.err?.(`demo-shop ${id}: report.ts exited ${res.code}`);
+      runs.push({ id, status: "failed", costUsd: cost });
+      continue;
+    }
     const findings = json.findings ?? [];
     runs.push({
       id,
@@ -345,7 +351,7 @@ async function runMartian(ctx: TierContext, engine: Engine, shimDir: string, env
     },
   });
   const where = `martian/runs/${label}/`;
-  if (res.code !== 0 || !existsSync(metricsFile)) {
+  if (!existsSync(metricsFile)) {
     ctx.deps.err?.(`martian: run-weekly.sh exited ${res.code} and left no metrics.json`);
     return { report: { status: "failed", label, where, exitCode: res.code }, rows: [] };
   }
@@ -358,7 +364,12 @@ async function runMartian(ctx: TierContext, engine: Engine, shimDir: string, env
     ctx.deps.err?.(`martian: unreadable metrics.json: ${(e as Error).message}`);
     return { report: { status: "failed", label, where, exitCode: res.code, error: `unreadable metrics.json: ${(e as Error).message}` }, rows: [] };
   }
+  // metrics.json was removed before the spawn, so this spend is this run's and counts even when the run failed.
   spent.usd += cost;
+  if (res.code !== 0) {
+    ctx.deps.err?.(`martian: run-weekly.sh exited ${res.code}`);
+    return { report: { status: "failed", label, where, exitCode: res.code, costUsd: cost }, rows: [] };
+  }
   try {
     return martianResults(dir, run, label, where, cost);
   } catch (e) {

@@ -326,6 +326,23 @@ describe("running the two runners", () => {
     expect(r.results.figures.spentUsd).toBe(0);
   });
 
+  test("a run that writes its result and then exits non-zero is failed, and its spend still counts", async () => {
+    const h = harness();
+    const inner = h.deps.spawn!;
+    h.deps.spawn = async (cmd, opts) => {
+      const res = await inner(cmd, opts);
+      return cmd[1]?.endsWith("run-weekly.sh") || cmd.includes("s-001") ? { ...res, code: 1 } : res;
+    };
+    const r = await run(h, ["--cap-usd", "100"], "latefail");
+    expect(r.code).toBe(1);
+    const runs = r.results.figures.sources["demo-shop"].runs;
+    expect(runs.map((x: any) => x.status)).toEqual(["failed", "ran", "ran"]);
+    expect(runs[0].costUsd).toBeGreaterThan(0);
+    expect(r.results.figures.sources.martian.status).toBe("failed");
+    expect(r.results.figures.sources.martian.costUsd).toBe(40);
+    expect(r.results.figures.spentUsd).toBeCloseTo(0.8 + 40, 6);
+  });
+
   test("malformed martian metrics fail the source, and the tier still writes its report", async () => {
     const h = harness();
     const inner = h.deps.spawn!;
