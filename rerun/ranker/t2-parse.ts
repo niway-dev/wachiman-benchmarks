@@ -110,14 +110,14 @@ const stateEngine = (body: string): string => {
   return engine ? `${engine} (state)` : "";
 };
 
-const WACHIMAN_LOGIN = "github-actions[bot]";
+export const WACHIMAN_LOGIN = "github-actions[bot]";
 
 /**
  * A review that carries findings: the "At a glance" table of v1.20 and later, or the older "### Summary". `pair.ts`
  * `wachimanReviews` keeps only the older kind, so it cannot be used here; notices ("No new changes to review") and
  * refusals have neither and are skipped.
  */
-const isReviewBody = (body: string): boolean => body.includes("| At a glance |") || body.includes("### Summary");
+export const isReviewBody = (body: string): boolean => body.includes("| At a glance |") || body.includes("### Summary");
 
 /** Every Wachiman review of a pull request and its findings, main and minor. */
 export function collectFindings(raw: RawPr): { reviews: T2Review[]; findings: T2Finding[] } {

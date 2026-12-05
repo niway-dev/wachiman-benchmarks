@@ -26,6 +26,14 @@ export interface Flags {
   out?: string;
   /** Tier 1 `--rescore`: a local JSON array of findings with their text, in the engine's `Exported` shape. */
   states?: string;
+  /** Ranker tier 2: how many of the latest pull requests with a Wachiman review to read (default 20). */
+  prs?: number;
+  /** Ranker tier 2: these pull request numbers instead of the latest ones. */
+  prList?: number[];
+  /** Ranker tier 2: read the reviews from `<dir>/pr-<n>/` instead of GitHub. */
+  fixtures?: string;
+  /** Ranker tier 2: seed of the sample the second reader re-labels (default 1). */
+  seed?: number;
 }
 
 /** The engine checked out at a tag. `dir` holds its files; modules are imported from there by absolute path. */
@@ -55,6 +63,8 @@ export interface Deps {
   score?: (batch: string[]) => Promise<ScoreStepLike>;
   /** Use this already extracted engine instead of resolving the tag from a clone. */
   engineDir?: string;
+  /** Ranker tier 2: replaces `claude -p`. Returns the model's text and what the call cost. */
+  claude?: (model: "haiku" | "sonnet", prompt: string) => Promise<{ text: string; usd: number }>;
   now?: () => Date;
   out?: (line: string) => void;
   err?: (line: string) => void;
