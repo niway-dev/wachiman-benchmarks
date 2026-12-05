@@ -40,7 +40,8 @@ const rowsOf = (file: string): Record<string, unknown>[] => {
 };
 
 describe("committed data holds no finding text (AC8)", () => {
-  const files = committed().filter((f) => /\.jsonl?$/.test(f) && !f.includes("/runs/"));
+  // Tier 2's label cache and the raw fixtures of the public repository have their own rules below.
+  const files = committed().filter((f) => /\.jsonl?$/.test(f) && !f.includes("/runs/") && !f.includes("/fixtures/") && !f.endsWith("/labels.jsonl"));
 
   test("the frozen sets are among the files scanned", () => {
     expect(files.filter((f) => f.endsWith(".jsonl")).length).toBeGreaterThanOrEqual(4);
@@ -82,5 +83,58 @@ describe("committed data holds no finding text (AC8)", () => {
         return forbidden.filter((w) => text.includes(w)).map((w) => `${f}: ${w}`);
       });
     expect(hits).toEqual([]);
+  });
+});
+
+/** AC8, tier 2: the only repository whose findings may be committed with their text is the public one. */
+describe("tier 2 data comes only from the public repository (AC8)", () => {
+  const LABELS_FILE = "rerun/ranker/labels.jsonl";
+  const LABEL_KEYS = ["repo", "pr", "path", "line", "key", "model", "label", "reason", "section"];
+
+  /** Every row of a label cache that is not from the public repository, or that carries a field the cache does not define. */
+  const badRows = (rows: Record<string, unknown>[]): string[] =>
+    rows.flatMap((r, i) => [
+      ...(r.repo !== PUBLIC_REPO ? [`row ${i + 1}: repo ${String(r.repo)}`] : []),
+      ...Object.keys(r).filter((k) => !LABEL_KEYS.includes(k)).map((k) => `row ${i + 1}: key ${k}`),
+    ]);
+
+  test("every row of labels.jsonl is from niway-dev/wachiman and has only the cache's fields", () => {
+    const rows = committed().includes(LABELS_FILE) ? rowsOf(LABELS_FILE) : [];
+    expect(badRows(rows)).toEqual([]);
+  });
+
+  test("the check rejects a row of another repository and an extra field", () => {
+    const ok = { repo: PUBLIC_REPO, pr: 1, path: "a", line: 1, key: "k", model: "haiku", label: "style", reason: "r", section: "main" };
+    expect(badRows([ok])).toEqual([]);
+    expect(badRows([{ ...ok, repo: "other/repo" }])).toEqual(["row 1: repo other/repo"]);
+    expect(badRows([{ ...ok, body: "text" }])).toEqual(["row 1: key body"]);
+  });
+
+  /** The repository a URL points at, for github.com and api.github.com/repos URLs; user and app URLs name none. */
+  const repoOf = (url: string): string | null => {
+    const m = /^https:\/\/(?:api\.)?github\.com\/(?:repos\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/.exec(url);
+    if (!m || /^https:\/\/api\.github\.com\/(users|orgs)\//.test(url) || m[1] === "apps") return null;
+    return `${m[1]}/${(m[2] as string).replace(/\.git$/, "")}`;
+  };
+  const urlsIn = (text: string): string[] => text.match(/https:\/\/(?:api\.)?github\.com\/[^\s"'<>)\]`]*/g) ?? [];
+
+  test("repoOf names the repository of a URL", () => {
+    expect(repoOf("https://github.com/niway-dev/wachiman/blob/abc/a.ts#L1")).toBe("niway-dev/wachiman");
+    expect(repoOf("https://api.github.com/repos/other/repo/pulls/1")).toBe("other/repo");
+    expect(repoOf("https://api.github.com/users/csdev19")).toBeNull();
+    expect(repoOf("https://github.com/apps/github-actions")).toBeNull();
+  });
+
+  const fixtureFiles = committed().filter((f) => f.startsWith("rerun/ranker/fixtures/") && f.endsWith(".json"));
+  test("there are fixtures to scan", () => {
+    expect(fixtureFiles.length).toBeGreaterThan(0);
+  });
+  test.each(fixtureFiles)("%s links only to niway-dev/wachiman", (file) => {
+    // A URL with one path segment (a profile or organisation) names no repository.
+    const other = urlsIn(readFileSync(join(ROOT, file), "utf8")).filter((u) => {
+      const repo = repoOf(u);
+      return repo !== null && repo !== PUBLIC_REPO;
+    });
+    expect(other.slice(0, 3)).toEqual([]);
   });
 });

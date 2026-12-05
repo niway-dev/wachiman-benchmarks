@@ -2,7 +2,7 @@
  * Entry point of `rerun/`: one command per experiment, pinned to an engine tag, with one output contract.
  *
  *   bun rerun/run.ts <suite> --tier N --version vX.Y.Z [--dry-run] [--cap-usd N] [--rescore] [--wachiman <path>]
- *     [--states <file>] [--out <dir>]
+ *     [--states <file>] [--prs N | --pr-list a,b] [--fixtures <dir>] [--seed N] [--out <dir>]
  *
  * Exit codes: 0 done, 1 the run could not be done (no tag, stale scores, a stopped re-score), 2 bad arguments or a
  * refusal (a tier not built yet, paid work without `--cap-usd`). See rerun/README.md.
@@ -18,7 +18,7 @@ import { SUITES } from "./suites";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 const USAGE =
-  "usage: bun rerun/run.ts <suite> --tier N --version vX.Y.Z [--dry-run] [--cap-usd N] [--rescore] [--wachiman <path>] [--states <file>] [--out <dir>]";
+  "usage: bun rerun/run.ts <suite> --tier N --version vX.Y.Z [--dry-run] [--cap-usd N] [--rescore] [--wachiman <path>] [--states <file>] [--prs N | --pr-list a,b] [--fixtures <dir>] [--seed N] [--out <dir>]";
 
 export function parseFlags(argv: string[]): Flags {
   let parsed: ReturnType<typeof parseArgs<{ options: Record<string, { type: "string" | "boolean" }>; allowPositionals: true }>>;
@@ -35,6 +35,10 @@ export function parseFlags(argv: string[]): Flags {
         wachiman: { type: "string" },
         out: { type: "string" },
         states: { type: "string" },
+        prs: { type: "string" },
+        "pr-list": { type: "string" },
+        fixtures: { type: "string" },
+        seed: { type: "string" },
       },
     });
   } catch (e) {
@@ -57,7 +61,24 @@ export function parseFlags(argv: string[]): Flags {
     ...(values.wachiman ? { wachiman: values.wachiman as string } : {}),
     ...(values.out ? { out: values.out as string } : {}),
     ...(values.states ? { states: values.states as string } : {}),
+    ...tier2Flags(values as Record<string, string | boolean | undefined>),
   };
+}
+
+/** `--prs`, `--pr-list`, `--fixtures` and `--seed`, read by ranker tier 2. */
+function tier2Flags(values: Record<string, string | boolean | undefined>): Partial<Flags> {
+  const whole = (name: string, v: unknown, min: number): number => {
+    const n = Number(v);
+    if (typeof v !== "string" || v.trim() === "" || !Number.isInteger(n) || n < min) throw new ExitError(2, `--${name} needs a whole number of at least ${min}, got "${String(v)}"`);
+    return n;
+  };
+  const out: Partial<Flags> = {};
+  if (values.prs !== undefined) out.prs = whole("prs", values.prs, 1);
+  if (values["pr-list"] !== undefined) out.prList = String(values["pr-list"]).split(",").map((p) => whole("pr-list", p.trim(), 1));
+  if (values.seed !== undefined) out.seed = whole("seed", values.seed, 0);
+  if (typeof values.fixtures === "string") out.fixtures = values.fixtures;
+  if (out.prs !== undefined && out.prList) throw new ExitError(2, `--prs and --pr-list cannot be used together\n${USAGE}`);
+  return out;
 }
 
 export async function main(argv: string[], deps: Deps = {}): Promise<number> {
