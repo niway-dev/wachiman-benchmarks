@@ -9,3 +9,7 @@ Next (owner decision): raise the per-call gate and run the 9th V-all run (about 
 
 ## Report status
 README.md rewritten as the reusable report (one-minute block, results table, findings, limits, how to rerun). Done. Left: the 9th V-all run (see above), and an owner decision on the unexplained A versus E0 cost gap.
+
+## One-command rerun (branch feat/rerun-custom-prompts)
+Done: scripts/rerun.sh, calibrate-judge.sh, bench_lib/bench_io, prompts/judge.md, judging/keys, run-arm.sh env vars, README, unit tests, smoke run (runs/smoke-1.24.0, about $0.83 total).
+Left: a full 8-case rerun with a newer engine and arms A and C-dev-isolated; calibration on the default 30 items across all cases (ao-9055 not smoke-tested); owner decision on whether smoke-1.24.0 stays in the repo.
