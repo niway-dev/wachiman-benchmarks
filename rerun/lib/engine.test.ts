@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ExitError } from "./types";
@@ -45,6 +45,13 @@ beforeAll(() => {
   sha.v9 = git(clone, "rev-parse", "v9.0.0^{commit}");
 });
 
+// Each test gets its own cache, so none depends on what an earlier one left behind.
+beforeEach(() => {
+  cache = mkdtempSync(join(tmpdir(), "rerun-engine-cache-"));
+});
+
+afterEach(() => rmSync(cache, { recursive: true, force: true }));
+
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const opts = (tag: string, extra: object = {}) => ({ tag, env: {}, cacheRoot: cache, benchmarksRoot: root, wachiman: clone, ...extra });
@@ -70,6 +77,13 @@ describe("clone location", () => {
 describe("locateEngine", () => {
   test("resolves the commit of an existing tag", () => {
     expect(locateEngine(opts("v9.0.0")).commit).toBe(sha.v9);
+  });
+
+  test("a branch name or an abbreviated SHA is not a tag", () => {
+    git(clone, "branch", "feature-x", "v9.0.0");
+    expect(() => locateEngine(opts("feature-x"))).toThrow(/tag feature-x not found/);
+    expect(() => locateEngine(opts(sha.v9!.slice(0, 10)))).toThrow(/not found/);
+    expect(() => locateEngine(opts("main"))).toThrow(/not found/);
   });
 
   test("a missing tag exits 1 and suggests fetching tags", () => {
@@ -109,37 +123,48 @@ describe("resolveEngine", () => {
     expect(e).toEqual({ tag: "v9.0.0", commit: sha.v9, dir: join(cache, "engine/v9.0.0") });
     expect(readFileSync(join(e.dir, "src/ranker/rule.ts"), "utf8")).toContain("5.1");
     expect(readFileSync(join(e.dir, ".rerun-engine-ok"), "utf8").trim()).toBe(sha.v9);
-  });
+  }, 30_000);
 
   test("installs frozen: the tag's lockfile is what is installed", async () => {
+    await resolveEngine(opts("v9.0.0"));
     expect(existsSync(join(cache, "engine/v9.0.0/bun.lock"))).toBe(true);
     expect(existsSync(join(cache, "engine/v9.0.0/node_modules/dep"))).toBe(true);
-  });
+  }, 30_000);
 
   test("a tag without a lockfile installs from package.json", async () => {
     const e = await resolveEngine(opts("v8.0.0"));
     expect(existsSync(join(e.dir, "src/ranker/rule.ts"))).toBe(true);
     expect(existsSync(join(e.dir, "bun.lock"))).toBe(false);
-  });
+  }, 30_000);
 
   test("a marker with the same commit skips the extraction", async () => {
     const dir = join(cache, "engine/v9.0.0");
+    await resolveEngine(opts("v9.0.0"));
     writeFileSync(join(dir, "kept.txt"), "x");
     await resolveEngine(opts("v9.0.0"));
     expect(existsSync(join(dir, "kept.txt"))).toBe(true);
-  });
+  }, 30_000);
 
   test("without a marker the directory is extracted again", async () => {
     const dir = join(cache, "engine/v9.0.0");
+    await resolveEngine(opts("v9.0.0"));
+    writeFileSync(join(dir, "kept.txt"), "x");
     rmSync(join(dir, ".rerun-engine-ok"));
     await resolveEngine(opts("v9.0.0"));
     expect(existsSync(join(dir, "kept.txt"))).toBe(false);
     expect(existsSync(join(dir, ".rerun-engine-ok"))).toBe(true);
-  });
+  }, 30_000);
+
+  test("two runs for the same tag at once both get a valid extract and leave no temporary directory", async () => {
+    const [a, b] = await Promise.all([resolveEngine(opts("v8.0.0")), resolveEngine(opts("v8.0.0"))]);
+    expect(a).toEqual(b);
+    expect(readFileSync(join(a.dir, ".rerun-engine-ok"), "utf8").trim()).toBe(a.commit);
+    expect(readdirSync(join(cache, "engine"))).toEqual(["v8.0.0"]);
+  }, 30_000);
 
   test("a pre-extracted directory skips git and install", async () => {
     const dir = join(root, "fixture-engine");
     expect(await resolveEngine(opts("v1.0.0", { dir }))).toEqual({ tag: "v1.0.0", commit: "fixture", dir });
     expect(existsSync(join(dir, ".rerun-engine-ok"))).toBe(false);
-  });
+  }, 30_000);
 });

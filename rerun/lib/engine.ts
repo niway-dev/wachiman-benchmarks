@@ -2,7 +2,7 @@
  * The engine at a tag. A replay must measure the code that shipped, so the tag is read with `git archive` from a
  * local clone of the engine repository, installed once, and imported from the extract by absolute path.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type Engine, type Env, ExitError } from "./types";
 
@@ -62,9 +62,10 @@ export function locateEngine(o: EngineOptions): Located {
   const clone = cloneDir(o);
   if (!git(clone, ["rev-parse", "--git-dir"]).ok)
     throw new ExitError(1, `no wachiman clone at ${clone}; pass --wachiman <path> or set WACHIMAN_REPO`);
-  const rev = git(clone, ["rev-parse", "--verify", `${o.tag}^{commit}`]);
+  // Only a tag: a branch name or an abbreviated SHA with the same text must not resolve.
+  const rev = git(clone, ["rev-parse", "--verify", `refs/tags/${o.tag}^{commit}`]);
   if (!rev.ok) throw new ExitError(1, `tag ${o.tag} not found in ${clone}; run \`git fetch --tags\` there`);
-  if (!git(clone, ["cat-file", "-e", `${o.tag}:${RANKER_FILE}`]).ok) throw noRanker(o.tag);
+  if (!git(clone, ["cat-file", "-e", `${rev.out}:${RANKER_FILE}`]).ok) throw noRanker(o.tag);
   return { tag: o.tag, commit: rev.out, clone };
 }
 
@@ -85,7 +86,9 @@ export async function resolveEngine(o: EngineOptions): Promise<Engine> {
   if (found.dir) return { tag: found.tag, commit: found.commit, dir: found.dir };
   const dir = join(o.cacheRoot, "engine", o.tag);
   const marker = join(dir, MARKER);
-  if (existsSync(marker) && readFileSync(marker, "utf8").trim() === found.commit) return { tag: o.tag, commit: found.commit, dir };
+  const ready = () => existsSync(marker) && readFileSync(marker, "utf8").trim() === found.commit;
+  const result = { tag: o.tag, commit: found.commit, dir };
+  if (ready()) return result;
 
   // A tag with a lockfile installs frozen to it, so a replay never runs on dependencies resolved today. A tag without
   // one (v1.25.0 ships none; its package.json pins exact versions) installs from package.json, and says so.
@@ -93,16 +96,32 @@ export async function resolveEngine(o: EngineOptions): Promise<Engine> {
   const locked = ["bun.lock", "bun.lockb"].some((f) => git(clone, ["cat-file", "-e", `${found.commit}:${f}`]).ok);
   if (!locked) process.stderr.write(`${o.tag} has no bun.lock; installing its dependencies from package.json\n`);
 
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  const tarball = join(o.cacheRoot, "engine", `${o.tag}.tar`);
-  const archive = Bun.spawnSync(["git", "-C", found.clone!, "archive", "--format=tar", "-o", tarball, found.commit], { stderr: "pipe" });
-  if (archive.exitCode !== 0) throw new ExitError(1, `git archive ${found.commit} failed: ${archive.stderr.toString().trim()}`);
-  const untar = Bun.spawnSync(["tar", "-xf", tarball, "-C", dir], { stderr: "pipe" });
-  rmSync(tarball, { force: true });
-  if (untar.exitCode !== 0) throw new ExitError(1, `tar failed: ${untar.stderr.toString().trim()}`);
-  const install = Bun.spawnSync(["bun", "install", ...(locked ? ["--frozen-lockfile"] : [])], { cwd: dir, stdout: "pipe", stderr: "pipe" });
-  if (install.exitCode !== 0) throw new ExitError(1, `bun install in ${dir} failed: ${install.stderr.toString().trim().slice(-400)}`);
-  writeFileSync(marker, `${found.commit}\n`);
-  return { tag: o.tag, commit: found.commit, dir };
+  // Extracted and installed in a directory of its own, then renamed into place, so two runs for the same tag never
+  // write into the same folder. If the other run finished first, its extract is used and this one is discarded.
+  const temp = `${dir}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  const tarball = `${temp}.tar`;
+  rmSync(temp, { recursive: true, force: true });
+  mkdirSync(temp, { recursive: true });
+  try {
+    const archive = Bun.spawnSync(["git", "-C", clone, "archive", "--format=tar", "-o", tarball, found.commit], { stderr: "pipe" });
+    if (archive.exitCode !== 0) throw new ExitError(1, `git archive ${found.commit} failed: ${archive.stderr.toString().trim()}`);
+    const untar = Bun.spawnSync(["tar", "-xf", tarball, "-C", temp], { stderr: "pipe" });
+    if (untar.exitCode !== 0) throw new ExitError(1, `tar failed: ${untar.stderr.toString().trim()}`);
+    const install = Bun.spawnSync(["bun", "install", ...(locked ? ["--frozen-lockfile"] : [])], { cwd: temp, stdout: "pipe", stderr: "pipe" });
+    if (install.exitCode !== 0) throw new ExitError(1, `bun install in ${temp} failed: ${install.stderr.toString().trim().slice(-400)}`);
+    writeFileSync(join(temp, MARKER), `${found.commit}\n`);
+    if (ready()) return result;
+    // A directory without a valid marker is a leftover of a failed run.
+    rmSync(dir, { recursive: true, force: true });
+    try {
+      renameSync(temp, dir);
+    } catch (e) {
+      if (ready()) return result;
+      throw e;
+    }
+    return result;
+  } finally {
+    rmSync(tarball, { force: true });
+    rmSync(temp, { recursive: true, force: true });
+  }
 }
