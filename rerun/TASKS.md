@@ -9,10 +9,10 @@ Working notes for the build of layer 1; delete before the pull request merges (g
 
 ## Left
 
-- Tests: `run.ts` argument errors and tier 2/3 "not built yet" (exit 2), a subprocess run for the real exit code, AC3 grep for duplicated rule code, AC8 data scan.
-- `package.json` test script: `bun test scripts rerun`.
+- Tests for `run.ts` arguments, tiers not built, AC3 grep, AC8 scan; `package.json` test script runs `scripts` and `rerun`.
+
 - Docs: `rerun/README.md`, `rerun/ranker/README.md`; real run, `history.md`, committed `runs/` dir.
 
 ## Next step
 
-`rerun/run.test.ts`.
+Docs, then the real run.
