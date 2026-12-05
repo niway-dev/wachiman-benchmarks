@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { formatPlan, parseCap, requireCap } from "./lib/cost";
-import { locateEngine, resolveEngine } from "./lib/engine";
+import { locateEngine, readEngineFile, resolveEngine } from "./lib/engine";
 import { writeRun } from "./lib/output";
 import { type Deps, type Engine, type Env, ExitError, type Flags, type Tier } from "./lib/types";
 import { SUITES } from "./suites";
@@ -76,14 +76,13 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
 
 async function execute(argv: string[], deps: Deps, out: (l: string) => void, err: (l: string) => void): Promise<number> {
   const flags = parseFlags(argv);
-  const suite = SUITES[flags.suite];
+  const suite = Object.hasOwn(SUITES, flags.suite) ? SUITES[flags.suite] : undefined;
   if (!suite) throw new ExitError(2, `unknown suite "${flags.suite}"; known: ${Object.keys(SUITES).join(", ")}`);
   const load = suite.tiers[flags.tier];
   if (!load) throw new ExitError(2, `${flags.suite} tier ${flags.tier} is not built yet`);
 
   const env: Env = deps.env ?? process.env;
   const cacheRoot = env.WACHIMAN_RERUN_CACHE ?? join(env.HOME ?? homedir(), ".cache", "wachiman-rerun");
-  const ctx = { flags, env, cacheRoot, deps };
   const engineOptions = {
     tag: flags.version,
     env,
@@ -92,6 +91,7 @@ async function execute(argv: string[], deps: Deps, out: (l: string) => void, err
     ...(flags.wachiman ? { wachiman: flags.wachiman } : {}),
     ...(deps.engineDir ? { dir: deps.engineDir } : {}),
   };
+  const ctx = { flags, env, cacheRoot, deps, engineFile: (path: string) => readEngineFile(engineOptions, path) };
   let engine: Promise<Engine> | undefined;
   const getEngine = () => (engine ??= resolveEngine(engineOptions));
 

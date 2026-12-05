@@ -66,6 +66,8 @@ export interface TierContext {
   /** Root of the machine-local caches (engine extracts, Jev scores). */
   cacheRoot: string;
   deps: Deps;
+  /** One file of the engine at the tag, read from git without extracting or installing it. Undefined when absent. */
+  engineFile(path: string): string | undefined;
 }
 
 export interface Plan {

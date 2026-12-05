@@ -30,7 +30,17 @@ beforeAll(() => {
   mkdirSync(join(clone, "src/ranker"), { recursive: true });
   writeFileSync(join(clone, "src/ranker/rule.ts"), "export const MINOR_THRESHOLD = 5.1;\n");
   git(clone, "add", "-A");
-  git(clone, "commit", "-q", "-m", "ranker");
+  git(clone, "commit", "-q", "-m", "ranker, no lockfile");
+  git(clone, "tag", "v8.0.0");
+  // A lockfile needs one dependency; a local `file:` one resolves without a network.
+  mkdirSync(join(clone, "dep"));
+  writeFileSync(join(clone, "dep/package.json"), '{"name":"dep","version":"1.0.0"}\n');
+  writeFileSync(join(clone, "package.json"), '{"name":"fixture-engine","private":true,"dependencies":{"dep":"file:./dep"}}\n');
+  writeFileSync(join(clone, ".gitignore"), "node_modules\n");
+  const install = Bun.spawnSync(["bun", "install"], { cwd: clone });
+  if (install.exitCode !== 0) throw new Error(install.stderr.toString());
+  git(clone, "add", "-A");
+  git(clone, "commit", "-q", "-m", "lockfile");
   git(clone, "tag", "v9.0.0");
   sha.v9 = git(clone, "rev-parse", "v9.0.0^{commit}");
 });
@@ -99,6 +109,20 @@ describe("resolveEngine", () => {
     expect(e).toEqual({ tag: "v9.0.0", commit: sha.v9, dir: join(cache, "engine/v9.0.0") });
     expect(readFileSync(join(e.dir, "src/ranker/rule.ts"), "utf8")).toContain("5.1");
     expect(readFileSync(join(e.dir, ".rerun-engine-ok"), "utf8").trim()).toBe(sha.v9);
+  });
+
+  test("installs frozen: the tag's lockfile is what is installed", async () => {
+    expect(existsSync(join(cache, "engine/v9.0.0/bun.lock"))).toBe(true);
+    expect(existsSync(join(cache, "engine/v9.0.0/node_modules/dep"))).toBe(true);
+  });
+
+  test("a tag without a lockfile exits 1 and names the override, and the override installs it unlocked", async () => {
+    const attempt = resolveEngine(opts("v8.0.0"));
+    await expect(attempt).rejects.toThrow(/v8\.0\.0 has no bun\.lock.*WACHIMAN_RERUN_ALLOW_UNLOCKED=1/);
+    await attempt.catch((e) => expect((e as ExitError).code).toBe(1));
+    expect(existsSync(join(cache, "engine/v8.0.0"))).toBe(false);
+    const e = await resolveEngine(opts("v8.0.0", { env: { WACHIMAN_RERUN_ALLOW_UNLOCKED: "1" } }));
+    expect(existsSync(join(e.dir, "src/ranker/rule.ts"))).toBe(true);
   });
 
   test("a marker with the same commit skips the extraction", async () => {

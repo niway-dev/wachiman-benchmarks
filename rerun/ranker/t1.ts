@@ -142,6 +142,28 @@ async function statesOf(dir: string, exported: Exported[]): Promise<(string | un
   );
 }
 
+/**
+ * `--dry-run --rescore`: plans from git only. The prompt version, model and price are read from the tag's
+ * `src/ranker/prompt.ts` with a regex; the engine is neither extracted nor installed. Without the engine's `cacheKey`
+ * and `buildState` the plan cannot tell which states are already in the Jev cache, so it counts every exported
+ * finding and says the figure is an upper bound.
+ */
+function planRescoreFromGit(ctx: TierContext): Plan {
+  const text = ctx.engineFile("src/ranker/prompt.ts");
+  const version = text?.match(/PROMPT_VERSION\s*=\s*"([^"]+)"/)?.[1];
+  const model = text?.match(/RANKER_MODEL\s*=\s*"([^"]+)"/)?.[1];
+  const price = model && text ? Number(text.match(new RegExp(`"${model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}":\\s*\\{\\s*input:\\s*([0-9.]+)`))?.[1] ?? 0) : 0;
+  const calls = readStates(ctx).length;
+  const cache = model && version ? readCache(join(ctx.cacheRoot, "jev", `${model}-${version}.json`)) : undefined;
+  const perCall = cache && cache.calls > 0 ? Math.ceil((cache.inputTokens / cache.calls) * 1.3) : TOKENS_PER_CALL;
+  return {
+    calls,
+    usd: (calls * perCall * price) / 1e6,
+    paid: true,
+    note: `estimate before the engine is read: an upper bound of ${calls} exported findings, cache hits and findings without a state not subtracted; about ${perCall} input tokens each`,
+  };
+}
+
 async function planRescore(ctx: TierContext, engine: Engine): Promise<Plan> {
   const m = await modules(engine.dir);
   const ag = await load<Agreement>(engine.dir, "scripts/ranker-agreement.ts");
@@ -175,7 +197,11 @@ async function rescore(ctx: TierContext, engine: Engine, m: Modules): Promise<Re
   mkdirSync(dirname(path), { recursive: true });
   const cache = readCache(path);
   const before = { calls: cache.calls, tokens: cache.inputTokens };
+  // Another re-score may have saved scores since this one read the file: merge by key before the rename, so a
+  // paid score is never dropped. Running one re-score at a time is still recommended.
   const save = () => {
+    const onDisk = readCache(path);
+    cache.scores = { ...onDisk.scores, ...cache.scores };
     const tmp = `${path}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(cache));
     renameSync(tmp, path);
@@ -217,11 +243,13 @@ export interface RuleFigures extends Stats {
   goldensHidden: number;
   hcHidden: number;
   /** Only for a set with hand labels: eligible Consider findings and how many moved, per label. */
-  byLabel?: Record<string, { eligible: number; moved: number }>;
+  byLabel?: Record<string, { total: number; eligible: number; moved: number }>;
 }
 
 interface SetFigures {
   name: string;
+  /** False when a re-score scored none of the set's rows: its figures are not results. */
+  rescored: boolean;
   findings: number;
   goldens: number;
   hcGoldens: number;
@@ -253,7 +281,7 @@ function figuresOf(m: Modules, rows: Row[]): { eligible: (r: Row) => boolean; ru
     };
     const byLabel = hasLabels
       ? Object.fromEntries(
-          REAL_LABELS.map((l) => [l, { eligible: rows.filter((r) => r.real === l && eligible(r)).length, moved: [...moved].filter((r) => r.real === l).length }]),
+          REAL_LABELS.map((l) => [l, { total: rows.filter((r) => r.real === l).length, eligible: rows.filter((r) => r.real === l && eligible(r)).length, moved: [...moved].filter((r) => r.real === l).length }]),
         )
       : undefined;
     return { base, byLabel };
@@ -281,17 +309,23 @@ function figuresOf(m: Modules, rows: Row[]): { eligible: (r: Row) => boolean; ru
   };
 }
 
-export function replaySet(m: Modules, name: string, rows: Row[]): SetFigures {
+export function replaySet(m: Modules, name: string, rows: Row[], rescored = true): SetFigures {
   const f = figuresOf(m, rows);
   const rules = Object.fromEntries(RULES(m.rule.MINOR_THRESHOLD).map((r) => [r.id, f.rule(r.kind, r.t)]));
   const any = Object.values(rules)[0]!;
-  return { name, findings: rows.length, goldens: any.goldens, hcGoldens: any.hcGoldens, rules };
+  return { name, rescored, findings: rows.length, goldens: any.goldens, hcGoldens: any.hcGoldens, rules };
 }
 
 // ---- output ----
 
-const triple = (r: RuleFigures) => `${r.moved}/${r.goldensHidden}/${r.hcHidden}`;
-const labelsOf = (r: RuleFigures) => REAL_LABELS.map((l) => `${l} ${r.byLabel![l]!.moved}`).join(", ");
+/** A set with no High or Critical golden has no HC figure to report: 0 would read as a result. */
+const hcCell = (s: SetFigures, r: RuleFigures) => (s.hcGoldens === 0 ? "n/a" : String(r.hcHidden));
+const triple = (s: SetFigures, r: RuleFigures) => (s.rescored ? `${r.moved}/${r.goldensHidden}/${hcCell(s, r)}` : "n/a (not rescored)");
+const labelsOf = (r: RuleFigures) =>
+  REAL_LABELS.map((l) => {
+    const b = r.byLabel![l]!;
+    return `${l} ${b.moved} (${b.eligible} of ${b.total} eligible)`;
+  }).join(", ");
 
 function summarize(engine: Engine, m: Modules, sets: SetFigures[], rescored: Rescored | undefined): string[] {
   const rules = RULES(m.rule.MINOR_THRESHOLD);
@@ -303,9 +337,9 @@ function summarize(engine: Engine, m: Modules, sets: SetFigures[], rescored: Res
       (rescored ? `scores re-scored (${rescored.summary.calls} calls)` : "frozen scores, 0 calls"),
     "findings moved to Probably minor / goldens hidden / High or Critical goldens hidden",
     header,
-    ...rules.map((r) => [r.label.padEnd(idWidth), ...sets.map((s, i) => triple(s.rules[r.id]!).padEnd(widths[i]!))].join("  ").trimEnd()),
+    ...rules.map((r) => [r.label.padEnd(idWidth), ...sets.map((s, i) => triple(s, s.rules[r.id]!).padEnd(widths[i]!))].join("  ").trimEnd()),
   ];
-  const real = sets.find((s) => s.rules.shipped?.byLabel);
+  const real = sets.find((s) => s.rescored && s.rules.shipped?.byLabel);
   if (real) {
     const r = real.rules.shipped!;
     lines.push(`${real.name}, shipped rule: ${r.moved} of ${r.eligible} eligible Consider findings moved; by label: ${labelsOf(r)}`);
@@ -329,16 +363,22 @@ function report(engine: Engine, m: Modules, sets: SetFigures[], inputs: InputFil
     "",
   ];
   for (const s of sets) {
-    out.push(`## ${s.name}`, "", `${s.findings} findings, ${s.goldens} goldens, ${s.hcGoldens} High or Critical goldens.`, "");
+    if (!s.rescored) {
+      out.push(`## ${s.name}`, "", "Not rescored: the re-score covered none of this set's findings, so there are no figures (n/a).", "");
+      continue;
+    }
+    out.push(`## ${s.name}`, "", `${s.findings} findings, ${s.goldens} goldens, ${s.hcGoldens === 0 ? "no High or Critical goldens (HC n/a)" : `${s.hcGoldens} High or Critical goldens`}.`, "");
     out.push("| Rule | Eligible | Moved | Goldens hidden | HC goldens hidden |", "| --- | --- | --- | --- | --- |");
     for (const r of rules) {
       const f = s.rules[r.id]!;
-      out.push(`| ${r.label} | ${f.eligible} | ${f.moved} | ${f.goldensHidden} | ${f.hcHidden} |`);
+      out.push(`| ${r.label} | ${f.eligible} | ${f.moved} | ${f.goldensHidden} | ${hcCell(s, f)} |`);
     }
     if (s.rules.shipped?.byLabel) {
       out.push("", "Eligible Consider findings moved, per hand label (moved of eligible):", "");
       out.push(`| Rule | ${REAL_LABELS.join(" | ")} |`, `| --- | ${REAL_LABELS.map(() => "---").join(" | ")} |`);
       for (const r of rules) out.push(`| ${r.label} | ${REAL_LABELS.map((l) => `${s.rules[r.id]!.byLabel![l]!.moved} of ${s.rules[r.id]!.byLabel![l]!.eligible}`).join(" | ")} |`);
+      const shipped = s.rules.shipped!.byLabel!;
+      out.push("", `Labelled findings in the set, and how many of them are eligible: ${REAL_LABELS.map((l) => `${l} ${shipped[l]!.eligible} of ${shipped[l]!.total}`).join(", ")}.`);
     }
     out.push("");
   }
@@ -350,6 +390,7 @@ function report(engine: Engine, m: Modules, sets: SetFigures[], inputs: InputFil
 
 export async function plan(ctx: TierContext, engine: () => Promise<Engine>): Promise<Plan> {
   if (!ctx.flags.rescore) return { calls: 0, usd: 0, paid: false, note: "tier 1 replays frozen scores" };
+  if (ctx.flags.dryRun) return planRescoreFromGit(ctx);
   return planRescore(ctx, await engine());
 }
 
@@ -373,18 +414,21 @@ export async function run(ctx: TierContext, engine: Engine): Promise<TierResult>
           return fresh ? [{ ...r, ...fresh }] : [];
         })
       : rows;
-    return { name: s.name, rows: kept };
+    return { name: s.name, rows: kept, rescored: !rescored || kept.length > 0 };
   });
-  const sets = loaded.map((s) => replaySet(m, s.name, s.rows));
+  const sets = loaded.map((s) => replaySet(m, s.name, s.rows, s.rescored));
 
   const inputs = hashFiles(DATA_DIR, ["sets.json", ...frozen.sets.map((s) => s.file)]).map((i) => ({ ...i, file: `data/${i.file}` }));
   // The exported findings hold finding text, so only the file name and its hash are recorded.
   if (ctx.flags.rescore) inputs.push(...hashFiles(dirname(ctx.flags.states!), [basename(ctx.flags.states!)]).map((i) => ({ ...i, file: `states/${i.file}` })));
-  const real = sets.find((s) => s.name === REAL_SET)?.rules;
-  const heldout = sets.find((s) => s.name === "martian-heldout")?.rules.shipped;
+  const realSet = sets.find((s) => s.name === REAL_SET);
+  const real = realSet?.rescored ? realSet.rules : undefined;
+  const heldoutSet = sets.find((s) => s.name === "martian-heldout");
+  const heldout = heldoutSet?.rescored ? heldoutSet.rules.shipped : undefined;
+  const bug = real?.shipped?.byLabel?.["real-bug"];
   const headline = [
-    heldout ? `martian-heldout shipped rule moves ${heldout.moved}, hides ${heldout.goldensHidden} goldens (${heldout.hcHidden} HC)` : "",
-    real?.shipped?.byLabel ? `real: ${real.shipped.moved} of ${real.shipped.eligible} Consider moved, ${real.shipped.byLabel["real-bug"]!.moved} real-bug` : "",
+    heldout ? `martian-heldout shipped rule moves ${heldout.moved}, hides ${heldout.goldensHidden} goldens (${hcCell(heldoutSet!, heldout)} HC)` : heldoutSet ? "martian-heldout not rescored" : "",
+    real?.shipped?.byLabel ? `real: ${real.shipped.moved} of ${real.shipped.eligible} Consider moved, ${bug!.moved} real-bug (${bug!.eligible} of ${bug!.total} eligible)` : realSet ? "real not rescored" : "",
     rescored ? "re-scored" : "",
   ]
     .filter(Boolean)

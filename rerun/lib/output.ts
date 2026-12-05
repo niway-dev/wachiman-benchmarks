@@ -3,7 +3,7 @@
  * `history.md` (newest first), and a summary of at most 20 lines for the caller to print.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { InputFile, Tier } from "./types";
 
@@ -35,11 +35,21 @@ export function writeRun(suiteRoot: string, r: RunRecord): string[] {
   if (r.summary.length > MAX_SUMMARY_LINES) throw new Error(`the summary has ${r.summary.length} lines; the limit is ${MAX_SUMMARY_LINES} lines`);
   const name = runDirName(r);
   const dir = join(suiteRoot, "runs", name);
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "report.md"), r.report);
-  const { suite, tier, tag, commit, date, inputs, figures } = r;
-  writeFileSync(join(dir, "results.json"), `${JSON.stringify({ suite, tier, tag, commit, date, inputs, figures }, null, 2)}\n`);
+  // Written beside the final directory and swapped in at the end, so a failure while writing leaves the previous run
+  // of the same day, tag and tier untouched.
+  const staging = `${dir}.tmp-${process.pid}`;
+  rmSync(staging, { recursive: true, force: true });
+  mkdirSync(staging, { recursive: true });
+  try {
+    writeFileSync(join(staging, "report.md"), r.report);
+    const { suite, tier, tag, commit, date, inputs, figures } = r;
+    writeFileSync(join(staging, "results.json"), `${JSON.stringify({ suite, tier, tag, commit, date, inputs, figures }, null, 2)}\n`);
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(staging, dir);
+  } catch (e) {
+    rmSync(staging, { recursive: true, force: true });
+    throw e;
+  }
   prependHistory(suiteRoot, r, name);
   return r.summary;
 }

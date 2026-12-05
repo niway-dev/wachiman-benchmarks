@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HISTORY_HEADER, hashFiles, runDirName, writeRun, type RunRecord } from "./output";
@@ -71,6 +71,13 @@ describe("writeRun", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toContain("second");
     expect(existsSync(join(root, "runs/2026-12-05-v1.25.0-t1/stale.txt"))).toBe(false);
+  });
+
+  test("a failed write leaves the previous run in place and no temporary directory behind", () => {
+    writeRun(root, record({ report: "# Good\n" }));
+    expect(() => writeRun(root, record({ report: undefined as unknown as string }))).toThrow();
+    expect(readFileSync(join(root, "runs/2026-12-05-v1.25.0-t1/report.md"), "utf8")).toBe("# Good\n");
+    expect(readdirSync(join(root, "runs"))).toEqual(["2026-12-05-v1.25.0-t1"]);
   });
 
   test("another tier on the same day and tag is a different row", () => {
