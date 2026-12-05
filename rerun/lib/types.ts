@@ -1,0 +1,100 @@
+/** The contract between `run.ts`, the shared library and a tier module (`rerun/<suite>/t<N>.ts`). */
+
+export type Env = Record<string, string | undefined>;
+export type Tier = 1 | 2 | 3;
+
+/** A failure that ends the run with a message and an exit code: 1 = the run could not be done, 2 = bad arguments or a refusal. */
+export class ExitError extends Error {
+  constructor(
+    readonly code: 1 | 2,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export interface Flags {
+  suite: string;
+  tier: Tier;
+  version: string;
+  dryRun: boolean;
+  capUsd?: number;
+  rescore: boolean;
+  /** Local clone of the engine repository. */
+  wachiman?: string;
+  /** Replaces the suite folder (`rerun/<suite>`) as the root of `runs/` and `history.md`. */
+  out?: string;
+  /** Tier 1 `--rescore`: a local JSON array of findings with their text, in the engine's `Exported` shape. */
+  states?: string;
+}
+
+/** The engine checked out at a tag. `dir` holds its files; modules are imported from there by absolute path. */
+export interface Engine {
+  tag: string;
+  commit: string;
+  dir: string;
+}
+
+/** What a Jev client call returns; a structural copy of the engine's `ScoreStep`, which cannot be imported statically. */
+export interface ScoreStepLike {
+  calls: number;
+  errors: string[];
+  inputTokens: number;
+  usd: number;
+  unscored: number;
+  refused?: boolean;
+  noKey?: boolean;
+  scores: ({ behaves: number; importance: number } | undefined)[];
+}
+
+/** Things a test can replace. Production leaves all of them out. */
+export interface Deps {
+  env?: Env;
+  /** Replaces the Jev client (and so the network) in a paid path. */
+  score?: (batch: string[]) => Promise<ScoreStepLike>;
+  /** Use this already extracted engine instead of resolving the tag from a clone. */
+  engineDir?: string;
+  now?: () => Date;
+  out?: (line: string) => void;
+  err?: (line: string) => void;
+}
+
+export interface TierContext {
+  flags: Flags;
+  env: Env;
+  /** Root of the machine-local caches (engine extracts, Jev scores). */
+  cacheRoot: string;
+  deps: Deps;
+}
+
+export interface Plan {
+  /** Network calls this run would make. */
+  calls: number;
+  /** Estimated spend in USD. */
+  usd: number;
+  /** True when the run may spend money, so `--cap-usd` is mandatory even if the estimate is 0. */
+  paid: boolean;
+  note: string;
+}
+
+export interface InputFile {
+  file: string;
+  sha256: string;
+}
+
+export interface TierResult {
+  inputs: InputFile[];
+  /** Everything the report is built from; goes to `results.json`. */
+  figures: unknown;
+  /** At most 20 lines. Deterministic for the same inputs. */
+  summary: string[];
+  /** Markdown. Deterministic for the same inputs: no timestamps. */
+  report: string;
+  /** One line for the `history.md` row. */
+  headline: string;
+}
+
+export interface TierModule {
+  plan(ctx: TierContext, engine: () => Promise<Engine>): Promise<Plan>;
+  run(ctx: TierContext, engine: Engine): Promise<TierResult>;
+}

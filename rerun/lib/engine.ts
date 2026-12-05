@@ -1,0 +1,91 @@
+/**
+ * The engine at a tag. A replay must measure the code that shipped, so the tag is read with `git archive` from a
+ * local clone of the engine repository, installed once, and imported from the extract by absolute path.
+ */
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { type Engine, type Env, ExitError } from "./types";
+
+export const FIRST_RANKER_TAG = "v1.25.0";
+const MARKER = ".rerun-engine-ok";
+/** A file every engine with a ranker has. */
+const RANKER_FILE = "src/ranker/rule.ts";
+/** Starts with a letter or digit so it can never be read as a git option; no slash, so it is one folder name. */
+const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+
+export interface EngineOptions {
+  tag: string;
+  /** `--wachiman`. */
+  wachiman?: string;
+  env: Env;
+  /** Root of the machine-local caches; the extracts live in `<cacheRoot>/engine/<tag>/`. */
+  cacheRoot: string;
+  /** Root of this repository (or worktree), used to find the sibling clone. */
+  benchmarksRoot: string;
+  /** A ready extract, for tests. Skips git and install. */
+  dir?: string;
+}
+
+const git = (cwd: string, args: string[]) => {
+  const p = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
+  return { ok: p.exitCode === 0, out: p.stdout.toString().trim(), err: p.stderr.toString().trim() };
+};
+
+/** Flag, then `WACHIMAN_REPO`, then the `wachiman` sibling of the repository that holds the benchmarks. */
+export function cloneDir(o: Pick<EngineOptions, "wachiman" | "env" | "benchmarksRoot">): string {
+  if (o.wachiman) return o.wachiman;
+  if (o.env.WACHIMAN_REPO) return o.env.WACHIMAN_REPO;
+  // The common git dir is `<main checkout>/.git` from the main checkout and from any of its worktrees, so its
+  // grandparent is the folder that holds the sibling. A worktree's own parent is not.
+  const common = git(o.benchmarksRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const base = common.ok ? dirname(dirname(common.out)) : dirname(o.benchmarksRoot);
+  return join(base, "wachiman");
+}
+
+export interface Located {
+  tag: string;
+  commit: string;
+  /** The clone to extract from; absent when `dir` was given. */
+  clone?: string;
+  dir?: string;
+}
+
+const noRanker = (tag: string) => new ExitError(1, `${tag} has no ranker (it shipped in ${FIRST_RANKER_TAG})`);
+
+/** Checks the tag and its ranker without extracting anything. */
+export function locateEngine(o: EngineOptions): Located {
+  if (!TAG_PATTERN.test(o.tag)) throw new ExitError(2, `"${o.tag}" is not a valid tag name (for example v1.25.0)`);
+  if (o.dir) {
+    if (!existsSync(join(o.dir, RANKER_FILE))) throw noRanker(o.tag);
+    return { tag: o.tag, commit: "fixture", dir: o.dir };
+  }
+  const clone = cloneDir(o);
+  if (!git(clone, ["rev-parse", "--git-dir"]).ok)
+    throw new ExitError(1, `no wachiman clone at ${clone}; pass --wachiman <path> or set WACHIMAN_REPO`);
+  const rev = git(clone, ["rev-parse", "--verify", `${o.tag}^{commit}`]);
+  if (!rev.ok) throw new ExitError(1, `tag ${o.tag} not found in ${clone}; run \`git fetch --tags\` there`);
+  if (!git(clone, ["cat-file", "-e", `${o.tag}:${RANKER_FILE}`]).ok) throw noRanker(o.tag);
+  return { tag: o.tag, commit: rev.out, clone };
+}
+
+/** Extracts the tag into the cache and installs it, once; a marker holding the commit says it is done. */
+export async function resolveEngine(o: EngineOptions): Promise<Engine> {
+  const found = locateEngine(o);
+  if (found.dir) return { tag: found.tag, commit: found.commit, dir: found.dir };
+  const dir = join(o.cacheRoot, "engine", o.tag);
+  const marker = join(dir, MARKER);
+  if (existsSync(marker) && readFileSync(marker, "utf8").trim() === found.commit) return { tag: o.tag, commit: found.commit, dir };
+
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const tarball = join(o.cacheRoot, "engine", `${o.tag}.tar`);
+  const archive = Bun.spawnSync(["git", "-C", found.clone!, "archive", "--format=tar", "-o", tarball, o.tag], { stderr: "pipe" });
+  if (archive.exitCode !== 0) throw new ExitError(1, `git archive ${o.tag} failed: ${archive.stderr.toString().trim()}`);
+  const untar = Bun.spawnSync(["tar", "-xf", tarball, "-C", dir], { stderr: "pipe" });
+  rmSync(tarball, { force: true });
+  if (untar.exitCode !== 0) throw new ExitError(1, `tar failed: ${untar.stderr.toString().trim()}`);
+  const install = Bun.spawnSync(["bun", "install"], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+  if (install.exitCode !== 0) throw new ExitError(1, `bun install in ${dir} failed: ${install.stderr.toString().trim().slice(-400)}`);
+  writeFileSync(marker, `${found.commit}\n`);
+  return { tag: o.tag, commit: found.commit, dir };
+}
