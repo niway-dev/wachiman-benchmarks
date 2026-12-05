@@ -1,0 +1,412 @@
+/**
+ * Ranker, tier 1: replay frozen, labelled and already scored findings through the rule of an engine tag.
+ *
+ * The rule, its threshold, the eligibility test and the replay all come from the engine at the tag, imported by
+ * absolute path. Nothing here ranks, thresholds or decides eligibility; this file loads data, calls the engine and
+ * counts what moved.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { hashFiles } from "../lib/output";
+import { type Engine, ExitError, type InputFile, type Plan, type TierContext, type TierResult } from "../lib/types";
+
+export const DATA_DIR = join(import.meta.dir, "data");
+
+/** Rows per Jev request batch when re-scoring. */
+const BATCH = 20;
+/** The engine's own estimate of input tokens per call before it has measured any (`scoreWithCache`). */
+const TOKENS_PER_CALL = 2_400;
+const S_CANDIDATES = [4.1, 5.1];
+const IMPORTANCE_THRESHOLDS = [0.5, 1.0, 1.5, 2.0, 2.5];
+const REAL_LABELS = ["real-bug", "real-minor", "style", "false", "unsure"] as const;
+const REAL_SET = "wachiman-real";
+
+interface Row {
+  run: string;
+  pr: string;
+  id: string | number;
+  severity: string;
+  confidence: string | null;
+  behaves: number;
+  importance: number;
+  label: "golden" | "fp" | "neither";
+  hc: boolean;
+  preExisting?: boolean;
+  topic?: string;
+  real?: string;
+}
+
+interface SetsFile {
+  promptVersion: string;
+  rankerModel: string;
+  sets: { name: string; file: string }[];
+}
+
+/** The part of `scripts/ranker-agreement.ts` `Exported` that a re-score reads. */
+interface Exported {
+  run: string;
+  pr: string;
+  id: string | number;
+  severity: string;
+  path: string;
+  line: number;
+  title: string;
+  body: string;
+  code: string | null;
+}
+
+interface Stats {
+  moved: number;
+  eligible: number;
+  goldens: number;
+  movedGoldens: number;
+  hcGoldens: number;
+  movedHcGoldens: number;
+}
+
+/** The engine modules a replay needs, loaded by absolute path from the extract. */
+interface Modules {
+  replay: {
+    parseJsonl(text: string): Row[];
+    movedRows(rows: Row[], threshold: number): Set<Row>;
+    prStats(rows: Row[], threshold: number): Stats;
+  };
+  rule: { MINOR_THRESHOLD: number; sectionOfScore(score: number | undefined, threshold?: number): "main" | "minor" };
+  eligible: { isRankerEligible(f: { severity: string; topic: string; origin?: string }): boolean };
+  prompt: { PROMPT_VERSION: string; RANKER_MODEL: string; JEV_PRICES: Record<string, { input: number }> };
+}
+
+interface Agreement {
+  scoreWithCache(
+    states: string[],
+    rep: string,
+    cache: Cache,
+    opts: { key: string; capUsd: number; save: () => void; batch: number; score?: TierContext["deps"]["score"] },
+  ): Promise<({ behaves: number; importance: number } | undefined)[]>;
+  cacheKey(state: string, rep: string): string;
+  StopRun: new (...a: never[]) => Error;
+}
+
+interface Cache {
+  inputTokens: number;
+  calls: number;
+  failedCalls: number;
+  scores: Record<string, { behaves: number; importance: number }>;
+}
+
+const load = <T>(dir: string, file: string): Promise<T> => import(join(dir, file)) as Promise<T>;
+
+async function modules(dir: string): Promise<Modules> {
+  const [replay, rule, eligible, prompt] = await Promise.all([
+    load<Modules["replay"]>(dir, "scripts/ranker-replay.ts"),
+    load<Modules["rule"]>(dir, "src/ranker/rule.ts"),
+    load<Modules["eligible"]>(dir, "src/ranker/eligible.ts"),
+    load<Modules["prompt"]>(dir, "src/ranker/prompt.ts"),
+  ]);
+  return { replay, rule, eligible, prompt };
+}
+
+const readSets = (): SetsFile => JSON.parse(readFileSync(join(DATA_DIR, "sets.json"), "utf8")) as SetsFile;
+
+const fmt = (t: number) => (Number.isInteger(t) ? t.toFixed(1) : String(t));
+const rowKey = (run: string, pr: string, id: string | number) => JSON.stringify([run, pr, String(id)]);
+
+// ---- re-scoring (--rescore) ----
+
+function readStates(ctx: TierContext): Exported[] {
+  const file = ctx.flags.states;
+  if (!file) throw new ExitError(2, "--rescore needs --states <file>: a local JSON array of findings with their text and code");
+  if (!existsSync(file)) throw new ExitError(2, `--states ${file}: no such file`);
+  return JSON.parse(readFileSync(file, "utf8")) as Exported[];
+}
+
+/** One cache per model and prompt version, shared by every tag that uses them: the engine's keys already hold both. */
+const cachePath = (ctx: TierContext, m: Modules) => join(ctx.cacheRoot, "jev", `${m.prompt.RANKER_MODEL}-${m.prompt.PROMPT_VERSION}.json`);
+
+function readCache(path: string): Cache {
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Cache) : { inputTokens: 0, calls: 0, failedCalls: 0, scores: {} };
+}
+
+/**
+ * The state sent to Jev for one exported finding. The engine's `stateOf` in `scripts/ranker-agreement.ts` is not
+ * exported, so this repeats its three lines on the engine's own `buildState`.
+ */
+async function statesOf(dir: string, exported: Exported[]): Promise<(string | undefined)[]> {
+  const { buildState } = await load<{
+    buildState(f: Pick<Exported, "severity" | "path" | "line" | "title" | "body">, read: (p: string) => string | undefined): string | undefined;
+  }>(dir, "src/ranker/state.ts");
+  return exported.map((f) =>
+    buildState({ severity: f.severity, path: f.path, line: f.line, title: f.title, body: f.body }, (p) =>
+      p === f.path && f.code !== null ? f.code : undefined,
+    ),
+  );
+}
+
+async function planRescore(ctx: TierContext, engine: Engine): Promise<Plan> {
+  const m = await modules(engine.dir);
+  const ag = await load<Agreement>(engine.dir, "scripts/ranker-agreement.ts");
+  const cache = readCache(cachePath(ctx, m));
+  const states = (await statesOf(engine.dir, readStates(ctx))).filter((s): s is string => s !== undefined);
+  const todo = new Set(states.filter((s) => !cache.scores[ag.cacheKey(s, "main")]));
+  const price = m.prompt.JEV_PRICES[m.prompt.RANKER_MODEL]?.input ?? 0;
+  const perCall = cache.calls > 0 ? Math.ceil((cache.inputTokens / cache.calls) * 1.3) : TOKENS_PER_CALL;
+  return {
+    calls: todo.size,
+    usd: (todo.size * perCall * price) / 1e6,
+    paid: true,
+    note: `${todo.size} of ${new Set(states).size} states are not in the Jev cache; about ${perCall} input tokens each`,
+  };
+}
+
+interface Rescored {
+  scores: Map<string, { behaves: number; importance: number }>;
+  summary: { exported: number; scored: number; noState: number; unscored: number; calls: number; inputTokens: number; usd: number };
+}
+
+async function rescore(ctx: TierContext, engine: Engine, m: Modules): Promise<Rescored> {
+  const key = ctx.env.TYPESAFE_API_KEY;
+  if (!key) throw new ExitError(2, "--rescore needs TYPESAFE_API_KEY in the environment");
+  if (ctx.flags.capUsd === undefined) throw new ExitError(2, "--rescore needs --cap-usd <dollars>");
+  const exported = readStates(ctx);
+  const ag = await load<Agreement>(engine.dir, "scripts/ranker-agreement.ts");
+  const built = await statesOf(engine.dir, exported);
+  const pairs = exported.flatMap((f, i) => (built[i] === undefined ? [] : [{ f, state: built[i]! }]));
+  const path = cachePath(ctx, m);
+  mkdirSync(dirname(path), { recursive: true });
+  const cache = readCache(path);
+  const before = { calls: cache.calls, tokens: cache.inputTokens };
+  const save = () => {
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(cache));
+    renameSync(tmp, path);
+  };
+  let scored: ({ behaves: number; importance: number } | undefined)[];
+  try {
+    scored = await ag.scoreWithCache(
+      pairs.map((p) => p.state),
+      "main",
+      cache,
+      { key, capUsd: ctx.flags.capUsd, save, batch: BATCH, ...(ctx.deps.score ? { score: ctx.deps.score } : {}) },
+    );
+  } catch (e) {
+    if (e instanceof ag.StopRun) throw new ExitError(1, `re-scoring stopped: ${e.message}; scores so far are kept in the Jev cache`);
+    throw e;
+  }
+  const scores = new Map<string, { behaves: number; importance: number }>();
+  pairs.forEach((p, i) => {
+    if (scored[i]) scores.set(rowKey(p.f.run, p.f.pr, p.f.id), scored[i]!);
+  });
+  const inputTokens = cache.inputTokens - before.tokens;
+  return {
+    scores,
+    summary: {
+      exported: exported.length,
+      scored: scores.size,
+      noState: exported.length - pairs.length,
+      unscored: pairs.length - scores.size,
+      calls: cache.calls - before.calls,
+      inputTokens,
+      usd: (inputTokens * (m.prompt.JEV_PRICES[m.prompt.RANKER_MODEL]?.input ?? 0)) / 1e6,
+    },
+  };
+}
+
+// ---- the replay ----
+
+export interface RuleFigures extends Stats {
+  goldensHidden: number;
+  hcHidden: number;
+  /** Only for a set with hand labels: eligible Consider findings and how many moved, per label. */
+  byLabel?: Record<string, { eligible: number; moved: number }>;
+}
+
+interface SetFigures {
+  name: string;
+  findings: number;
+  goldens: number;
+  hcGoldens: number;
+  rules: Record<string, RuleFigures>;
+}
+
+const RULES = (shipped: number) => [
+  { id: "shipped", label: `shipped s<${fmt(shipped)}`, kind: "s" as const, t: shipped },
+  ...S_CANDIDATES.map((t) => ({ id: `s<${fmt(t)}`, label: `s<${fmt(t)}`, kind: "s" as const, t })),
+  ...IMPORTANCE_THRESHOLDS.map((t) => ({ id: `imp<${fmt(t)}`, label: `imp<${fmt(t)}`, kind: "imp" as const, t })),
+];
+
+function figuresOf(m: Modules, rows: Row[]): { eligible: (r: Row) => boolean; rule: (kind: "s" | "imp", t: number) => RuleFigures } {
+  // Same input as the replay's private `isEligible`: the engine's test, fed severity, topic (default bug) and origin.
+  const eligible = (r: Row) =>
+    m.eligible.isRankerEligible({
+      severity: r.severity,
+      topic: r.topic ?? "bug",
+      ...(r.preExisting ? { origin: "pre-existing" } : {}),
+    });
+  const hasLabels = rows.some((r) => r.real !== undefined);
+  const count = (moved: Set<Row>) => {
+    const golden = (rs: Iterable<Row>, hc: boolean) => [...rs].filter((r) => r.label === "golden" && (!hc || r.hc)).length;
+    const base = {
+      goldens: golden(rows, false),
+      hcGoldens: golden(rows, true),
+      movedGoldens: golden(moved, false),
+      movedHcGoldens: golden(moved, true),
+    };
+    const byLabel = hasLabels
+      ? Object.fromEntries(
+          REAL_LABELS.map((l) => [l, { eligible: rows.filter((r) => r.real === l && eligible(r)).length, moved: [...moved].filter((r) => r.real === l).length }]),
+        )
+      : undefined;
+    return { base, byLabel };
+  };
+  return {
+    eligible,
+    rule(kind, t) {
+      if (kind === "s") {
+        const s = m.replay.prStats(rows, t);
+        const { byLabel } = count(m.replay.movedRows(rows, t));
+        return { ...s, goldensHidden: s.movedGoldens, hcHidden: s.movedHcGoldens, ...(byLabel ? { byLabel } : {}) };
+      }
+      // Importance only: the engine's cut, `sectionOfScore`, applied to `importance` over the eligible rows.
+      const moved = new Set(rows.filter((r) => eligible(r) && m.rule.sectionOfScore(r.importance, t) === "minor"));
+      const { base, byLabel } = count(moved);
+      return {
+        moved: moved.size,
+        eligible: rows.filter(eligible).length,
+        ...base,
+        goldensHidden: base.movedGoldens,
+        hcHidden: base.movedHcGoldens,
+        ...(byLabel ? { byLabel } : {}),
+      };
+    },
+  };
+}
+
+export function replaySet(m: Modules, name: string, rows: Row[]): SetFigures {
+  const f = figuresOf(m, rows);
+  const rules = Object.fromEntries(RULES(m.rule.MINOR_THRESHOLD).map((r) => [r.id, f.rule(r.kind, r.t)]));
+  const any = Object.values(rules)[0]!;
+  return { name, findings: rows.length, goldens: any.goldens, hcGoldens: any.hcGoldens, rules };
+}
+
+// ---- output ----
+
+const triple = (r: RuleFigures) => `${r.moved}/${r.goldensHidden}/${r.hcHidden}`;
+const labelsOf = (r: RuleFigures) => REAL_LABELS.map((l) => `${l} ${r.byLabel![l]!.moved}`).join(", ");
+
+function summarize(engine: Engine, m: Modules, sets: SetFigures[], rescored: Rescored | undefined): string[] {
+  const rules = RULES(m.rule.MINOR_THRESHOLD);
+  const widths = sets.map((s) => Math.max(s.name.length, 12));
+  const idWidth = Math.max(...rules.map((r) => r.label.length));
+  const header = ["rule".padEnd(idWidth), ...sets.map((s, i) => s.name.padEnd(widths[i]!))].join("  ");
+  const lines = [
+    `ranker tier 1 on ${engine.tag} (${engine.commit.slice(0, 7)}), prompt ${m.prompt.PROMPT_VERSION}, model ${m.prompt.RANKER_MODEL}, ` +
+      (rescored ? `scores re-scored (${rescored.summary.calls} calls)` : "frozen scores, 0 calls"),
+    "findings moved to Probably minor / goldens hidden / High or Critical goldens hidden",
+    header,
+    ...rules.map((r) => [r.label.padEnd(idWidth), ...sets.map((s, i) => triple(s.rules[r.id]!).padEnd(widths[i]!))].join("  ").trimEnd()),
+  ];
+  const real = sets.find((s) => s.rules.shipped?.byLabel);
+  if (real) {
+    const r = real.rules.shipped!;
+    lines.push(`${real.name}, shipped rule: ${r.moved} of ${r.eligible} eligible Consider findings moved; by label: ${labelsOf(r)}`);
+  }
+  return lines;
+}
+
+function report(engine: Engine, m: Modules, sets: SetFigures[], inputs: InputFile[], rescored: Rescored | undefined): string {
+  const rules = RULES(m.rule.MINOR_THRESHOLD);
+  const out = [
+    `# Ranker tier 1: ${engine.tag}`,
+    "",
+    `- Engine: ${engine.tag}, commit ${engine.commit}`,
+    `- Shipped rule: \`s < ${fmt(m.rule.MINOR_THRESHOLD)}\` (\`MINOR_THRESHOLD\` of this tag); \`s = behaves + importance\`; the rule runs per pull request over its eligible Consider findings`,
+    `- Prompt ${m.prompt.PROMPT_VERSION}, model ${m.prompt.RANKER_MODEL}`,
+    rescored
+      ? `- Scores: re-scored through the Jev cache: ${rescored.summary.scored} of ${rescored.summary.exported} exported findings scored (${rescored.summary.noState} without a state, ${rescored.summary.unscored} unscored); ${rescored.summary.calls} calls, ${rescored.summary.inputTokens} input tokens, $${rescored.summary.usd.toFixed(4)}; findings not exported are left out`
+      : "- Scores: frozen with the data, no call made",
+    "",
+    "Moved = findings the rule puts in \"Probably minor\". Hidden = labelled goldens among them (HC = High or Critical).",
+    "",
+  ];
+  for (const s of sets) {
+    out.push(`## ${s.name}`, "", `${s.findings} findings, ${s.goldens} goldens, ${s.hcGoldens} High or Critical goldens.`, "");
+    out.push("| Rule | Eligible | Moved | Goldens hidden | HC goldens hidden |", "| --- | --- | --- | --- | --- |");
+    for (const r of rules) {
+      const f = s.rules[r.id]!;
+      out.push(`| ${r.label} | ${f.eligible} | ${f.moved} | ${f.goldensHidden} | ${f.hcHidden} |`);
+    }
+    if (s.rules.shipped?.byLabel) {
+      out.push("", "Eligible Consider findings moved, per hand label (moved of eligible):", "");
+      out.push(`| Rule | ${REAL_LABELS.join(" | ")} |`, `| --- | ${REAL_LABELS.map(() => "---").join(" | ")} |`);
+      for (const r of rules) out.push(`| ${r.label} | ${REAL_LABELS.map((l) => `${s.rules[r.id]!.byLabel![l]!.moved} of ${s.rules[r.id]!.byLabel![l]!.eligible}`).join(" | ")} |`);
+    }
+    out.push("");
+  }
+  out.push("## Inputs", "", "| File | sha256 |", "| --- | --- |", ...inputs.map((i) => `| ${i.file} | ${i.sha256} |`), "");
+  return out.join("\n");
+}
+
+// ---- the tier ----
+
+export async function plan(ctx: TierContext, engine: () => Promise<Engine>): Promise<Plan> {
+  if (!ctx.flags.rescore) return { calls: 0, usd: 0, paid: false, note: "tier 1 replays frozen scores" };
+  return planRescore(ctx, await engine());
+}
+
+export async function run(ctx: TierContext, engine: Engine): Promise<TierResult> {
+  const m = await modules(engine.dir);
+  const frozen = readSets();
+  const { PROMPT_VERSION: prompt, RANKER_MODEL: model } = m.prompt;
+  if (!ctx.flags.rescore && (prompt !== frozen.promptVersion || model !== frozen.rankerModel))
+    throw new ExitError(
+      1,
+      `scores are stale: frozen ${frozen.promptVersion}/${frozen.rankerModel}, tag ${prompt}/${model}; rerun with --rescore`,
+    );
+
+  const rescored = ctx.flags.rescore ? await rescore(ctx, engine, m) : undefined;
+  const loaded = frozen.sets.map((s) => {
+    const rows = m.replay.parseJsonl(readFileSync(join(DATA_DIR, s.file), "utf8"));
+    // A re-scored replay keeps only the rows that got a fresh score, so old and new scores never mix.
+    const kept = rescored
+      ? rows.flatMap((r) => {
+          const fresh = rescored.scores.get(rowKey(r.run, r.pr, r.id));
+          return fresh ? [{ ...r, ...fresh }] : [];
+        })
+      : rows;
+    return { name: s.name, rows: kept };
+  });
+  const sets = loaded.map((s) => replaySet(m, s.name, s.rows));
+
+  const inputs = hashFiles(DATA_DIR, ["sets.json", ...frozen.sets.map((s) => s.file)]).map((i) => ({ ...i, file: `data/${i.file}` }));
+  // The exported findings hold finding text, so only the file name and its hash are recorded.
+  if (ctx.flags.rescore) inputs.push(...hashFiles(dirname(ctx.flags.states!), [basename(ctx.flags.states!)]).map((i) => ({ ...i, file: `states/${i.file}` })));
+  const real = sets.find((s) => s.name === REAL_SET)?.rules;
+  const heldout = sets.find((s) => s.name === "martian-heldout")?.rules.shipped;
+  const headline = [
+    heldout ? `martian-heldout shipped rule moves ${heldout.moved}, hides ${heldout.goldensHidden} goldens (${heldout.hcHidden} HC)` : "",
+    real?.shipped?.byLabel ? `real: ${real.shipped.moved} of ${real.shipped.eligible} Consider moved, ${real.shipped.byLabel["real-bug"]!.moved} real-bug` : "",
+    rescored ? "re-scored" : "",
+  ]
+    .filter(Boolean)
+    .join("; ");
+
+  return {
+    inputs,
+    figures: {
+      scores: {
+        source: rescored ? "rescored" : "frozen",
+        promptVersion: prompt,
+        rankerModel: model,
+        frozenPromptVersion: frozen.promptVersion,
+        frozenRankerModel: frozen.rankerModel,
+        ...(rescored ? { rescore: rescored.summary } : {}),
+      },
+      shippedThreshold: m.rule.MINOR_THRESHOLD,
+      rules: RULES(m.rule.MINOR_THRESHOLD).map((r) => r.id),
+      sets,
+    },
+    summary: summarize(engine, m, sets, rescored),
+    report: report(engine, m, sets, inputs, rescored),
+    headline,
+  };
+}

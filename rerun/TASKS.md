@@ -4,15 +4,15 @@ Working notes for the build of layer 1; delete before the pull request merges (g
 
 ## Done
 
-- `lib/types.ts`, `lib/engine.ts`, `lib/output.ts`, `lib/cost.ts`, each with tests.
+- `lib/` (types, engine, output, cost) with tests.
+- `ranker/t1.ts`, `run.ts`, `suites.ts`; tests for AC1, AC2, AC3 (fixture engine), AC4 (stale, rescore, second run 0 calls), AC9.
 
 ## Left
 
-
-- `ranker/t1.ts`, `run.ts`, `suites.ts`.
-- Tests: AC1/AC2 on v1.25.0, no network, AC3 fixture engine and grep, AC4 stale and rescore, AC8 data scan, AC9 dry run.
-- Docs: `rerun/README.md`, `rerun/ranker/README.md`; real run and `history.md`.
+- Tests: `run.ts` argument errors and tier 2/3 "not built yet" (exit 2), a subprocess run for the real exit code, AC3 grep for duplicated rule code, AC8 data scan.
+- `package.json` test script: `bun test scripts rerun`.
+- Docs: `rerun/README.md`, `rerun/ranker/README.md`; real run, `history.md`, committed `runs/` dir.
 
 ## Next step
 
-`ranker/t1.ts` with its tests (stale, rescore, AC3), then `run.ts` and `suites.ts`.
+`rerun/run.test.ts`.

@@ -42,6 +42,7 @@ export interface ScoreStepLike {
   inputTokens: number;
   usd: number;
   unscored: number;
+  costEstimated: boolean;
   refused?: boolean;
   noKey?: boolean;
   scores: ({ behaves: number; importance: number } | undefined)[];
