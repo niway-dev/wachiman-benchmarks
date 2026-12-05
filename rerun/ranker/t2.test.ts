@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../run";
@@ -184,6 +184,24 @@ describe("tier 2 offline from fixtures with a fake model", () => {
     const listed = await run(["--cap-usd", "1", "--pr-list", "380"], { claude: fakeModel([]) });
     expect(results(listed).figures.prs).toEqual([380]);
     expect(results(listed).figures.reviews.withSection).toBe(0);
+  });
+
+  test("a window with no findings and no labels file still writes a report with zero counts", async () => {
+    // The pull request 380 fixture with every comment and review removed: nothing to label.
+    const empty = join(tmp, "fixtures-empty");
+    cpSync(join(FIXTURES, "pr-380"), join(empty, "pr-380"), { recursive: true });
+    for (const f of ["issue-comments", "review-comments", "reviews"]) writeFileSync(join(empty, "pr-380", `${f}.json`), "[]\n");
+    const calls: Call[] = [];
+    const r = await run(["--cap-usd", "1", "--pr-list", "380", "--fixtures", empty], { claude: fakeModel(calls) });
+    expect(r.err.join("\n")).not.toContain("ENOENT");
+    expect(r.code).toBe(0);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(join(r.dir, "labels.jsonl"))).toBe(false);
+    const res = results(r);
+    expect(res.figures.sections.main.total).toBe(0);
+    expect(res.figures.sonnet.sampled).toBe(0);
+    expect(res.inputs).toEqual([]);
+    expect(existsSync(join(r.dir, "runs", `2026-12-05-${TAG}-t2`, "report.md"))).toBe(true);
   });
 
   test("a pull request without a fixture, and --prs with --pr-list, are refused with exit 2", async () => {

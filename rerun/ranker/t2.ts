@@ -6,6 +6,7 @@
  * Labels live in `labels.jsonl` (one row per finding key and model), so a second run on the same pull requests makes
  * no model call. Nothing here ranks or decides eligibility; the engine tag is checked and recorded, nothing more.
  */
+import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { hashFiles } from "../lib/output";
@@ -294,6 +295,7 @@ export async function run(ctx: TierContext, engine: Engine): Promise<TierResult>
   const headline =
     `${f.prs.length} PRs, ${f.reviews.withSection} of ${f.reviews.total} reviews with the section; ` +
     `main ${f.sections.main.total}, minor ${f.sections.minor.total}, real-bug hidden ${f.hiddenRealBugs.length}; Sonnet disagrees ${pct(f.sonnet.rate)} of ${f.sonnet.compared}`;
-  const inputs = hashFiles(join(path, ".."), ["labels.jsonl"]).map((i) => ({ ...i, file: "labels.jsonl" }));
+  // A window with no findings never writes the labels file; it is then absent from the inputs rather than an error.
+  const inputs = hashFiles(join(path, ".."), existsSync(path) ? ["labels.jsonl"] : []).map((i) => ({ ...i, file: "labels.jsonl" }));
   return { inputs, figures, summary: summarize(engine, f), report: report(engine, f), headline };
 }
