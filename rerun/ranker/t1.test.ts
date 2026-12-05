@@ -17,7 +17,14 @@ try {
   available = false;
   console.warn(`SKIPPED: the engine ${TAG} is not available (${(e as Error).message}); set WACHIMAN_REPO or --wachiman`);
 }
-const real = available ? test : test.skip;
+// Without the engine tag the acceptance tests are skipped, with the reason printed above. CI sets
+// RERUN_REQUIRE_ENGINE=1 so a missing engine fails the run instead of passing it by skipping.
+const REQUIRED = process.env.RERUN_REQUIRE_ENGINE === "1";
+const real = test.skipIf(!available);
+if (!available && REQUIRED)
+  test("the engine tag is available (RERUN_REQUIRE_ENGINE=1)", () => {
+    throw new Error(`the engine ${TAG} is not available and RERUN_REQUIRE_ENGINE=1 forbids skipping the acceptance tests`);
+  });
 
 let tmp: string;
 let engine: Engine;
@@ -88,11 +95,11 @@ describe("tier 1 on the real engine tag", () => {
     expect(cell(res, "martian-heldout", "imp<1.5")).toEqual([510, 72, 12]);
     expect(cell(res, "martian-heldout", "imp<2.0")).toEqual([611, 101, 16]);
     expect(cell(res, "martian-heldout", "imp<2.5")).toEqual([780, 135, 21]);
-    const real = res.figures.sets.find((s: any) => s.name === "wachiman-real").rules["s<5.1"];
-    expect(real.eligible).toBe(170);
-    expect(real.moved).toBe(152);
-    expect(real.byLabel["real-bug"].moved).toBe(0);
-    expect(Object.keys(real.byLabel)).toEqual(["real-bug", "real-minor", "style", "false", "unsure"]);
+    const realRules = res.figures.sets.find((s: any) => s.name === "wachiman-real").rules["s<5.1"];
+    expect(realRules.eligible).toBe(170);
+    expect(realRules.moved).toBe(152);
+    expect(realRules.byLabel["real-bug"].moved).toBe(0);
+    expect(Object.keys(realRules.byLabel)).toEqual(["real-bug", "real-minor", "style", "false", "unsure"]);
   });
 
   real("the summary is the same on a second run and holds no date (AC1)", async () => {
@@ -105,7 +112,7 @@ describe("tier 1 on the real engine tag", () => {
   });
 
   real("makes no network call and needs no key (AC1)", async () => {
-    const real = globalThis.fetch;
+    const realFetch = globalThis.fetch;
     globalThis.fetch = (() => {
       throw new Error("network call attempted");
     }) as unknown as typeof fetch;
@@ -113,8 +120,23 @@ describe("tier 1 on the real engine tag", () => {
       const r = await run([], { env: { HOME: process.env.HOME } });
       expect(r.code).toBe(0);
     } finally {
-      globalThis.fetch = real;
+      globalThis.fetch = realFetch;
     }
+  });
+
+  real("the real set reports how many real-bug findings were eligible, and a set with no HC goldens prints n/a (finding 14)", async () => {
+    const r = await run([]);
+    const res = results(r);
+    const bug = res.figures.sets.find((s: any) => s.name === "wachiman-real").rules.shipped.byLabel["real-bug"];
+    expect(bug.total).toBeGreaterThan(0);
+    expect(r.out.join("\n")).toContain(`real-bug ${bug.moved} (${bug.eligible} of ${bug.total} eligible)`);
+    const second = res.figures.sets.find((s: any) => s.name === "agent-orchestrator-second-set");
+    expect(second.hcGoldens).toBe(0);
+    const row = r.out.find((l) => /^shipped/.test(l))!;
+    expect(row).toMatch(/\/n\/a/);
+    const report = readFileSync(join(r.dir, "runs", `2026-12-05-${TAG}-t1`, "report.md"), "utf8");
+    expect(report).toContain("no High or Critical goldens (HC n/a)");
+    expect(readFileSync(join(r.dir, "history.md"), "utf8")).toContain(`${bug.moved} real-bug (${bug.eligible} of ${bug.total} eligible)`);
   });
 
   real("--dry-run prints 0 planned calls and the estimated cost, and writes nothing (AC9)", async () => {
@@ -204,7 +226,15 @@ describe("stale scores and re-scoring (AC4)", () => {
       expect(res.figures.scores).toMatchObject({ source: "rescored", promptVersion: "nf2", rescore: { exported: 40, scored: 40, calls: 40 } });
       const shipped = res.figures.sets.find((s: any) => s.name === "wachiman-real").rules.shipped;
       expect(shipped.moved).toBe(shipped.eligible);
-      expect(res.figures.sets.find((s: any) => s.name === "martian-heldout").findings).toBe(0);
+      const heldout = res.figures.sets.find((s: any) => s.name === "martian-heldout");
+      expect(heldout).toMatchObject({ findings: 0, rescored: false });
+      expect(res.figures.sets.find((s: any) => s.name === "wachiman-real").rescored).toBe(true);
+      // A set the re-score did not touch is "n/a", never a row of zeros that reads as a result.
+      const text = first.out.join("\n");
+      expect(text).toContain("n/a (not rescored)");
+      expect(text).not.toMatch(/martian-heldout.*\b0\/0\/0/);
+      expect(readFileSync(join(first.dir, "runs/2026-12-05-v1.99.0-t1/report.md"), "utf8")).toContain("Not rescored");
+      expect(readFileSync(join(first.dir, "history.md"), "utf8")).toContain("martian-heldout not rescored");
       expect(res.inputs.some((i: any) => i.file === "states/states.json")).toBe(true);
       expect(JSON.stringify(res)).not.toContain("test-key");
       expect(first.out.concat(first.err).join("\n")).not.toContain("test-key");
@@ -217,6 +247,28 @@ describe("stale scores and re-scoring (AC4)", () => {
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+
+  real("a save re-reads the shared Jev cache and keeps the scores another re-score wrote meanwhile (finding 6)", async () => {
+    const dir = fixtureEngine("fx-merge", { prompt: "nf2" });
+    const file = join(tmp, "states-merge.json");
+    writeFileSync(file, JSON.stringify(states(5)));
+    const cacheRoot = join(tmp, "cache-merge");
+    const env = { HOME: process.env.HOME, TYPESAFE_API_KEY: "k", WACHIMAN_RERUN_CACHE: cacheRoot };
+    const path = join(cacheRoot, "jev/jev-1.14.0-nf2.json");
+    const { score } = fake();
+    // While this run waits on Jev, "another process" writes its own paid score into the same file.
+    const concurrent = async (batch: string[]) => {
+      const onDisk = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : { inputTokens: 0, calls: 0, failedCalls: 0, scores: {} };
+      onDisk.scores["from-the-other-run"] = { behaves: 2, importance: 2 };
+      writeFileSync(path, JSON.stringify(onDisk));
+      return score(batch);
+    };
+    const r = await run(["--rescore", "--states", file, "--cap-usd", "1"], { engineDir: dir, env, score: concurrent }, "merge", "v1.99.0");
+    expect(r.code).toBe(0);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    expect(saved.scores["from-the-other-run"]).toEqual({ behaves: 2, importance: 2 });
+    expect(Object.keys(saved.scores).length).toBe(6);
   });
 
   real("--rescore refuses without a key, a cap or a states file, with exit 2", async () => {
@@ -243,7 +295,8 @@ describe("stale scores and re-scoring (AC4)", () => {
     const env = { HOME: process.env.HOME, WACHIMAN_RERUN_CACHE: join(tmp, "cache-dry") };
     const r = await run(["--dry-run", "--rescore", "--states", file], { engineDir: dir, env, score }, "dry2", "v1.99.0");
     expect(r.code).toBe(0);
-    expect(r.out.join("\n")).toMatch(/10 planned calls, estimated cost \$0\.0010/);
+    // The fixture's prompt.ts re-exports the real one, so the price is not readable by regex here: only the calls are exact.
+    expect(r.out.join("\n")).toMatch(/10 planned calls, estimated cost \$[0-9.]+ \(estimate before the engine is read/);
     expect(seen.calls).toBe(0);
     expect(existsSync(r.dir)).toBe(false);
     expect(existsSync(join(tmp, "cache-dry"))).toBe(false);

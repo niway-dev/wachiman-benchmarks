@@ -10,6 +10,12 @@ const ALLOWED = new Set(["run", "pr", "id", "severity", "confidence", "behaves",
 /** Rows of the public repository may also locate the finding. */
 const ALLOWED_PUBLIC = new Set([...ALLOWED, "path", "line"]);
 
+/** The keys of a row that the data rules do not allow. The check on every committed file and its own test both call it. */
+const disallowedKeys = (row: Record<string, unknown>): string[] => {
+  const allowed = row.run === PUBLIC_REPO ? ALLOWED_PUBLIC : ALLOWED;
+  return Object.keys(row).filter((k) => !allowed.has(k));
+};
+
 const committed = (): string[] => {
   const p = Bun.spawnSync(["git", "-C", ROOT, "ls-files", "--cached", "--others", "--exclude-standard", "rerun"]);
   return p.stdout.toString().split("\n").filter(Boolean);
@@ -32,16 +38,16 @@ describe("committed data holds no finding text (AC8)", () => {
   test.each(files)("%s has only allowed keys", (file) => {
     const bad: string[] = [];
     rowsOf(file).forEach((row, i) => {
-      const allowed = row.run === PUBLIC_REPO ? ALLOWED_PUBLIC : ALLOWED;
-      for (const k of Object.keys(row)) if (!allowed.has(k)) bad.push(`row ${i + 1}: ${k}`);
+      for (const k of disallowedKeys(row)) bad.push(`row ${i + 1}: ${k}`);
     });
     expect(bad.slice(0, 5)).toEqual([]);
   });
 
   test("the scan rejects a row with finding text", () => {
-    const row = { run: "other/repo", pr: "1", id: 1, title: "x" };
-    expect(Object.keys(row).filter((k) => !ALLOWED.has(k))).toEqual(["title"]);
-    expect(Object.keys({ run: PUBLIC_REPO, path: "a.ts", line: 3 }).filter((k) => !ALLOWED_PUBLIC.has(k))).toEqual([]);
+    expect(disallowedKeys({ run: "other/repo", pr: "1", id: 1, title: "x" })).toEqual(["title"]);
+    expect(disallowedKeys({ run: "other/repo", pr: "1", id: 1, path: "a.ts", line: 3 })).toEqual(["path", "line"]);
+    expect(disallowedKeys({ run: PUBLIC_REPO, path: "a.ts", line: 3 })).toEqual([]);
+    expect(disallowedKeys({ run: PUBLIC_REPO, body: "text" })).toEqual(["body"]);
   });
 
   test("no committed file under rerun/ names a private sibling repository", () => {
