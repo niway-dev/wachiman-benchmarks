@@ -3,6 +3,7 @@
  *
  *   bun rerun/run.ts <suite> --tier N --version vX.Y.Z [--dry-run] [--cap-usd N] [--rescore] [--wachiman <path>]
  *     [--states <file>] [--prs N | --pr-list a,b] [--fixtures <dir>] [--seed N] [--out <dir>]
+ *     [--only demo-shop|martian] [--demo-shop <path>]
  *
  * Exit codes: 0 done, 1 the run could not be done (no tag, stale scores, a stopped re-score), 2 bad arguments or a
  * refusal (a tier not built yet, paid work without `--cap-usd`). See rerun/README.md.
@@ -18,7 +19,7 @@ import { SUITES } from "./suites";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 const USAGE =
-  "usage: bun rerun/run.ts <suite> --tier N --version vX.Y.Z [--dry-run] [--cap-usd N] [--rescore] [--wachiman <path>] [--states <file>] [--prs N | --pr-list a,b] [--fixtures <dir>] [--seed N] [--out <dir>]";
+  "usage: bun rerun/run.ts <suite> --tier N --version vX.Y.Z [--dry-run] [--cap-usd N] [--rescore] [--wachiman <path>] [--states <file>] [--prs N | --pr-list a,b] [--fixtures <dir>] [--seed N] [--out <dir>] [--only demo-shop|martian] [--demo-shop <path>]";
 
 export function parseFlags(argv: string[]): Flags {
   let parsed: ReturnType<typeof parseArgs<{ options: Record<string, { type: "string" | "boolean" }>; allowPositionals: true }>>;
@@ -39,6 +40,8 @@ export function parseFlags(argv: string[]): Flags {
         "pr-list": { type: "string" },
         fixtures: { type: "string" },
         seed: { type: "string" },
+        only: { type: "string" },
+        "demo-shop": { type: "string" },
       },
     });
   } catch (e) {
@@ -62,6 +65,8 @@ export function parseFlags(argv: string[]): Flags {
     ...(values.out ? { out: values.out as string } : {}),
     ...(values.states ? { states: values.states as string } : {}),
     ...tier2Flags(values as Record<string, string | boolean | undefined>),
+    ...(values.only ? { only: values.only as string } : {}),
+    ...(values["demo-shop"] ? { demoShop: values["demo-shop"] as string } : {}),
   };
 }
 
@@ -144,7 +149,7 @@ async function execute(argv: string[], deps: Deps, out: (l: string) => void, err
   });
   for (const line of summary) out(line);
   err(`wrote ${join(suiteRoot, "runs", `${date}-${engineNow.tag}-t${flags.tier}`)}`);
-  return 0;
+  return result.exitCode ?? 0;
 }
 
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

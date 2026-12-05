@@ -5,7 +5,7 @@ criteria are in [DESIGN.md](DESIGN.md).
 
 ```
 bun rerun/run.ts <suite> --tier N --version vX.Y.Z [--dry-run] [--cap-usd N] [--rescore] [--wachiman <path>]
-  [--prs N | --pr-list a,b] [--fixtures <dir>] [--seed N]
+  [--prs N | --pr-list a,b] [--fixtures <dir>] [--seed N] [--only demo-shop|martian] [--demo-shop <path>]
 ```
 
 Suites today: `ranker` ([what each tier measures](ranker/README.md)).
@@ -36,6 +36,8 @@ A tier that is not built yet prints "not built yet" and exits 2.
 | `--prs N`, `--pr-list a,b` | Tier 2 of `ranker`: the latest N pull requests with a Wachiman review (default 20), or exactly these. |
 | `--fixtures <dir>` | Tier 2 of `ranker`: read `<dir>/pr-<n>/` instead of GitHub. |
 | `--seed N` | Tier 2 of `ranker`: seed of the sample Sonnet re-labels (default 1). |
+| `--only demo-shop\|martian` | Tier 3 of `ranker`: run one source instead of both. |
+| `--demo-shop <path>` | Tier 3 of `ranker`: the demo shop checkout. Else the `wachiman-demo-shop` folder next to this repository's checkout. |
 | `--out <dir>` | Replaces `rerun/<suite>` as the root of `runs/` and `history.md`. For tests. |
 
 ## The engine at a tag

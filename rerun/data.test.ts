@@ -73,6 +73,25 @@ describe("committed data holds no finding text (AC8)", () => {
     expect(disallowedKeys({ run: PUBLIC_REPO, body: "text" })).toEqual(["body"]);
   });
 
+  // Tier 3 commits a results.json per run. It may hold ids, labels, scores, counts, costs and links, never a path,
+  // a line, a title, a body or code, whichever repository the findings came from.
+  const FORBIDDEN_KEYS = new Set(["path", "file", "files", "line", "lines", "title", "body", "text", "code", "candidate", "matched_candidate", "must_mention", "stderr", "stdout"]);
+  const forbiddenKeys = (value: unknown, at = ""): string[] =>
+    Array.isArray(value)
+      ? value.flatMap((v, i) => forbiddenKeys(v, `${at}[${i}]`))
+      : value && typeof value === "object"
+        ? Object.entries(value as Record<string, unknown>).flatMap(([k, v]) => (FORBIDDEN_KEYS.has(k) ? [`${at}.${k}`] : forbiddenKeys(v, `${at}.${k}`)))
+        : [];
+
+  test("the tier 3 scan rejects a results file with finding text and accepts counts", () => {
+    expect(forbiddenKeys({ sources: { martian: { goldens: 3 }, "demo-shop": { runs: [{ id: "s-001", planted: 1 }] } } })).toEqual([]);
+    expect(forbiddenKeys({ sources: { "demo-shop": { runs: [{ id: "s-001", expected: [{ file: "a.ts", lines: [1, 2] }] }] } } })).toHaveLength(2);
+  });
+
+  test.each(committed().filter((f) => /\/runs\/[^/]+-t3\/results\.json$/.test(f)))("%s holds no finding text or location", (file) => {
+    expect(forbiddenKeys(JSON.parse(readFileSync(join(ROOT, file), "utf8")))).toEqual([]);
+  });
+
   test("no committed file under rerun/ names a private sibling repository", () => {
     // Built from pieces so this file does not trip its own scan.
     const forbidden = [["wachiman", "private"].join("-"), ["kai", "pu"].join("")];
