@@ -6,3 +6,6 @@ Stopped by the cost gate: t3-detach-session r2 V-all cost $0.7467 (> $0.60 per c
 (t3-detach-session r3) was NOT run; V-all rows in scoring.tsv cover 8 runs. Job spend about $6.98 (limit $8).
 Discarded: three-phase/discarded/ holds a first ao-9055 r3 3P call ($0.287) made before the base snapshot import was fixed.
 Next (owner decision): raise the per-call gate and run the 9th V-all run (about $0.5): scripts/three-phase/run-verify.sh <engine-copy> <hard-work> V-all, then scripts/three-phase/assemble.py.
+
+## Report status
+README.md rewritten as the reusable report (one-minute block, results table, findings, limits, how to rerun). Done. Left: the 9th V-all run (see above), and an owner decision on the unexplained A versus E0 cost gap.

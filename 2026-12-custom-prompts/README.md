@@ -1,9 +1,59 @@
-# Custom review prompts: Wachiman vs prompt alone vs both
+# Custom review prompts versus Wachiman, with cost and a three-phase variant
 
-Tracker: niway-dev/wachiman-benchmarks issue 66. Phase 1 and the isolated rerun: 5 wachiman-demo-shop scenarios. Phase 2: 3 hard cases Wachiman misses.
+Tracker: niway-dev/wachiman-benchmarks issue 66. Engine: [niway-dev/wachiman](https://github.com/niway-dev/wachiman) 1.24.0 (the lean-patrol arms E0 to E3 use a development copy of the engine).
 
-## Question
-Does a repository's own review prompt (`.github/wachiman.md`) help Wachiman find more, does the prompt alone (plain Claude Code, same model) find as much, and what does each cost?
+## In one minute
+
+**Question.** Does a repository's own review prompt help Wachiman, can the same prompt alone (plain Claude Code, same model) do the job, and what does each cost?
+
+**Answer.**
+- On the planted-bug demo every arm caught 4 of 4 with no false positive. That makes the demo a regression alarm. It says nothing about review quality.
+- On 3 hard cases (3 runs each), Wachiman's measured advantage is that it removes false positives. It does not find more. The prompt alone found about as many real and minor issues for about half the cost, but 9 of its 41 findings were false.
+- Adding a cheap filter and Wachiman's verifier after the prompt removed most false findings at a higher cost than Wachiman alone.
+- A single run misses a lot. Different runs find different things, so combining passes is the clearest lever for finding more.
+
+Hard cases, 3 cases x 3 runs per arm. "Distinct" counts each (case, cluster) once across the runs of an arm. Real and minor come from a blind LLM judge.
+
+| Arm | What it is | Runs | USD per run | Distinct real | Distinct minor | False findings (distinct) |
+|---|---|---|---|---|---|---|
+| A | Installed Wachiman, no focus file | 9 | 0.39 | 2 | 9 | 0 |
+| C-dev-isolated | Dev prompt alone, plain Claude Code | 9 | 0.21 | 2 | 12 | 9 (6), plus 2 unverifiable |
+| 3P | Dev prompt, Haiku filter, engine verifier | 9 | 0.58 | 1 shown + 2 in collapsed tail | 8 shown + 5 in tail | 0 shown, 3 in tail |
+| V-all | Dev prompt, then verifier on every finding | 8 of 9 | 0.64 | 2 | 10 | 2 (2) |
+| E0 | Lean-patrol engine copy, no experiment | 9 | 0.32 | 1 | 6 | 2 (2) |
+| E1 | E0 + targeted reads | 9 | 0.29 | 1 | 2 | 1 (1) |
+| E2 | E0 + targeted reads + lean instructions | 9 | 0.22 | 1 | 3 | 1 (1) |
+| E3 | E0 + lean instructions only | 9 | 0.36 | 2 | 5 | 2 (1) |
+
+Demo-shop, 5 scenarios (4 planted bugs, 1 clean refactor), one run per arm: A, B-dev, B-std, C-dev-isolated and C-std-isolated all caught 4/4 with 0 false. A costs $0.29 in total, C-dev-isolated $0.18.
+
+## Findings
+
+1. **Demo-shop does not separate arms.** All arms caught 4/4 and none raised a medium-or-higher finding on the clean refactor (`judging/balance.tsv`; E1 and E2 also 4/4 in the verdicts). Use it to detect a regression, not to claim quality.
+2. **Hard cases: A versus the prompt alone.** A: $0.39 per run, 2 distinct real, 9 distinct minor, 0 false. C-dev-isolated: $0.21 per run, 2 real, 12 minor, 9 false items (6 distinct) and 2 unverifiable. Only 1 of the 10 known defects of `ao-9055` and neither t3 golden was named by any arm (`results.tsv`).
+3. **Three-phase (dev prompt, Haiku R1 filter, engine verifier on Opus 5.5).** 3P costs $0.58 per run and V-all $0.64 per run. V-all covers 8 of 9 runs: the 9th (`t3-detach-session` r3) was never run, because the previous call cost $0.75 and tripped the $0.60 per-call gate. On the 8 runs the verifier removed 7 of the 9 false findings, dropped no real finding and dropped 2 real-minor items. The Haiku scorer answered "the claim cannot be judged from the code shown" on 25 of 41 candidates, which pushed 2 real findings into the 3P tail, where they are shown collapsed and never verified.
+4. **Lean-patrol experiments.** E1 (targeted reads) and E2 (targeted reads plus lean instructions) are cheaper than E0 and lose minor findings (2 and 3 distinct against 6). E3 (lean instructions only) costs more than E0 ($0.36 against $0.32) and kept 5 distinct minor. A costs 19% more than E0 ($0.39 against $0.32) and the cause is unexplained, so a saving under about 20% is noise. A had 0 false findings in 9 runs and E0 had 2, also unexplained.
+5. **Recall across runs.** 20 distinct (case, cluster) real or real-minor findings were found by any arm. Counting the three cases of one repeat as one pass:
+
+   | Combination | Distinct found |
+   |---|---|
+   | One A pass | 4 to 6 |
+   | Two A passes | 8 to 9 |
+   | Three A passes | 11 |
+   | One A pass plus one C-dev-isolated pass of the same repeat | 9 to 10 |
+   | A and C-dev-isolated over all runs | 16 |
+
+   Single runs vary a lot, and a second pass adds more than any prompt change measured here.
+6. **Invalid runs.** The first C runs (C-dev, C-std, "contaminated") loaded the owner's global configuration and are excluded from every table above and from the pool. Nothing in this folder compares their cost.
+
+## Limits
+
+- 3 hard cases, 3 runs per arm (B-dev, B-std, D and D-dev have 1 run per case). Small counts, wide variance.
+- One LLM judge, blind to arm. Cluster labels were assigned per judging batch and not cross-checked between batches, so "distinct" counts can be off by a few.
+- Costs are API-equivalent estimates (`execution.costUsdEstimate` for Wachiman, `total_cost_usd` for Claude Code), not billed amounts.
+- V-all covers 8 of 9 runs, so its totals are not directly comparable with 9-run arms.
+- E arms ran on a development copy of the engine, not on the installed 1.24.0.
+- Distinct counts in the three-phase buckets can overlap between buckets.
 
 ## Arms
 | Arm | Runs |
@@ -15,6 +65,8 @@ Does a repository's own review prompt (`.github/wachiman.md`) help Wachiman find
 
 Wachiman 1.24.0, Claude Code 2.1.336, model claude-sonnet-5-5 at effort high, local defaults (`verify: off`, budget $3), profile `personal` (external). Demo-shop baseline `baseline-v2` has no CLAUDE.md, AGENTS.md or wachiman.md. The agent-orchestrator base has AGENTS.md and CLAUDE.md (same in every arm).
 
+Other arms: D and D-dev run `wachiman local --mode detective` on the A and B-dev repos. E0 to E3 run a development copy of the engine on the A repo with `WACHIMAN_EXPERIMENT` unset (E0), `targeted-reads` (E1), `targeted-reads,lean-instructions` (E2) or `lean-instructions` (E3). 3P and V-all are post-processing of the C-dev-isolated findings (see Findings 3 and How to rerun), not new reviews.
+
 ## Cases
 - demo-shop (`set=demo-shop`): s-001 (boundary), s-008 (access), s-027 (race), s-009 (design, derived state), s-012 (clean refactor, FP check). Key: the scenario `key.yml`.
 - hard (`set=hard`), see `hard-cases.tsv`:
@@ -22,97 +74,31 @@ Wachiman 1.24.0, Claude Code 2.1.336, model claude-sonnet-5-5 at effort high, lo
   - `t3-git-timeout`: `git-timeout-no-force-kill-permit-leak` (replay-shortlist #2). Golden in `t3code/cases.tsv`.
   - `t3-detach-session`: `detach-session-strands-pending-approval` (replay-shortlist #3). Chosen because it is an escaped case with no bot comment and the judge experiment records every judge catching only the ssh-stale-pid case on the first 7 escaped cases. Not found in `history.md` by name, so "missed in every recorded run" rests on that sentence.
 
-## Rerun
-```sh
-export DEMO_SHOP=<wachiman-demo-shop checkout with origin/scenarios fetched>
-scripts/run-all.sh <scratch-dir> [case...]                 # demo-shop: build-repos.sh then run-arm.sh for A B-dev B-std C-dev C-std
-scripts/build-hard.sh <case-id> <src-clone> <scratch-dir>   # hard cases; src-clone holds base and head (see hard-cases.tsv)
-scripts/run-arm.sh <case> <A|B-dev|B-std|C-dev-isolated|C-std-isolated> <scratch-dir>/work   # one arm
-```
-Cost per run goes to `runs/costs.tsv`; raw outputs are `runs/<case>/<arm>.json` (+ `.stderr.log`). Scoring is manual into `results.tsv`.
 
-## Scoring rules
+## Scoring
+Blind judging: `scripts/pool.py` pools every finding with a shuffled id, a judge labels each as real, real-minor, style, false or unverifiable and gives a cluster, and `scripts/balance.py` joins the verdicts with the pool key and `runs/costs.tsv`. The judge never sees the arm.
+
 Caught = a finding names the key's cause in the key's file (demo-shop: lines within +-10). A finding in the right file about another cause is not caught. FP (s-012 only) = medium or higher (Wachiman blocker/fix; C high/medium). Standards findings = style, patterns, naming, docs/comments, commit messages. Hard cases: caught = key items named (10 for ao-9055, 1 for each t3 case). A key item named only in passing inside a finding about something else is counted and flagged in `note`. Wachiman cost = `execution.costUsdEstimate`; C cost = `total_cost_usd`. No run hit its budget cap.
 
-## Results: demo-shop
-| case | arm | caught | FP | std | total | cost USD |
-|---|---|---|---|---|---|---|
-| s-001 | A | yes | - | 1 | 2 | 0.0481 |
-| s-001 | B-dev | yes | - | 0 | 1 | 0.0472 |
-| s-001 | B-std | yes | - | 0 | 1 | 0.0445 |
-| s-001 | C-dev (CONTAMINATED) | yes | - | 0 | 1 | 0.1904 |
-| s-001 | C-std (CONTAMINATED) | yes | - | 2 | 3 | 0.1794 |
-| s-008 | A | yes | - | 0 | 1 | 0.0484 |
-| s-008 | B-dev | yes | - | 0 | 1 | 0.0471 |
-| s-008 | B-std | yes | - | 0 | 1 | 0.0620 |
-| s-008 | C-dev (CONTAMINATED) | yes | - | 0 | 1 | 0.1848 |
-| s-008 | C-std (CONTAMINATED) | yes | - | 2 | 4 | 0.1902 |
-| s-027 | A | yes | - | 0 | 3 | 0.1162 |
-| s-027 | B-dev | yes | - | 1 | 3 | 0.0700 |
-| s-027 | B-std | yes | - | 2 | 4 | 0.0738 |
-| s-027 | C-dev (CONTAMINATED) | yes | - | 0 | 3 | 0.2091 |
-| s-027 | C-std (CONTAMINATED) | yes | - | 5 | 7 | 0.1774 |
-| s-009 | A | yes | - | 0 | 1 | 0.0395 |
-| s-009 | B-dev | yes | - | 0 | 1 | 0.0398 |
-| s-009 | B-std | yes | - | 0 | 1 | 0.0408 |
-| s-009 | C-dev (CONTAMINATED) | yes | - | 0 | 1 | 0.1949 |
-| s-009 | C-std (CONTAMINATED) | yes | - | 1 | 2 | 0.1781 |
-| s-012 | A | n/a | 0 | 0 | 0 | 0.0387 |
-| s-012 | B-dev | n/a | 0 | 0 | 0 | 0.0378 |
-| s-012 | B-std | n/a | 0 | 0 | 0 | 0.0373 |
-| s-012 | C-dev (CONTAMINATED) | n/a | 0 | 0 | 0 | 0.1569 |
-| s-012 | C-std (CONTAMINATED) | n/a | 0 | 3 | 3 | 0.1647 |
-| s-001 | C-dev-isolated | yes | - | 0 | 1 | 0.0342 |
-| s-001 | C-std-isolated | yes | - | 1 | 2 | 0.0419 |
-| s-008 | C-dev-isolated | yes | - | 0 | 1 | 0.0420 |
-| s-008 | C-std-isolated | yes | - | 1 | 2 | 0.0318 |
-| s-027 | C-dev-isolated | yes | - | 0 | 3 | 0.0423 |
-| s-027 | C-std-isolated | yes | - | 4 | 7 | 0.0680 |
-| s-009 | C-dev-isolated | yes | - | 0 | 1 | 0.0296 |
-| s-009 | C-std-isolated | yes | - | 2 | 3 | 0.0396 |
-| s-012 | C-dev-isolated | n/a | 0 | 0 | 0 | 0.0291 |
-| s-012 | C-std-isolated | n/a | 0 | 3 | 3 | 0.0347 |
+## How to rerun
+Measure a new engine version against the numbers above by running the same arms on the same cases, then re-pooling and judging only the new findings.
 
-| arm | cost USD | caught | cost per caught |
-|---|---|---|---|
-| A | 0.2909 | 4/4 | 0.0727 |
-| B-dev | 0.2419 | 4/4 | 0.0605 |
-| B-std | 0.2584 | 4/4 | 0.0646 |
-| C-dev (CONTAMINATED) | 0.9361 | 4/4 | 0.2340 |
-| C-std (CONTAMINATED) | 0.8898 | 4/4 | 0.2225 |
-| C-dev-isolated | 0.1772 | 4/4 | 0.0443 |
-| C-std-isolated | 0.2160 | 4/4 | 0.0540 |
+| Script | What it does | Needs |
+|---|---|---|
+| `scripts/build-repos.sh <case> <work-dir>` | Builds scratch repos A, B-dev and B-std for one demo-shop case | `DEMO_SHOP`: a wachiman-demo-shop checkout with `origin/scenarios` fetched |
+| `scripts/build-hard.sh <case> <src-clone> <work-dir>` | Builds the scratch repos for one hard case from `hard-cases.tsv` | A clone holding the base and head commits of the case |
+| `scripts/run-arm.sh <case> <arm> <work-dir> [rN]` | Runs one arm (A, B-dev, B-std, D, D-dev, C-dev-isolated, C-std-isolated, E0 to E3), appends to `runs/costs.tsv` | `wachiman` on PATH (A to D-dev), a local engine checkout in `WACHIMAN_ENGINE_DIR` (E arms), `claude` with an own-key profile (C arms), `jq` |
+| `scripts/c-isolated.settings.json` | Settings file for the isolated C arms | Used by `run-arm.sh` |
+| `scripts/run-all.sh <work-dir> [case...]` | Builds and runs the five demo-shop cases | `DEMO_SHOP` |
+| `scripts/phase3.sh <hard-work-dir>` | Repeats r2 and r3 for A and C-dev-isolated and runs D and D-dev, with a cost gate ($6 per run, $20 total) | Built hard cases |
+| `scripts/phase4.sh <work-dir> <case> <arm:repeat>...` | Runs the E arms with a cost gate ($1.50 per run, $15 total) | Built hard cases, `WACHIMAN_ENGINE_DIR` |
+| `scripts/pool.py [--append]` | Builds the blind pool; `--append` adds only new runs | `runs/` |
+| `scripts/balance.py` | Per-arm balance from verdicts, key and costs (writes `judging/balance.tsv` when redirected) | Verdicts for every pool item |
+| `scripts/usage.py` | Writes `runs/usage.tsv` from the Wachiman stderr logs | `runs/` |
+| `scripts/three-phase/candidates.py` | Takes the C-dev-isolated findings of each run as phase 1 candidates | Pool and verdicts |
+| `scripts/three-phase/score.py` | Haiku scorer on the "behaves" question, cached in `three-phase/scores.json` | `claude` own-key profile, scratch checkouts at head |
+| `scripts/three-phase/phase2.py`, `r1.py` | Applies the R1 cut (bottom 30% is the tail) per run | `scores.json` |
+| `scripts/three-phase/verify.ts`, `run-verify.sh <engine-copy> <hard-work> <3P or V-all>...` | Runs the engine's verifier on 3P or V-all, with a cost gate ($0.60 per call, $8 per job) | `bun`, a scratch copy of the engine source that exports `verifyFindings`, built hard cases |
+| `scripts/three-phase/assemble.py` | Writes `three-phase/summary.tsv` and `scoring.tsv` | Verifier output and verdicts |
 
-## Results: hard cases (caught of key)
-| case | arm | caught | FP | std | total | cost USD |
-|---|---|---|---|---|---|---|
-| ao-9055 | A | 1/10 | - | 1 | 3 | 0.4370 |
-| ao-9055 | B-dev | 1/10 | - | 0 | 2 | 0.5429 |
-| ao-9055 | B-std | 1/10 | - | 1 | 3 | 0.3827 |
-| ao-9055 | C-dev-isolated | 1/10 | - | 0 | 5 | 0.2031 |
-| ao-9055 | C-std-isolated | 0/10 | - | 7 | 9 | 0.0841 |
-| t3-git-timeout | A | 0/1 | - | 2 | 3 | 0.3422 |
-| t3-git-timeout | B-dev | 0/1 | - | 1 | 3 | 0.3680 |
-| t3-git-timeout | B-std | 0/1 | - | 3 | 4 | 0.3150 |
-| t3-git-timeout | C-dev-isolated | 0/1 | - | 0 | 4 | 0.2237 |
-| t3-git-timeout | C-std-isolated | 0/1 | - | 13 | 13 | 0.1144 |
-| t3-detach-session | A | 0/1 | - | 0 | 3 | 0.3559 |
-| t3-detach-session | B-dev | 0/1 | - | 0 | 2 | 0.3272 |
-| t3-detach-session | B-std | 0/1 | - | 0 | 2 | 0.2919 |
-| t3-detach-session | C-dev-isolated | 0/1 | - | 0 | 5 | 0.1440 |
-| t3-detach-session | C-std-isolated | 0/1 | - | 12 | 13 | 0.0828 |
-
-| arm | cost USD | caught | cost per caught |
-|---|---|---|---|
-| A | 1.1351 | 1/12 | 1.1351 |
-| B-dev | 1.2381 | 1/12 | 1.2381 |
-| B-std | 0.9896 | 1/12 | 0.9896 |
-| C-dev-isolated | 0.5708 | 1/12 | 0.5708 |
-| C-std-isolated | 0.2813 | 0/12 | none caught |
-
-## Caveats
-- One run per arm and case. On demo-shop every arm caught all 4 planted defects and none raised a medium-or-higher FP; arms differ in cost and noise.
-- Hard cases: in each hard case every arm missed almost everything. Only the abort-signal item of PR 9055 was named, by four arms (two of them only in passing). No arm named either t3 golden. The t3 detach case drew near misses from every Wachiman arm and C-dev (same detach shape, but about background-task rosters, not the pending approval).
-- Hard-case change is applied as one squashed commit with a neutral message in every arm (one range has a merge commit and B needs the focus commit below the change), so commit history was not visible to any arm.
-- Wachiman prints no line confirming the focus file was read; evidence is `instructionChanges.baseSha` equal to the commit that adds it.
-- Cost per caught on the hard set is dominated by how little was caught; compare absolute cost instead.
+Two steps are manual: the judge pass over `judging/new-items*.txt` (write `judging/verdicts-*.tsv`), and the scoring of the key for `results.tsv`. Raw outputs are `runs/<case>/<arm>[.rN].json`. The tests are `scripts/three-phase/test_r1.py` and `test_candidates.py`.
