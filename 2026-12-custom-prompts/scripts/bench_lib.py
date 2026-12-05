@@ -95,7 +95,7 @@ def estimate_cost(runs, cost_rows):
     return total, per, missing
 
 
-JUDGE_USD_PER_ITEM = 0.05   # rough first guess; replaced by the measured figure from the smoke run (see README)
+JUDGE_USD_PER_ITEM = 0.02   # measured in the smoke run: about $0.02 per judged finding (small sample)
 
 
 def estimate_judge(runs, key, per_item=JUDGE_USD_PER_ITEM):
@@ -142,6 +142,21 @@ def parse_judge_json(text, expected_ids):
                      "reason": _clean_cell(r.get("reason"))})
         got.add(iid)
     return rows, [i for i in expected_ids if i not in got]
+
+
+def normalize_matches(rows, key_ids):
+    """matches_known must be one of the key ids or '-'. A judge sometimes writes the defect's description instead of its id:
+    with one key id any non-dash answer means that id; with several, the id must appear in the answer."""
+    for r in rows:
+        v = r["matches_known"]
+        if v in key_ids or v == "-":
+            continue
+        hit = [k for k in key_ids if re.search(r"(?<![\w-])" + re.escape(k) + r"(?![\w-])", v)]
+        r["matches_known"] = hit[0] if hit else (key_ids[0] if len(key_ids) == 1 else "-")
+    if not key_ids:
+        for r in rows:
+            r["matches_known"] = "-"
+    return rows
 
 
 def baseline_clusters(key, ver, case):

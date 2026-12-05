@@ -96,6 +96,18 @@ class Judge(unittest.TestCase):
         rows, _ = L.parse_judge_json('[{"item_id":"n-1","verdict":"false","cluster":"c","reason":"a\\tb\\nc"}]', ["n-1"])
         self.assertEqual(rows[0]["reason"], "a b c")
 
+    def test_matches_known_is_forced_to_a_key_id(self):
+        rows = [{"matches_known": "key"}, {"matches_known": "a subtotal of exactly 10000 (file x)"}, {"matches_known": "-"},
+                {"matches_known": "something else"}]
+        L.normalize_matches(rows, ["key"])
+        self.assertEqual([r["matches_known"] for r in rows], ["key", "key", "-", "key"])
+        rows = [{"matches_known": "9055-r5-i06 (in passing)"}, {"matches_known": "something else"}, {"matches_known": "key"}]
+        L.normalize_matches(rows, ["9055-r5-i01", "9055-r5-i06"])
+        self.assertEqual([r["matches_known"] for r in rows], ["9055-r5-i06", "-", "-"])
+        rows = [{"matches_known": "key"}]
+        L.normalize_matches(rows, [])
+        self.assertEqual(rows[0]["matches_known"], "-")
+
     def test_cluster_listing(self):
         ver = {"f-1": {"verdict": "real", "cluster": "c1", "reason": "r1"}, "f-2": {"verdict": "false", "cluster": "c2", "reason": "r2"},
                "f-3": {"verdict": "real-minor", "cluster": "c1", "reason": "r3"}}

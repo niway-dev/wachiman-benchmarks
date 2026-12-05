@@ -201,7 +201,7 @@ def build_prompt(case, base, items, clusters, key_rows):
     parts = [rubric, "\n## This batch\n", f"Case: {case}. Base commit: {base}. The checkout is at the head of the change; "
              f"the change is `git diff {base}..HEAD`.\n"]
     if key_rows:
-        parts.append("Known defects (the key; use only for `matches_known`):\n" + "\n".join(f"- {k}: {d}" for k, d in key_rows) + "\n")
+        parts.append("Known defects (the key; use only for `matches_known`, and answer with the id, never the description):\n" + "\n".join(f"- id `{k}`: {d}" for k, d in key_rows) + "\n")
     else:
         parts.append("Known defects: none listed for this case; `matches_known` is always `-`.\n")
     if clusters:
@@ -230,6 +230,7 @@ def judge_items(case, items, repo_dir, base, clusters, key_rows, env=None):
     except ValueError:
         log(f"judge output for {case} is not JSON: {(r.stdout or r.stderr)[:200]}")
     rows, missing = L.parse_judge_json(text, [i["item_id"] for i in items])
+    L.normalize_matches(rows, [k for k, _ in key_rows])
     return rows, missing, cost, text
 
 
