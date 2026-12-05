@@ -39,8 +39,8 @@ A tier that is not built yet prints "not built yet" and exits 2.
 The tag is read from the local clone with `git archive` into `~/.cache/wachiman-rerun/engine/<tag>/` (or
 `$WACHIMAN_RERUN_CACHE/engine/<tag>/`), installed once, and its own code is imported from there. A marker file
 holds the commit; the extract is redone if the tag moves. The archive is taken by the verified commit, and the install
-is `bun install --frozen-lockfile`. A tag without a `bun.lock` stops with exit 1; set
-`WACHIMAN_RERUN_ALLOW_UNLOCKED=1` to install it unlocked, knowingly. A tag before `src/ranker/` exists stops with exit 1.
+is `bun install --frozen-lockfile` when the tag ships a `bun.lock`. A tag without one (v1.25.0 has none; its
+`package.json` pins exact versions) installs from `package.json` and says so on stderr. A tag before `src/ranker/` exists stops with exit 1.
 Run `git fetch --tags` in the clone when a tag is missing.
 
 ## Output

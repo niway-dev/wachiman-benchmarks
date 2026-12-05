@@ -87,14 +87,11 @@ export async function resolveEngine(o: EngineOptions): Promise<Engine> {
   const marker = join(dir, MARKER);
   if (existsSync(marker) && readFileSync(marker, "utf8").trim() === found.commit) return { tag: o.tag, commit: found.commit, dir };
 
-  // The install is frozen to the tag's lockfile, so a replay never runs on dependencies resolved today.
+  // A tag with a lockfile installs frozen to it, so a replay never runs on dependencies resolved today. A tag without
+  // one (v1.25.0 ships none; its package.json pins exact versions) installs from package.json, and says so.
   const clone = found.clone!;
   const locked = ["bun.lock", "bun.lockb"].some((f) => git(clone, ["cat-file", "-e", `${found.commit}:${f}`]).ok);
-  if (!locked && o.env.WACHIMAN_RERUN_ALLOW_UNLOCKED !== "1")
-    throw new ExitError(
-      1,
-      `${o.tag} has no bun.lock, so its dependencies cannot be installed frozen; set WACHIMAN_RERUN_ALLOW_UNLOCKED=1 to install them unlocked`,
-    );
+  if (!locked) process.stderr.write(`${o.tag} has no bun.lock; installing its dependencies from package.json\n`);
 
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });

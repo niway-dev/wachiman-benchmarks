@@ -116,13 +116,10 @@ describe("resolveEngine", () => {
     expect(existsSync(join(cache, "engine/v9.0.0/node_modules/dep"))).toBe(true);
   });
 
-  test("a tag without a lockfile exits 1 and names the override, and the override installs it unlocked", async () => {
-    const attempt = resolveEngine(opts("v8.0.0"));
-    await expect(attempt).rejects.toThrow(/v8\.0\.0 has no bun\.lock.*WACHIMAN_RERUN_ALLOW_UNLOCKED=1/);
-    await attempt.catch((e) => expect((e as ExitError).code).toBe(1));
-    expect(existsSync(join(cache, "engine/v8.0.0"))).toBe(false);
-    const e = await resolveEngine(opts("v8.0.0", { env: { WACHIMAN_RERUN_ALLOW_UNLOCKED: "1" } }));
+  test("a tag without a lockfile installs from package.json", async () => {
+    const e = await resolveEngine(opts("v8.0.0"));
     expect(existsSync(join(e.dir, "src/ranker/rule.ts"))).toBe(true);
+    expect(existsSync(join(e.dir, "bun.lock"))).toBe(false);
   });
 
   test("a marker with the same commit skips the extraction", async () => {
