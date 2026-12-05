@@ -7,7 +7,7 @@ tag. Command: `bun rerun/run.ts ranker --tier N --version vX.Y.Z`. Contract, fla
 | --- | --- | --- |
 | 1 | Replays frozen, labelled and already scored findings through the tag's rule | $0, a few seconds. No network once the engine is installed; the first run of a tag extracts it and runs `bun install`, which may download dependencies |
 | 2 | Our own production reviews of `niway-dev/wachiman`, labelled by Haiku and re-read by Sonnet on a sample | well under $1 for 20 pull requests, needs `--cap-usd` |
-| 3 | Coming in the next layers: full reviews on the demo shop and Martian held-out runs | $10 or more, capped |
+| 3 | Full reviews through the demo shop's and Martian's own runners, ranker on | $10 or more, capped |
 
 ## Tier 1
 
@@ -104,6 +104,46 @@ without the section.
 from `<dir>/code/<sha>/<path>` when present. `fixtures/` holds PR 388 (two reviews with the section: 3 and 2 items) and
 PR 380 (no section), saved from the GitHub API; the workflow runs are cut to `id`, `name`, `conclusion`, `created_at`
 and `referenced_workflows`. The tests run on them with a fake model and never call `claude` or the network.
+
+## Tier 3
+
+```
+TYPESAFE_API_KEY=... bun rerun/run.ts ranker --tier 3 --version vX.Y.Z --cap-usd N [--only demo-shop|martian] [--demo-shop <path>] [--dry-run]
+```
+
+Use it only when tiers 1 and 2 both favour a change. It spends money (API-equivalent dollars; both runners use the
+owner's signed-in Claude), so it refuses to start without `--cap-usd` (exit 2) and needs `TYPESAFE_API_KEY`.
+`--dry-run` needs neither: it lists the runs and the estimated cost, and starts nothing.
+
+Each runner is the project's own, unchanged, and keeps its outputs where its project expects them. The engine tag,
+the ranker and the budgets reach the runners from here:
+
+| | Demo shop | Martian |
+| --- | --- | --- |
+| Runner | `scripts/report.ts run --label L <id>` in the demo shop, one scenario per call | `martian/scripts/run-weekly.sh <label> claude-sonnet-5-5 high`, the 50-PR worklist once |
+| Engine tag | `--wachiman <cache>/shims/<tag>/wachiman-ranker`, a shell wrapper around the tag's `bin/wachiman` | the same tag's `bin/wachiman` linked as `wachiman` first on `PATH`, and `WACHIMAN_DIR` |
+| Ranker | the wrapper appends `--ranker jev --result-version 2` (the default `/1` JSON has no ranker section) | `WACHIMAN_ARGS="--result-version 2 --ranker jev"` |
+| Budget | `WACHIMAN_BUDGET_USD` = the smaller of 3 and what is left under the cap | `EXTRA_ENV` sets `WACHIMAN_MODEL`, `WACHIMAN_EFFORT` and `WACHIMAN_BUDGET_USD=10`; `run-weekly.sh` still sets `AGENT_REVIEW_*`, which the engine no longer reads |
+| Output | `$WACHIMAN_DATA_DIR/demo-shop/<label>/` | `martian/runs/<label>/` |
+| Real cost | `execution.costUsdEstimate` of each `<id>.json` (the ranker call is inside it) | `metrics.json`: `product_cost.total_usd` + `judge_cost.usd` |
+
+**Cap.** Before each run, it stops if what was spent plus the estimate for that run would pass the cap. After each
+run, it adds the real cost from the field above. Stopped at the cap: the report says what ran, and the exit code is 1.
+Estimates are constants in `t3.ts`, with their sources: $0.35 per demo-shop scenario (the largest scenario cost in four
+Haiku runs; a bigger model costs more) and $47.80 per Martian run (reviews $16.54 plus judging $31.26, from past
+`metrics.json`). Martian is one call, so the cap can only keep it from starting.
+
+**Report.** Per source: planted bugs (demo shop) and goldens (Martian) that landed in "Probably minor", from the
+section the engine recorded in each finding. For the demo shop, the demo shop's own `matchFindings` decides what covers
+a planted bug, with the expected findings read from its local `summary.json` (never copied here). For Martian, the
+findings are labelled golden, false positive or neither from the judge's evaluations as `data.py` does, then go
+through tier 1's replay (`replaySet`, which imports `movedRows` and `prStats` from the tag), which gives the same table
+as tier 1 for the shipped rule and the candidates. `results.json` and `report.md` hold ids, labels, scores, counts and
+costs, plus the label and where the raw output is; never finding text, code, paths or expected findings.
+
+**Blocked runners.** A runner that cannot start is reported with its reason and the other still runs; the exit code is
+1. Martian's runner needs macOS (RAM disk), the Martian cache (`martian/README.md`, "Bootstrap the cache") and
+`zsh`. The demo shop needs its `scenarios` branch (`git fetch origin scenarios`) and `bun`.
 
 ## Files
 
