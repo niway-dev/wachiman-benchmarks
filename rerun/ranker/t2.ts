@@ -4,8 +4,9 @@
  * the cache, and has Sonnet re-label a seeded 10% sample so the report can say how far the two readers agree.
  *
  * Labels live in `labels.jsonl` (one row per finding key and model), so a second run on the same pull requests makes
- * no model call. Nothing here ranks or decides eligibility; the tag's code is used only for `seededSample`.
+ * no model call. Nothing here ranks or decides eligibility; the engine tag is checked and recorded, nothing more.
  */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { hashFiles } from "../lib/output";
 import { type Engine, ExitError, type Plan, type TierContext, type TierResult } from "../lib/types";
@@ -19,11 +20,12 @@ import { readCode, readWindow, type Window } from "./t2-read";
 export const SAMPLE_SHARE = 0.1;
 export const DEFAULT_SEED = 1;
 /**
- * USD per `claude -p` call of one batch, used to plan and to decide whether the next batch can start. Measured on
- * 2026-12-05 from the first real run (see rerun/ranker/runs/*-t2); once a run has made a call of that model it uses its
- * own average instead.
+ * USD per `claude -p` call of one batch of 10 findings, used to plan and to decide whether the next batch can start.
+ * Measured on 2026-12-05 on the real run (`total_cost_usd` of each call): 24 Haiku calls and 3 Sonnet calls cost
+ * $0.2545, and 1 Haiku call and 2 Sonnet calls cost $0.1337, so Sonnet is about $0.06 a call and Haiku under $0.01.
+ * The constants are those figures rounded up. Once a run has made a call of a model it uses that run's average instead.
  */
-export const ESTIMATE_USD: Record<Model, number> = { haiku: 0.03, sonnet: 0.1 };
+export const ESTIMATE_USD: Record<Model, number> = { haiku: 0.01, sonnet: 0.07 };
 
 interface Collected {
   window: Window;
@@ -66,13 +68,22 @@ interface Todo {
   sample: T2Finding[];
 }
 
-async function todoOf(ctx: TierContext, c: Collected, engine: Engine): Promise<Todo> {
-  const { seededSample } = (await import(join(engine.dir, "scripts/ranker-agreement.ts"))) as {
-    seededSample<T>(items: T[], n: number, seed: number): T[];
-  };
+/**
+ * The seeded sample the second reader covers: the findings whose `sha256(seed|key)` ranks lowest, `SAMPLE_SHARE` of them
+ * (rounded up). Each finding's rank depends only on the seed and its key, so a pull request that joins the window
+ * displaces at most as many sampled findings as it adds, and the rest keep the Sonnet label they already have. The
+ * engine's `seededSample` shuffles the whole list, so one new finding would change most of the sample and every new
+ * pull request would pay for a fresh Sonnet pass.
+ */
+export function sampleOf(distinct: T2Finding[], seed: number): T2Finding[] {
+  const rank = (f: T2Finding) => createHash("sha256").update(`${seed}|${f.key}`).digest("hex");
+  const ranked = distinct.map((f) => ({ f, r: rank(f) })).sort((a, b) => (a.r < b.r ? -1 : a.r > b.r ? 1 : 0));
+  return ranked.slice(0, Math.ceil(distinct.length * SAMPLE_SHARE)).map((x) => x.f).sort(byPrKey);
+}
+
+function todoOf(ctx: TierContext, c: Collected): Todo {
   const have = new Set(readLabels(labelsPath(ctx)).map((r) => cacheId(r.key, r.model)));
-  const size = Math.ceil(c.distinct.length * SAMPLE_SHARE);
-  const sample = seededSample(c.distinct, size, ctx.flags.seed ?? DEFAULT_SEED).sort(byPrKey);
+  const sample = sampleOf(c.distinct, ctx.flags.seed ?? DEFAULT_SEED);
   return {
     haiku: c.distinct.filter((f) => !have.has(cacheId(f.key, "haiku"))),
     sonnet: sample.filter((f) => !have.has(cacheId(f.key, "sonnet"))),
@@ -84,7 +95,7 @@ const batchesOf = <T>(items: T[]): T[][] => Array.from({ length: Math.ceil(items
 
 export async function plan(ctx: TierContext, engine: () => Promise<Engine>): Promise<Plan> {
   const c = await collect(ctx);
-  const todo = await todoOf(ctx, c, await engine());
+  const todo = todoOf(ctx, c);
   const haiku = batchesOf(todo.haiku).length;
   const sonnet = batchesOf(todo.sonnet).length;
   const usd = haiku * ESTIMATE_USD.haiku + sonnet * ESTIMATE_USD.sonnet;
@@ -269,7 +280,7 @@ function report(engine: Engine, f: Figures): string {
 export async function run(ctx: TierContext, engine: Engine): Promise<TierResult> {
   const c = await collect(ctx);
   const spend: Spend = { usd: 0, calls: { haiku: 0, sonnet: 0 }, usdBy: { haiku: 0, sonnet: 0 } };
-  const first = await todoOf(ctx, c, engine);
+  const first = todoOf(ctx, c);
   const say = ctx.deps.err ?? ((l: string) => console.error(l));
   if (first.haiku.length === 0 && first.sonnet.length === 0) say("all labels are in the cache: 0 model calls");
   await labelBatches(ctx, "haiku", first.haiku, spend);

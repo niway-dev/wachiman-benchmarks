@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { main } from "../run";
 import type { Deps } from "../lib/types";
 import { type LabelRow, type Model, parseAnswer } from "./t2-labels";
-import { ESTIMATE_USD } from "./t2";
+import { ESTIMATE_USD, sampleOf } from "./t2";
+import type { T2Finding } from "./t2-parse";
 
 const FIXTURES = join(import.meta.dir, "fixtures");
 const TAG = "v1.25.0";
@@ -15,17 +16,11 @@ let tmp: string;
 let engineDir: string;
 beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), "rerun-t2-"));
-  // A fixture engine: only what tier 2 reads from a tag (the ranker folder as the tag check, and `seededSample`).
+  // A fixture engine: tier 2 needs only the tag check, which looks for the ranker's rule file.
   engineDir = join(tmp, "engine");
   mkdirSync(join(engineDir, "src/ranker"), { recursive: true });
   mkdirSync(join(engineDir, "scripts"), { recursive: true });
   writeFileSync(join(engineDir, "src/ranker/rule.ts"), "export const MINOR_THRESHOLD = 5.1;\n");
-  writeFileSync(
-    join(engineDir, "scripts/ranker-agreement.ts"),
-    "export function seededSample<T>(items: T[], n: number, seed: number): T[] {\n" +
-      "  const pool = items.map((x, i) => ({ x, r: Math.sin((i + 1) * (seed + 12.9898)) }));\n" +
-      "  return pool.sort((a, b) => a.r - b.r).slice(0, n).map((p) => p.x);\n}\n",
-  );
 });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -220,5 +215,25 @@ describe("parseAnswer", () => {
     expect([...m.entries()]).toEqual([[1, { label: "style", reason: "a b" }], [4, { label: "unsure", reason: "" }]]);
     expect(parseAnswer("no json").size).toBe(0);
     expect(parseAnswer("[not json]").size).toBe(0);
+  });
+});
+
+describe("the Sonnet sample", () => {
+  const finding = (i: number): T2Finding => ({ pr: 1 + (i % 7), reviewId: 1, commit: "c", section: "main", path: "a.ts", line: i, title: `t${i}`, body: "", key: `key-${i}` });
+  const pool = Array.from({ length: 100 }, (_, i) => finding(i));
+
+  test("is 10% rounded up, the same for the same seed, and different for another seed", () => {
+    const a = sampleOf(pool, 1);
+    expect(a).toHaveLength(10);
+    expect(sampleOf(pool, 1).map((f) => f.key)).toEqual(a.map((f) => f.key));
+    expect(sampleOf(pool, 2).map((f) => f.key)).not.toEqual(a.map((f) => f.key));
+    expect(sampleOf(pool.slice(0, 11), 1)).toHaveLength(2);
+    expect(sampleOf([], 1)).toEqual([]);
+  });
+
+  test("a finding joining the window displaces at most one sampled finding, so cached Sonnet labels stay valid", () => {
+    const before = new Set(sampleOf(pool, 1).map((f) => f.key));
+    const after = new Set(sampleOf([...pool, finding(100)], 1).map((f) => f.key));
+    expect([...before].filter((k) => !after.has(k)).length).toBeLessThanOrEqual(1);
   });
 });

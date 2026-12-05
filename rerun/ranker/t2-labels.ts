@@ -7,7 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ExitError } from "../lib/types";
-import { LABELS, type Label } from "./t2-prompt";
+import { LABELS, type Label, SYSTEM_PROMPT } from "./t2-prompt";
 
 export const REPO = "niway-dev/wachiman";
 export type Model = "haiku" | "sonnet";
@@ -72,10 +72,19 @@ export function parseAnswer(text: string): Map<number, { label: Label; reason: s
   return out;
 }
 
-/** `claude -p` with no tools, one prompt on stdin, the answer and its cost from `--output-format json`. */
+/**
+ * `claude -p` with no tools, one prompt on stdin, the answer and its cost from `--output-format json`.
+ *
+ * `--setting-sources ""` and `--strict-mcp-config` keep the user's CLAUDE.md files, plugins, skills and MCP servers out
+ * of the call: measured on 2026-12-05 they added about 105k cache-write tokens (about $0.10 on Haiku) to every call,
+ * against under 1k tokens without them. `--system-prompt` replaces Claude Code's own.
+ */
 export const claudeCaller: ModelCaller = async (model, prompt) => {
   const proc = Bun.spawn(
-    ["claude", "-p", "--model", model, "--output-format", "json", "--tools", "", "--no-session-persistence", "--disable-slash-commands"],
+    [
+      "claude", "-p", "--model", model, "--output-format", "json", "--tools", "", "--no-session-persistence", "--disable-slash-commands",
+      "--setting-sources", "", "--strict-mcp-config", "--system-prompt", SYSTEM_PROMPT,
+    ],
     { stdin: new Blob([prompt]), stdout: "pipe", stderr: "pipe" },
   );
   const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);

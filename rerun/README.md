@@ -5,6 +5,7 @@ criteria are in [DESIGN.md](DESIGN.md).
 
 ```
 bun rerun/run.ts <suite> --tier N --version vX.Y.Z [--dry-run] [--cap-usd N] [--rescore] [--wachiman <path>]
+  [--prs N | --pr-list a,b] [--fixtures <dir>] [--seed N]
 ```
 
 Suites today: `ranker` ([what each tier measures](ranker/README.md)).
@@ -32,6 +33,9 @@ A tier that is not built yet prints "not built yet" and exits 2.
 | `--rescore` | Tier 1 of `ranker`: re-score with Jev when the tag's prompt or model changed. Needs `TYPESAFE_API_KEY`, `--cap-usd` and `--states <file>`. |
 | `--wachiman <path>` | Local clone of `niway-dev/wachiman`. Else `WACHIMAN_REPO`, else the `wachiman` folder next to this repository's checkout. |
 | `--states <file>` | A local JSON file of findings with their text, for `--rescore`. Never commit it. |
+| `--prs N`, `--pr-list a,b` | Tier 2 of `ranker`: the latest N pull requests with a Wachiman review (default 20), or exactly these. |
+| `--fixtures <dir>` | Tier 2 of `ranker`: read `<dir>/pr-<n>/` instead of GitHub. |
+| `--seed N` | Tier 2 of `ranker`: seed of the sample Sonnet re-labels (default 1). |
 | `--out <dir>` | Replaces `rerun/<suite>` as the root of `runs/` and `history.md`. For tests. |
 
 ## The engine at a tag
@@ -64,7 +68,8 @@ A run writes, under `rerun/<suite>/`:
 ## Data rules
 
 Committed data holds ids, labels and scores for any repository other than `niway-dev/wachiman`, never finding text
-or code (`data.test.ts` scans for it). Rows of `niway-dev/wachiman` may also carry a path and a line. Anything with
+or code (`data.test.ts` scans for it). Rows of `niway-dev/wachiman` may also carry a path and a line. Tier 2 reads only
+`niway-dev/wachiman`: every row of `labels.jsonl` must name it, and the fixtures may link to no other repository. Anything with
 text stays outside the repository.
 
 ## Adding a suite

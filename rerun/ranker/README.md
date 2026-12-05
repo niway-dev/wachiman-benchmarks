@@ -6,7 +6,7 @@ tag. Command: `bun rerun/run.ts ranker --tier N --version vX.Y.Z`. Contract, fla
 | Tier | What it measures | Cost |
 | --- | --- | --- |
 | 1 | Replays frozen, labelled and already scored findings through the tag's rule | $0, a few seconds. No network once the engine is installed; the first run of a tag extracts it and runs `bun install`, which may download dependencies |
-| 2 | Coming in the next layers: our own production reviews, labelled by a model | a few dollars |
+| 2 | Our own production reviews of `niway-dev/wachiman`, labelled by Haiku and re-read by Sonnet on a sample | well under $1 for 20 pull requests, needs `--cap-usd` |
 | 3 | Coming in the next layers: full reviews on the demo shop and Martian held-out runs | $10 or more, capped |
 
 ## Tier 1
@@ -61,8 +61,53 @@ The Jev cache is shared between runs; each save merges what is on disk, but run 
 - The `source` paths in `data/sets.json` for the three Martian and agent-orchestrator sets are relative to the root of
   this repository.
 
+## Tier 2
+
+```
+bun rerun/run.ts ranker --tier 2 --version vX.Y.Z [--prs N | --pr-list a,b] [--seed N] [--fixtures <dir>] --cap-usd N
+```
+
+Reads the Wachiman reviews on the latest N pull requests (default 20) of `niway-dev/wachiman` through `gh api`
+(`scripts/pair.ts` and `scripts/gh.ts`), and records per review its commit, its engine version (the workflow run's
+tag; the review's own state marker, shown as `1.24.0 (state)`, when the run was not a tag; else `unknown`) and whether
+it has a "Probably minor" section. Only that repository is read; there is no flag for another one. Every finding is
+placed in `main` (inline comments and body-only findings) or `minor` (the rows of the `<details>` block). Reviews that
+only say "No new changes to review" carry no findings and are skipped.
+
+Labelling, by `claude -p` with no tools and none of the user's settings (`--setting-sources ""`; without it each call
+carried about 105k tokens of unrelated context):
+
+- Haiku labels every finding not in `labels.jsonl`, 10 per call, with the finding and the 61 lines of code around it at
+  the review's commit (the prompt says so when the file cannot be read). Labels: real-bug, real-minor, style, false,
+  unsure, each with a one-line reason. The reader is not told which section the reviewer chose.
+- Sonnet re-labels a seeded 10% sample: the findings whose `sha256(seed|key)` ranks lowest. The rank depends only on
+  the seed and the finding, so a new pull request in the window does not reshuffle the sample and cost a new Sonnet
+  pass (the engine's `seededSample` shuffles the whole list and would).
+- The prompt is in `t2-prompt.ts`. Change a word there and you change what a label means: bump `PROMPT_VERSION`.
+
+`labels.jsonl` holds one row per finding key and model (`repo`, `pr`, `path`, `line`, `key`, `model`, `label`,
+`reason`, `section`), sorted by pr, key, model. The key is the sha256 of `[path, line, title, body]`. Rows are never
+rewritten, so a second run on the same pull requests makes 0 model calls. Haiku labels of the same finding can differ
+between runs; the cache keeps the first one, and the Sonnet disagreement rate shows how far to trust them.
+
+Cost: `--dry-run` reads the pull requests with read-only `gh` GETs (it needs the findings to know what is uncached), then
+prints the planned Haiku and Sonnet calls and the estimated cost (`ESTIMATE_USD` in `t2.ts`: measured on the real run,
+about $0.06 per Sonnet call and under $0.01 per Haiku call), and calls no model and writes nothing. A run with planned
+calls refuses without `--cap-usd` (exit 2). It stops before a batch that could pass the cap, keeps every batch it
+labelled, and exits 1 with "stopped at the cap".
+
+The report gives, per section, the count of each label (Haiku), the real bugs hidden under "Probably minor" by pull
+request and `path:line`, the Sonnet disagreement rate on the sample, the engine versions seen, and the reviews with and
+without the section.
+
+`--fixtures <dir>` reads `<dir>/pr-<n>/` instead of GitHub (the files `scripts/pair.ts --fixtures` reads), and code
+from `<dir>/code/<sha>/<path>` when present. `fixtures/` holds PR 388 (two reviews with the section: 3 and 2 items) and
+PR 380 (no section), saved from the GitHub API; the workflow runs are cut to `id`, `name`, `conclusion`, `created_at`
+and `referenced_workflows`. The tests run on them with a fake model and never call `claude` or the network.
+
 ## Files
 
 - `history.md`: one row per run, newest first.
 - `runs/<date>-<tag>-t<N>/`: `report.md` and `results.json` of each run.
 - `data/`: the frozen sets and `sets.json` (their score provenance).
+- `labels.jsonl`: the tier 2 label cache. `fixtures/`: raw API JSON of two pull requests of `niway-dev/wachiman`.

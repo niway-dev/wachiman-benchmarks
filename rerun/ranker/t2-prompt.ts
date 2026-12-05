@@ -13,6 +13,9 @@ export const BATCH_SIZE = 10;
 /** Cut per finding so a long inline comment cannot dominate a batch. */
 export const MAX_BODY_CHARS = 1_500;
 
+/** Replaces Claude Code's own system prompt, which would add thousands of tokens to every call. */
+export const SYSTEM_PROMPT = "You label code review findings. Follow the instructions in the message and answer with the JSON array only.";
+
 export const INSTRUCTIONS = `You label code review findings written by an automated reviewer on a pull request.
 For each finding decide what it is worth to the author of the change.
 
