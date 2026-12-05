@@ -69,16 +69,16 @@ describe("arguments", () => {
   });
 });
 
-describe("tiers not built yet", () => {
-  test.each([3])("ranker tier %i says so and exits 2", async (tier) => {
+describe("tiers", () => {
+  test.each([4])("ranker tier %i is not a tier and exits 2", async (tier) => {
     const r = await run(["ranker", "--tier", String(tier), "--version", "v1.25.0"]);
     expect(r).toMatchObject({ code: 2, out: [] });
-    expect(r.err.join("\n")).toContain(`ranker tier ${tier} is not built yet`);
+    expect(r.err.join("\n")).toContain("--tier must be 1, 2 or 3");
   });
 
-  test("suites register in one place and ranker has tiers 1 and 2", () => {
+  test("suites register in one place and ranker has tiers 1, 2 and 3", () => {
     expect(Object.keys(SUITES)).toEqual(["ranker"]);
-    expect(Object.keys(SUITES.ranker!.tiers)).toEqual(["1", "2"]);
+    expect(Object.keys(SUITES.ranker!.tiers)).toEqual(["1", "2", "3"]);
   });
 });
 

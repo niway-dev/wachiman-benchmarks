@@ -31,15 +31,20 @@ const git = (cwd: string, args: string[]) => {
   return { ok: p.exitCode === 0, out: p.stdout.toString().trim(), err: p.stderr.toString().trim() };
 };
 
+/** A sibling repository of this one (`wachiman`, `wachiman-demo-shop`), seen from the main checkout or any worktree. */
+export function siblingDir(benchmarksRoot: string, name: string): string {
+  // The common git dir is `<main checkout>/.git` from the main checkout and from any of its worktrees, so its
+  // grandparent is the folder that holds the sibling. A worktree's own parent is not.
+  const common = git(benchmarksRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const base = common.ok ? dirname(dirname(common.out)) : dirname(benchmarksRoot);
+  return join(base, name);
+}
+
 /** Flag, then `WACHIMAN_REPO`, then the `wachiman` sibling of the repository that holds the benchmarks. */
 export function cloneDir(o: Pick<EngineOptions, "wachiman" | "env" | "benchmarksRoot">): string {
   if (o.wachiman) return o.wachiman;
   if (o.env.WACHIMAN_REPO) return o.env.WACHIMAN_REPO;
-  // The common git dir is `<main checkout>/.git` from the main checkout and from any of its worktrees, so its
-  // grandparent is the folder that holds the sibling. A worktree's own parent is not.
-  const common = git(o.benchmarksRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  const base = common.ok ? dirname(dirname(common.out)) : dirname(o.benchmarksRoot);
-  return join(base, "wachiman");
+  return siblingDir(o.benchmarksRoot, "wachiman");
 }
 
 export interface Located {

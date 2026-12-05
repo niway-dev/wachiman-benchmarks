@@ -21,7 +21,7 @@ const IMPORTANCE_THRESHOLDS = [0.5, 1.0, 1.5, 2.0, 2.5];
 const REAL_LABELS = ["real-bug", "real-minor", "style", "false", "unsure"] as const;
 const REAL_SET = "wachiman-real";
 
-interface Row {
+export interface Row {
   run: string;
   pr: string;
   id: string | number;
@@ -65,7 +65,7 @@ interface Stats {
 }
 
 /** The engine modules a replay needs, loaded by absolute path from the extract. */
-interface Modules {
+export interface Modules {
   replay: {
     parseJsonl(text: string): Row[];
     movedRows(rows: Row[], threshold: number): Set<Row>;
@@ -96,7 +96,7 @@ interface Cache {
 
 const load = <T>(dir: string, file: string): Promise<T> => import(join(dir, file)) as Promise<T>;
 
-async function modules(dir: string): Promise<Modules> {
+export async function modules(dir: string): Promise<Modules> {
   const [replay, rule, eligible, prompt] = await Promise.all([
     load<Modules["replay"]>(dir, "scripts/ranker-replay.ts"),
     load<Modules["rule"]>(dir, "src/ranker/rule.ts"),
@@ -108,7 +108,7 @@ async function modules(dir: string): Promise<Modules> {
 
 const readSets = (): SetsFile => JSON.parse(readFileSync(join(DATA_DIR, "sets.json"), "utf8")) as SetsFile;
 
-const fmt = (t: number) => (Number.isInteger(t) ? t.toFixed(1) : String(t));
+export const fmt = (t: number) => (Number.isInteger(t) ? t.toFixed(1) : String(t));
 const rowKey = (run: string, pr: string, id: string | number) => JSON.stringify([run, pr, String(id)]);
 
 // ---- re-scoring (--rescore) ----
@@ -279,7 +279,7 @@ export interface RuleFigures extends Stats {
   byLabel?: Record<string, { total: number; eligible: number; moved: number }>;
 }
 
-interface SetFigures {
+export interface SetFigures {
   name: string;
   /** False when a re-score scored none of the set's rows: its figures are not results. */
   rescored: boolean;
@@ -289,7 +289,7 @@ interface SetFigures {
   rules: Record<string, RuleFigures>;
 }
 
-const RULES = (shipped: number) => [
+export const RULES = (shipped: number) => [
   { id: "shipped", label: `shipped s<${fmt(shipped)}`, kind: "s" as const, t: shipped },
   // A candidate equal to the shipped threshold would repeat the shipped row, so it is dropped from the candidates.
   ...S_CANDIDATES.filter((t) => t !== shipped).map((t) => ({ id: `s<${fmt(t)}`, label: `s<${fmt(t)}`, kind: "s" as const, t })),
@@ -354,7 +354,7 @@ export function replaySet(m: Modules, name: string, rows: Row[], rescored = true
 
 /** A set with no High or Critical golden has no HC figure to report: 0 would read as a result. */
 const hcCell = (s: SetFigures, r: RuleFigures) => (s.hcGoldens === 0 ? "n/a" : String(r.hcHidden));
-const triple = (s: SetFigures, r: RuleFigures) => (s.rescored ? `${r.moved}/${r.goldensHidden}/${hcCell(s, r)}` : "n/a (not rescored)");
+export const triple = (s: SetFigures, r: RuleFigures) => (s.rescored ? `${r.moved}/${r.goldensHidden}/${hcCell(s, r)}` : "n/a (not rescored)");
 const labelsOf = (r: RuleFigures) =>
   REAL_LABELS.map((l) => {
     const b = r.byLabel![l]!;
