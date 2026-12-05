@@ -226,12 +226,14 @@ async function runDemoShop(ctx: TierContext, engine: Engine, ids: string[], shim
       continue;
     }
     const budget = Math.min(DEMO_SHOP_BUDGET_USD, cap - spent.usd);
+    const file = join(demoShopLabelDir(ctx, label), `${id}.json`);
+    // This label dir belongs to this run: a result already in it is from an earlier attempt and proves nothing.
+    rmSync(file, { force: true });
     const res = await spawn(["bun", "scripts/report.ts", "run", "--label", label, "--wachiman", shim, id], {
       cwd: dir,
       env: { ...env, WACHIMAN_BUDGET_USD: String(budget) },
     });
-    const file = join(demoShopLabelDir(ctx, label), `${id}.json`);
-    if (!existsSync(file)) {
+    if (res.code !== 0 || !existsSync(file)) {
       ctx.deps.err?.(`demo-shop ${id}: report.ts exited ${res.code} and left no result`);
       runs.push({ id, status: "failed" });
       continue;
@@ -327,6 +329,10 @@ async function runMartian(ctx: TierContext, engine: Engine, shimDir: string, env
   const spawn = ctx.deps.spawn ?? spawnProcess;
   const dir = martianDir(ctx);
   if (spent.usd + MARTIAN_RUN_USD > cap) return { report: { status: "capped", estimateUsd: MARTIAN_RUN_USD }, rows: [] };
+  const run = join(dir, "runs", label);
+  const metricsFile = join(run, "metrics.json");
+  // Same as the demo shop: a metrics.json already in this label's dir is from an earlier attempt.
+  rmSync(metricsFile, { force: true });
   const res = await spawn(["zsh", join(dir, "scripts/run-weekly.sh"), label, MARTIAN_MODEL, MARTIAN_EFFORT], {
     cwd: dir,
     env: {
@@ -338,17 +344,31 @@ async function runMartian(ctx: TierContext, engine: Engine, shimDir: string, env
       EXTRA_ENV: `WACHIMAN_MODEL=${MARTIAN_MODEL} WACHIMAN_EFFORT=${MARTIAN_EFFORT} WACHIMAN_BUDGET_USD=${MARTIAN_REVIEW_BUDGET_USD}`,
     },
   });
-  const run = join(dir, "runs", label);
   const where = `martian/runs/${label}/`;
-  const metricsFile = join(run, "metrics.json");
-  if (!existsSync(metricsFile)) {
+  if (res.code !== 0 || !existsSync(metricsFile)) {
     ctx.deps.err?.(`martian: run-weekly.sh exited ${res.code} and left no metrics.json`);
     return { report: { status: "failed", label, where, exitCode: res.code }, rows: [] };
   }
-  const metrics = readJson<{ product_cost: { total_usd: number }; judge_cost: { usd: number } }>(metricsFile);
-  const cost = metrics.product_cost.total_usd + metrics.judge_cost.usd;
+  let cost = 0;
+  try {
+    const metrics = readJson<{ product_cost: { total_usd: number }; judge_cost: { usd: number } }>(metricsFile);
+    cost = metrics.product_cost.total_usd + metrics.judge_cost.usd;
+    if (!Number.isFinite(cost)) throw new Error("metrics.json has no usable costs");
+  } catch (e) {
+    ctx.deps.err?.(`martian: unreadable metrics.json: ${(e as Error).message}`);
+    return { report: { status: "failed", label, where, exitCode: res.code, error: `unreadable metrics.json: ${(e as Error).message}` }, rows: [] };
+  }
   spent.usd += cost;
+  try {
+    return martianResults(dir, run, label, where, cost);
+  } catch (e) {
+    ctx.deps.err?.(`martian: unreadable output: ${(e as Error).message}`);
+    return { report: { status: "failed", label, where, exitCode: res.code, costUsd: cost, error: `unreadable output: ${(e as Error).message}` }, rows: [] };
+  }
+}
 
+/** Reads what the paid run left. Throws on a missing or malformed file; the caller keeps the spend and fails the source. */
+function martianResults(dir: string, run: string, label: string, where: string, cost: number): { report: SourceReport; rows: Row[] } {
   const worklist = readFileSync(join(dir, "worklist.tsv"), "utf8").split("\n").slice(1).filter(Boolean).map((l) => l.split("\t"));
   const evaluations = readJson<Record<string, { wachiman?: Evaluation }>>(join(run, "data/evaluations/wachiman.json"));
   const rows: Row[] = [];

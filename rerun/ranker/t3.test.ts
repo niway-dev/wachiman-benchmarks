@@ -303,6 +303,60 @@ describe("running the two runners", () => {
     expect(runs.map((x: any) => x.status)).toEqual(["failed", "ran", "ran"]);
   });
 
+  test("a non-zero exit is failed even when a stale result from an earlier run is on disk", async () => {
+    const h = harness({ failScenario: "s-001" });
+    write(join(dataDir, "demo-shop", `rerun-${TAG}-2026-12-05-jev`, "s-001.json"), JSON.stringify({ findings: [], execution: { costUsdEstimate: 7 } }));
+    const r = await run(h, ["--only", "demo-shop", "--cap-usd", "100"], "stale");
+    const runs = r.results.figures.sources["demo-shop"].runs;
+    expect(runs.map((x: any) => x.status)).toEqual(["failed", "ran", "ran"]);
+    expect(r.results.figures.spentUsd).toBeCloseTo(0.6, 6);
+  });
+
+  test("a stale martian metrics.json does not count when the run exits non-zero", async () => {
+    const h = harness();
+    const inner = h.deps.spawn!;
+    h.deps.spawn = async (cmd, opts) => {
+      if (!cmd[1]?.endsWith("run-weekly.sh")) return inner(cmd, opts);
+      return { code: 1, stdout: "", stderr: "boom" };
+    };
+    write(join(martianDir, "runs", `2026-12-05-${TAG}-sonnet-5-5-high-jev`, "metrics.json"), JSON.stringify({ product_cost: { total_usd: 9 }, judge_cost: { usd: 9 } }));
+    const r = await run(h, ["--only", "martian", "--cap-usd", "100"], "stalemartian");
+    expect(r.code).toBe(1);
+    expect(r.results.figures.sources.martian.status).toBe("failed");
+    expect(r.results.figures.spentUsd).toBe(0);
+  });
+
+  test("malformed martian metrics fail the source, and the tier still writes its report", async () => {
+    const h = harness();
+    const inner = h.deps.spawn!;
+    h.deps.spawn = async (cmd, opts) => {
+      const res = await inner(cmd, opts);
+      if (cmd[1]?.endsWith("run-weekly.sh")) write(join(martianDir, "runs", cmd[2]!, "metrics.json"), "{ not json");
+      return res;
+    };
+    const r = await run(h, ["--only", "martian", "--cap-usd", "100"], "badmetrics");
+    expect(r.code).toBe(1);
+    expect(r.results.figures.sources.martian.status).toBe("failed");
+    expect(r.results.figures.sources.martian.error).toBeString();
+    expect(r.report).toContain("failed");
+  });
+
+  test("malformed martian evaluations fail the source but keep the known spend", async () => {
+    const h = harness({ martianCost: 40 });
+    const inner = h.deps.spawn!;
+    h.deps.spawn = async (cmd, opts) => {
+      const res = await inner(cmd, opts);
+      if (cmd[1]?.endsWith("run-weekly.sh")) write(join(martianDir, "runs", cmd[2]!, "data/evaluations/wachiman.json"), "[[");
+      return res;
+    };
+    const r = await run(h, ["--only", "martian", "--cap-usd", "100"], "badeval");
+    expect(r.code).toBe(1);
+    expect(r.results.figures.sources.martian.status).toBe("failed");
+    expect(r.results.figures.sources.martian.error).toBeString();
+    expect(r.results.figures.sources.martian.costUsd).toBeCloseTo(40, 6);
+    expect(r.results.figures.spentUsd).toBeCloseTo(40, 6);
+  });
+
   test("the martian run is skipped when its estimate would pass the cap", async () => {
     const h = harness();
     const r = await run(h, ["--only", "martian", "--cap-usd", "10"], "martiancap");
