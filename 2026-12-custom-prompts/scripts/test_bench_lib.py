@@ -66,6 +66,15 @@ class Plan(unittest.TestCase):
         self.assertAlmostEqual(total, 0.10 + 0.80 + 0.40)
 
 
+class JudgeEstimate(unittest.TestCase):
+    def test_items_per_run_from_baseline(self):
+        key = {"1": {"set": "hard", "arm": "A", "case": "h", "repeat": "r1"}, "2": {"set": "hard", "arm": "A", "case": "h", "repeat": "r1"},
+               "3": {"set": "hard", "arm": "A", "case": "h", "repeat": "r2"}, "4": {"set": "demo-shop", "arm": "A", "case": "s-001", "repeat": "r1"}}
+        items, usd = L.estimate_judge(L.plan_runs(["h", "s-001"], ["A"], 1), key, per_item=0.1)
+        self.assertAlmostEqual(items, 1.5 + 1.0)
+        self.assertAlmostEqual(usd, 0.25)
+
+
 class Judge(unittest.TestCase):
     def test_parse_fenced_json(self):
         text = 'Here you go\n```json\n[{"item_id":"n-0001","verdict":"real","severity_judged":"low","cluster":"a-b","matches_known":"-","reason":"x"}]\n```'

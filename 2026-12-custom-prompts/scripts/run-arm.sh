@@ -6,11 +6,24 @@
 # E0|E1|E2|E3 = the worktree engine (WACHIMAN_ENGINE_DIR, bin/wachiman, the launcher the installed command uses)
 #   on the A repo, patrol, no focus file: E0 WACHIMAN_EXPERIMENT unset, E1 targeted-reads, E2 targeted-reads,lean-instructions, E3 lean-instructions.
 # With a repeat tag, files and the costs.tsv arm are <arm>.<repeat>.
+# Environment (all optional unless noted):
+#   RUNS_DIR                  where outputs and costs.tsv go (default: <this folder>/runs, the baseline)
+#   WACHIMAN_CMD              command that starts the engine for A to D-dev (default: wachiman); may hold several words,
+#                             e.g. "/path/to/wachiman/bin/wachiman"
+#   WACHIMAN_ENGINE_DIR       engine checkout for E0 to E3 (required for those arms)
+#   BENCH_TMPDIR              TMPDIR for the engine (default: $HOME/.cache/wachiman-bench-tmp; /tmp has a user quota)
+#   BENCH_PROFILE             Wachiman profile with the own key (default: personal)
+#   BENCH_CLAUDE_CONFIG_DIR   Claude Code config dir with the own key, for the C arms (default: $HOME/.claude-personal)
 set -uo pipefail
 case_id=$1; arm=$2; work=$3; rep=${4:-}
 tag=$arm${rep:+.$rep}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-OUT=$HERE/runs/$case_id; mkdir -p "$OUT"
+RUNS_DIR=${RUNS_DIR:-$HERE/runs}
+OUT=$RUNS_DIR/$case_id; mkdir -p "$OUT"
+read -r -a WM <<< "${WACHIMAN_CMD:-wachiman}"
+PROFILE=${BENCH_PROFILE:-personal}
+mkdir -p "${BENCH_TMPDIR:=$HOME/.cache/wachiman-bench-tmp}"
+export TMPDIR=$BENCH_TMPDIR
 unset ANTHROPIC_API_KEY
 MODEL=claude-sonnet-5-5; EFFORT=high      # Wachiman's defaults (configuration.md); demo-shop .wachiman.yml sets neither
 start=$(date +%s)
@@ -21,20 +34,19 @@ case $arm in
     [ "$arm" = D-dev ] && { repo=B-dev; extra=(--mode detective); }
     d=$work/$case_id/$repo
     base=$(cat "$work/$case_id/base-$repo.sha")
-    env -u ANTHROPIC_API_KEY wachiman local --repo-dir "$d" --base "$base" --profile personal ${extra[@]+"${extra[@]}"} \
+    env -u ANTHROPIC_API_KEY "${WM[@]}" local --repo-dir "$d" --base "$base" --profile "$PROFILE" ${extra[@]+"${extra[@]}"} \
       --format json --output "$OUT/$tag.json" 2> "$OUT/$tag.stderr.log"
     rc=$?
     secs=$(( $(date +%s) - start ))
     cost=$(jq -r '.execution.costUsdEstimate // empty' "$OUT/$tag.json" 2>/dev/null)
     ;;
   E0|E1|E2|E3)
-    ENGINE_DIR=${WACHIMAN_ENGINE_DIR:-/home/cristian/Documents/Workspace/Personal/wachiman-workspace/wachiman/.claude/worktrees/lean-patrol}
+    ENGINE_DIR=${WACHIMAN_ENGINE_DIR:?set WACHIMAN_ENGINE_DIR to the engine checkout for E0 to E3}
     case $arm in E0) exp="" ;; E1) exp=targeted-reads ;; E2) exp=targeted-reads,lean-instructions ;; E3) exp=lean-instructions ;; esac
     d=$work/$case_id/A
     base=$(cat "$work/$case_id/base-A.sha")
     echo "engine $("$ENGINE_DIR/bin/wachiman" --version) commit $(git -C "$ENGINE_DIR" rev-parse --short HEAD) experiment='${exp}'" > "$OUT/$tag.stderr.log"
-    mkdir -p "${BENCH_TMPDIR:=$HOME/.cache/wachiman-bench-tmp}"   # /tmp has a user quota; the engine snapshots the base under TMPDIR
-    env -u ANTHROPIC_API_KEY -u WACHIMAN_EXPERIMENT TMPDIR="$BENCH_TMPDIR" ${exp:+WACHIMAN_EXPERIMENT=$exp} "$ENGINE_DIR/bin/wachiman" local --repo-dir "$d" --base "$base" --profile personal \
+    env -u ANTHROPIC_API_KEY -u WACHIMAN_EXPERIMENT ${exp:+WACHIMAN_EXPERIMENT=$exp} "$ENGINE_DIR/bin/wachiman" local --repo-dir "$d" --base "$base" --profile "$PROFILE" \
       --format json --output "$OUT/$tag.json" 2>> "$OUT/$tag.stderr.log"
     rc=$?
     secs=$(( $(date +%s) - start ))
@@ -46,7 +58,7 @@ case $arm in
     case $arm in C-dev*) pf=$HERE/prompts/dev.md ;; *) pf=$HERE/prompts/standards.md ;; esac
     iso=(); isoenv=(); case $arm in *-isolated) isoenv=(ANTHROPIC_DEFAULT_HAIKU_MODEL=$MODEL ANTHROPIC_SMALL_FAST_MODEL=$MODEL); iso=(--restricted --strict-mcp-config --disable-slash-commands --no-session-persistence --settings "$HERE/scripts/c-isolated.settings.json" --tools "Read,Grep,Glob,Bash" --disallowedTools "Read(//proc/**),Grep(//proc/**),Glob(//proc/**)") ;; esac
     prompt="Review the change between $base and HEAD in this repository (run \`git diff $base..HEAD\`). $(cat "$pf") Report each problem as: severity (high/medium/low), file:line, and a short explanation."
-    ( cd "$d" && printf '%s' "$prompt" | env -u ANTHROPIC_API_KEY ${isoenv[@]+"${isoenv[@]}"} CLAUDE_CONFIG_DIR="$HOME/.claude-personal" claude -p --output-format json \
+    ( cd "$d" && printf '%s' "$prompt" | env -u ANTHROPIC_API_KEY ${isoenv[@]+"${isoenv[@]}"} CLAUDE_CONFIG_DIR="${BENCH_CLAUDE_CONFIG_DIR:-$HOME/.claude-personal}" claude -p --output-format json \
         --model "$MODEL" --effort "$EFFORT" --max-budget-usd 3 ${iso[@]+"${iso[@]}"} \
         --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" ) > "$OUT/$tag.json" 2> "$OUT/$tag.stderr.log"
     rc=$?
@@ -55,6 +67,7 @@ case $arm in
     ;;
   *) echo "unknown arm $arm" >&2; exit 2 ;;
 esac
-[ -f "$HERE/runs/costs.tsv" ] && { grep -v -P "^$case_id\t$tag\t" "$HERE/runs/costs.tsv" > "$HERE/runs/costs.tmp"; mv "$HERE/runs/costs.tmp" "$HERE/runs/costs.tsv"; }
-printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$case_id" "$tag" "${cost:-CAPTURE_FAILED}" "$secs" "$MODEL" "rc=$rc" >> "$HERE/runs/costs.tsv"
+COSTS=$RUNS_DIR/costs.tsv
+[ -f "$COSTS" ] && { grep -v -P "^$case_id\t$tag\t" "$COSTS" > "$COSTS.tmp"; mv "$COSTS.tmp" "$COSTS"; }
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$case_id" "$tag" "${cost:-CAPTURE_FAILED}" "$secs" "$MODEL" "rc=$rc" >> "$COSTS"
 echo "$case_id $arm rc=$rc cost=${cost:-CAPTURE_FAILED} ${secs}s"

@@ -95,6 +95,25 @@ def estimate_cost(runs, cost_rows):
     return total, per, missing
 
 
+JUDGE_USD_PER_ITEM = 0.05   # rough first guess; replaced by the measured figure from the smoke run (see README)
+
+
+def estimate_judge(runs, key, per_item=JUDGE_USD_PER_ITEM):
+    """Estimated judge spend: the mean number of baseline findings per run of each (set, arm), times a cost per item.
+    Returns (items, usd)."""
+    n_runs, n_items = collections.defaultdict(set), collections.Counter()
+    for k in key.values():
+        sa = (k["set"] if k["set"] == "hard" else "demo", norm_arm(k["arm"]))
+        n_runs[sa].add((k["case"], k["repeat"]))
+        n_items[sa] += 1
+    items = 0.0
+    for case, arm, _ in runs:
+        sa = (set_of(case), norm_arm(arm))
+        if n_runs[sa]:
+            items += n_items[sa] / len(n_runs[sa])
+    return items, items * per_item
+
+
 def _clean_cell(v):
     return re.sub(r"\s+", " ", str(v if v is not None else "")).strip()
 
