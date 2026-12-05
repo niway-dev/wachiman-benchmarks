@@ -15,7 +15,6 @@ Moved = findings the rule puts in "Probably minor". Hidden = labelled goldens am
 | --- | --- | --- | --- | --- |
 | shipped s<5.1 | 1472 | 732 | 110 | 16 |
 | s<4.1 | 1472 | 541 | 68 | 12 |
-| s<5.1 | 1472 | 732 | 110 | 16 |
 | imp<0.5 | 1472 | 126 | 20 | 2 |
 | imp<1.0 | 1472 | 169 | 32 | 6 |
 | imp<1.5 | 1472 | 510 | 72 | 12 |
@@ -30,7 +29,6 @@ Moved = findings the rule puts in "Probably minor". Hidden = labelled goldens am
 | --- | --- | --- | --- | --- |
 | shipped s<5.1 | 416 | 220 | 28 | 3 |
 | s<4.1 | 416 | 168 | 18 | 3 |
-| s<5.1 | 416 | 220 | 28 | 3 |
 | imp<0.5 | 416 | 54 | 8 | 2 |
 | imp<1.0 | 416 | 63 | 10 | 2 |
 | imp<1.5 | 416 | 154 | 17 | 3 |
@@ -45,7 +43,6 @@ Moved = findings the rule puts in "Probably minor". Hidden = labelled goldens am
 | --- | --- | --- | --- | --- |
 | shipped s<5.1 | 148 | 76 | 2 | n/a |
 | s<4.1 | 148 | 55 | 0 | n/a |
-| s<5.1 | 148 | 76 | 2 | n/a |
 | imp<0.5 | 148 | 19 | 0 | n/a |
 | imp<1.0 | 148 | 20 | 0 | n/a |
 | imp<1.5 | 148 | 56 | 0 | n/a |
@@ -60,7 +57,6 @@ Moved = findings the rule puts in "Probably minor". Hidden = labelled goldens am
 | --- | --- | --- | --- | --- |
 | shipped s<5.1 | 170 | 152 | 0 | n/a |
 | s<4.1 | 170 | 146 | 0 | n/a |
-| s<5.1 | 170 | 152 | 0 | n/a |
 | imp<0.5 | 170 | 125 | 0 | n/a |
 | imp<1.0 | 170 | 131 | 0 | n/a |
 | imp<1.5 | 170 | 146 | 0 | n/a |
@@ -73,7 +69,6 @@ Eligible Consider findings moved, per hand label (moved of eligible):
 | --- | --- | --- | --- | --- | --- |
 | shipped s<5.1 | 0 of 0 | 50 of 65 | 99 of 101 | 2 of 2 | 1 of 2 |
 | s<4.1 | 0 of 0 | 45 of 65 | 98 of 101 | 2 of 2 | 1 of 2 |
-| s<5.1 | 0 of 0 | 50 of 65 | 99 of 101 | 2 of 2 | 1 of 2 |
 | imp<0.5 | 0 of 0 | 26 of 65 | 96 of 101 | 2 of 2 | 1 of 2 |
 | imp<1.0 | 0 of 0 | 32 of 65 | 96 of 101 | 2 of 2 | 1 of 2 |
 | imp<1.5 | 0 of 0 | 45 of 65 | 98 of 101 | 2 of 2 | 1 of 2 |
