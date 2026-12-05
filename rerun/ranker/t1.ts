@@ -117,7 +117,26 @@ function readStates(ctx: TierContext): Exported[] {
   const file = ctx.flags.states;
   if (!file) throw new ExitError(2, "--rescore needs --states <file>: a local JSON array of findings with their text and code");
   if (!existsSync(file)) throw new ExitError(2, `--states ${file}: no such file`);
-  return JSON.parse(readFileSync(file, "utf8")) as Exported[];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, "utf8"));
+  } catch (e) {
+    throw new ExitError(2, `--states ${file}: not valid JSON (${(e as Error).message})`);
+  }
+  if (!Array.isArray(parsed)) throw new ExitError(2, `--states ${file}: expected a JSON array of findings`);
+  const required = ["run", "pr", "id", "severity", "path", "line", "title", "body"];
+  parsed.forEach((f, i) => {
+    const missing = f === null || typeof f !== "object" || Array.isArray(f) ? required : required.filter((k) => !Object.hasOwn(f, k));
+    if (missing.length) throw new ExitError(2, `--states ${file}: entry ${i} is not a finding with ${required.join(", ")} (missing: ${missing.join(", ")})`);
+  });
+  return parsed as Exported[];
+}
+
+/** The arguments a paid re-score needs, checked before the engine is extracted and installed. */
+function checkRescoreArgs(ctx: TierContext): void {
+  if (!ctx.env.TYPESAFE_API_KEY) throw new ExitError(2, "--rescore needs TYPESAFE_API_KEY in the environment");
+  if (ctx.flags.capUsd === undefined) throw new ExitError(2, "--rescore needs --cap-usd <dollars>");
+  readStates(ctx);
 }
 
 /** One cache per model and prompt version, shared by every tag that uses them: the engine's keys already hold both. */
@@ -159,6 +178,7 @@ function planRescoreFromGit(ctx: TierContext): Plan {
   return {
     calls,
     usd: (calls * perCall * price) / 1e6,
+    ...(price > 0 ? {} : { costUnknown: "price not found in src/ranker/prompt.ts" }),
     paid: true,
     note: `estimate before the engine is read: an upper bound of ${calls} exported findings, cache hits and findings without a state not subtracted; about ${perCall} input tokens each`,
   };
@@ -186,9 +206,8 @@ interface Rescored {
 }
 
 async function rescore(ctx: TierContext, engine: Engine, m: Modules): Promise<Rescored> {
-  const key = ctx.env.TYPESAFE_API_KEY;
-  if (!key) throw new ExitError(2, "--rescore needs TYPESAFE_API_KEY in the environment");
-  if (ctx.flags.capUsd === undefined) throw new ExitError(2, "--rescore needs --cap-usd <dollars>");
+  checkRescoreArgs(ctx);
+  const key = ctx.env.TYPESAFE_API_KEY!;
   const exported = readStates(ctx);
   const ag = await load<Agreement>(engine.dir, "scripts/ranker-agreement.ts");
   const built = await statesOf(engine.dir, exported);
@@ -197,11 +216,25 @@ async function rescore(ctx: TierContext, engine: Engine, m: Modules): Promise<Re
   mkdirSync(dirname(path), { recursive: true });
   const cache = readCache(path);
   const before = { calls: cache.calls, tokens: cache.inputTokens };
-  // Another re-score may have saved scores since this one read the file: merge by key before the rename, so a
-  // paid score is never dropped. Running one re-score at a time is still recommended.
+  // What the file held at the last load or save of this run; the counters this run added are the cache minus this.
+  const base = { calls: cache.calls, inputTokens: cache.inputTokens, failedCalls: cache.failedCalls };
+  // What other writers added to the counters while this run was going; taken out of this run's own summary.
+  const foreign = { calls: 0, inputTokens: 0 };
+  // Another re-score may have saved since this one read the file. At each save the file is read again and merged:
+  // scores by key, added in place (the engine holds `cache.scores`, so it is never swapped for a new object), and
+  // counters as disk + this run's own delta since the last load or save, so nothing is counted twice. This protects
+  // only against sequential or overlapping writers that re-read at save time; it is not a lock, and two saves
+  // that interleave between the read and the rename can still lose one writer's delta.
   const save = () => {
     const onDisk = readCache(path);
-    cache.scores = { ...onDisk.scores, ...cache.scores };
+    for (const [k, v] of Object.entries(onDisk.scores)) if (!Object.hasOwn(cache.scores, k)) cache.scores[k] = v;
+    const own = { calls: cache.calls - base.calls, inputTokens: cache.inputTokens - base.inputTokens, failedCalls: cache.failedCalls - base.failedCalls };
+    foreign.calls += onDisk.calls - base.calls;
+    foreign.inputTokens += onDisk.inputTokens - base.inputTokens;
+    cache.calls = onDisk.calls + own.calls;
+    cache.inputTokens = onDisk.inputTokens + own.inputTokens;
+    cache.failedCalls = onDisk.failedCalls + own.failedCalls;
+    Object.assign(base, { calls: cache.calls, inputTokens: cache.inputTokens, failedCalls: cache.failedCalls });
     const tmp = `${path}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(cache));
     renameSync(tmp, path);
@@ -222,7 +255,7 @@ async function rescore(ctx: TierContext, engine: Engine, m: Modules): Promise<Re
   pairs.forEach((p, i) => {
     if (scored[i]) scores.set(rowKey(p.f.run, p.f.pr, p.f.id), scored[i]!);
   });
-  const inputTokens = cache.inputTokens - before.tokens;
+  const inputTokens = cache.inputTokens - before.tokens - foreign.inputTokens;
   return {
     scores,
     summary: {
@@ -230,7 +263,7 @@ async function rescore(ctx: TierContext, engine: Engine, m: Modules): Promise<Re
       scored: scores.size,
       noState: exported.length - pairs.length,
       unscored: pairs.length - scores.size,
-      calls: cache.calls - before.calls,
+      calls: cache.calls - before.calls - foreign.calls,
       inputTokens,
       usd: (inputTokens * (m.prompt.JEV_PRICES[m.prompt.RANKER_MODEL]?.input ?? 0)) / 1e6,
     },
@@ -258,7 +291,8 @@ interface SetFigures {
 
 const RULES = (shipped: number) => [
   { id: "shipped", label: `shipped s<${fmt(shipped)}`, kind: "s" as const, t: shipped },
-  ...S_CANDIDATES.map((t) => ({ id: `s<${fmt(t)}`, label: `s<${fmt(t)}`, kind: "s" as const, t })),
+  // A candidate equal to the shipped threshold would repeat the shipped row, so it is dropped from the candidates.
+  ...S_CANDIDATES.filter((t) => t !== shipped).map((t) => ({ id: `s<${fmt(t)}`, label: `s<${fmt(t)}`, kind: "s" as const, t })),
   ...IMPORTANCE_THRESHOLDS.map((t) => ({ id: `imp<${fmt(t)}`, label: `imp<${fmt(t)}`, kind: "imp" as const, t })),
 ];
 
@@ -334,7 +368,7 @@ function summarize(engine: Engine, m: Modules, sets: SetFigures[], rescored: Res
   const header = ["rule".padEnd(idWidth), ...sets.map((s, i) => s.name.padEnd(widths[i]!))].join("  ");
   const lines = [
     `ranker tier 1 on ${engine.tag} (${engine.commit.slice(0, 7)}), prompt ${m.prompt.PROMPT_VERSION}, model ${m.prompt.RANKER_MODEL}, ` +
-      (rescored ? `scores re-scored (${rescored.summary.calls} calls)` : "frozen scores, 0 calls"),
+      (rescored ? `scores re-scored (${rescored.summary.calls} calls; ${rescored.summary.scored} of ${rescored.summary.exported} findings re-scored)` : "frozen scores, 0 calls"),
     "findings moved to Probably minor / goldens hidden / High or Critical goldens hidden",
     header,
     ...rules.map((r) => [r.label.padEnd(idWidth), ...sets.map((s, i) => triple(s, s.rules[r.id]!).padEnd(widths[i]!))].join("  ").trimEnd()),
@@ -391,6 +425,7 @@ function report(engine: Engine, m: Modules, sets: SetFigures[], inputs: InputFil
 export async function plan(ctx: TierContext, engine: () => Promise<Engine>): Promise<Plan> {
   if (!ctx.flags.rescore) return { calls: 0, usd: 0, paid: false, note: "tier 1 replays frozen scores" };
   if (ctx.flags.dryRun) return planRescoreFromGit(ctx);
+  checkRescoreArgs(ctx);
   return planRescore(ctx, await engine());
 }
 
@@ -429,7 +464,7 @@ export async function run(ctx: TierContext, engine: Engine): Promise<TierResult>
   const headline = [
     heldout ? `martian-heldout shipped rule moves ${heldout.moved}, hides ${heldout.goldensHidden} goldens (${hcCell(heldoutSet!, heldout)} HC)` : heldoutSet ? "martian-heldout not rescored" : "",
     real?.shipped?.byLabel ? `real: ${real.shipped.moved} of ${real.shipped.eligible} Consider moved, ${bug!.moved} real-bug (${bug!.eligible} of ${bug!.total} eligible)` : realSet ? "real not rescored" : "",
-    rescored ? "re-scored" : "",
+    rescored ? `re-scored (${rescored.summary.scored} of ${rescored.summary.exported} findings re-scored)` : "",
   ]
     .filter(Boolean)
     .join("; ");

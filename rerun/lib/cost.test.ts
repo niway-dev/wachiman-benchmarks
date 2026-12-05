@@ -37,6 +37,11 @@ describe("requireCap", () => {
 });
 
 describe("formatPlan", () => {
+  test("says the cost is unknown instead of printing $0.0000 when the price was not found", () => {
+    expect(formatPlan(plan({ calls: 3, costUnknown: "price not found in src/ranker/prompt.ts" }))).toBe(
+      "dry run: 3 planned calls, cost unknown (price not found in src/ranker/prompt.ts). Nothing was called or written.",
+    );
+  });
   test("states the planned calls and the estimated cost", () => {
     expect(formatPlan(plan())).toBe("dry run: 0 planned calls, estimated cost $0.0000. Nothing was called or written.");
     expect(formatPlan(plan({ calls: 12, usd: 0.1234, note: "uncached batches" }))).toBe(

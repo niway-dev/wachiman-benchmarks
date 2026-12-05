@@ -75,6 +75,8 @@ export interface Plan {
   calls: number;
   /** Estimated spend in USD. */
   usd: number;
+  /** Set when the price could not be read, so `usd` is not a figure: the dry run prints this reason instead of a cost. */
+  costUnknown?: string;
   /** True when the run may spend money, so `--cap-usd` is mandatory even if the estimate is 0. */
   paid: boolean;
   note: string;
