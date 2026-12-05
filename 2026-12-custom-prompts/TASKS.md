@@ -9,3 +9,8 @@ Next (owner decision): raise the per-call gate and run the 9th V-all run (about 
 
 ## Report status
 README.md rewritten as the reusable report (one-minute block, results table, findings, limits, how to rerun). Done. Left: the 9th V-all run (see above), and an owner decision on the unexplained A versus E0 cost gap.
+
+## One-command rerun (branch feat/rerun-custom-prompts)
+Done: pure library `scripts/bench_lib.py` with unit tests (`python3 -m unittest discover -s scripts -p 'test_bench_lib.py'`), `scripts/balance.py` refactored into reusable functions (output byte-identical to before).
+Left: run-arm.sh env vars and output dir, bench_io.py (sources, builds, judge), prompts/judge.md, rerun.sh/rerun.py, calibrate-judge.sh, README, smoke run (cap $5), PR.
+Next: run-arm.sh changes.
