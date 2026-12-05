@@ -4,15 +4,15 @@ Working notes for the build of layer 1; delete before the pull request merges (g
 
 ## Done
 
-- `lib/` (types, engine, output, cost) with tests.
-- `ranker/t1.ts`, `run.ts`, `suites.ts`; tests for AC1, AC2, AC3 (fixture engine), AC4 (stale, rescore, second run 0 calls), AC9.
+- `lib/` (types, engine, output, cost), `ranker/t1.ts`, `run.ts`, `suites.ts`, all tested (AC1 to AC4, AC8, AC9).
+- `README.md`, `ranker/README.md`, and the real run on v1.25.0 (`ranker/history.md`, `ranker/runs/2026-12-05-v1.25.0-t1/`).
+- `package.json` test script runs `scripts` and `rerun`.
 
 ## Left
 
-- Tests for `run.ts` arguments, tiers not built, AC3 grep, AC8 scan; `package.json` test script runs `scripts` and `rerun`.
-
-- Docs: `rerun/README.md`, `rerun/ranker/README.md`; real run, `history.md`, committed `runs/` dir.
+- Nothing in layer 1. Not pushed.
+- Layer 2 (tier 2) and layer 3 (tier 3) add `ranker/t2.ts`, `ranker/t3.ts` and register them in `suites.ts`.
 
 ## Next step
 
-Docs, then the real run.
+Review, then push the branch.
