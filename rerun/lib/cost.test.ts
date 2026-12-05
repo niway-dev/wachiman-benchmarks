@@ -49,3 +49,11 @@ describe("formatPlan", () => {
     );
   });
 });
+
+describe("formatPlan details", () => {
+  test("appends the detail lines of a plan after the summary line", () => {
+    const text = formatPlan({ calls: 2, usd: 1, paid: true, note: "n", lines: ["a", "b"] });
+    expect(text.split("\n")).toHaveLength(3);
+    expect(text.split("\n").slice(1)).toEqual(["a", "b"]);
+  });
+});

@@ -34,6 +34,10 @@ export interface Flags {
   fixtures?: string;
   /** Ranker tier 2: seed of the sample the second reader re-labels (default 1). */
   seed?: number;
+  /** Tier 3 `--only`: run one source (`demo-shop` or `martian`) instead of both. */
+  only?: string;
+  /** Tier 3 `--demo-shop`: the demo shop checkout. Default: the `wachiman-demo-shop` sibling. */
+  demoShop?: string;
 }
 
 /** The engine checked out at a tag. `dir` holds its files; modules are imported from there by absolute path. */
@@ -56,6 +60,15 @@ export interface ScoreStepLike {
   scores: ({ behaves: number; importance: number } | undefined)[];
 }
 
+export interface SpawnResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** Starts one external command (a project's own runner) and waits for it. Tier 3 starts every paid run through this. */
+export type SpawnFn = (cmd: string[], opts: { cwd: string; env: Env }) => Promise<SpawnResult>;
+
 /** Things a test can replace. Production leaves all of them out. */
 export interface Deps {
   env?: Env;
@@ -66,6 +79,12 @@ export interface Deps {
   /** Ranker tier 2: replaces `claude -p`. Returns the model's text and what the call cost. */
   claude?: (model: "haiku" | "sonnet", prompt: string) => Promise<{ text: string; usd: number }>;
   now?: () => Date;
+  /** Tier 3: runs the demo shop's and Martian's own scripts. A dry run never calls it. */
+  spawn?: SpawnFn;
+  /** Tier 3: the scenario ids on the demo shop's `scenarios` branch (ids only, never their keys). */
+  scenarioIds?: (demoShop: string) => string[];
+  /** Tier 3: `process.platform`. Martian's runner needs macOS (RAM disk, `hdiutil`). */
+  platform?: string;
   out?: (line: string) => void;
   err?: (line: string) => void;
 }
@@ -90,6 +109,8 @@ export interface Plan {
   /** True when the run may spend money, so `--cap-usd` is mandatory even if the estimate is 0. */
   paid: boolean;
   note: string;
+  /** More lines for the dry run: what would run, and what could not. */
+  lines?: string[];
 }
 
 export interface InputFile {
@@ -107,6 +128,8 @@ export interface TierResult {
   report: string;
   /** One line for the `history.md` row. */
   headline: string;
+  /** The exit code once the files are written. Absent means 0. Tier 3 sets 1 when a source was blocked, failed or stopped at the cap. */
+  exitCode?: 0 | 1;
 }
 
 export interface TierModule {

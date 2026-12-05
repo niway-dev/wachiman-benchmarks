@@ -15,4 +15,7 @@ export function requireCap(plan: Plan, capUsd: number | undefined): void {
 }
 
 export const formatPlan = (p: Plan): string =>
-  `dry run: ${p.calls} planned calls, ${p.costUnknown ? `cost unknown (${p.costUnknown})` : `estimated cost $${p.usd.toFixed(4)}`}${p.note ? ` (${p.note})` : ""}. Nothing was called or written.`;
+  [
+    `dry run: ${p.calls} planned calls, ${p.costUnknown ? `cost unknown (${p.costUnknown})` : `estimated cost $${p.usd.toFixed(4)}`}${p.note ? ` (${p.note})` : ""}. Nothing was called or written.`,
+    ...(p.lines ?? []),
+  ].join("\n");

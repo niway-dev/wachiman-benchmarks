@@ -48,6 +48,10 @@ describe("arguments", () => {
     ).toEqual({ suite: "ranker", tier: 1, version: "v1.25.0", dryRun: true, capUsd: 2, rescore: true, wachiman: "/w", out: "/o", states: "/s" });
   });
 
+  test("parses the tier 3 flags", () => {
+    expect(parseFlags(["ranker", "--tier", "3", "--version", "v1.25.0", "--only", "martian", "--demo-shop", "/d"])).toMatchObject({ tier: 3, only: "martian", demoShop: "/d" });
+  });
+
   test.each([
     [[], "one suite expected"],
     [["ranker", "--version", "v1.25.0"], "--tier must be"],
