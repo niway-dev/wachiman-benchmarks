@@ -55,11 +55,11 @@ describe("writeRun", () => {
     expect(rows).toEqual(["| 2026-12-05 | v1.25.0 | 718e7d6 | 1 | moved 1 | [report](runs/2026-12-05-v1.25.0-t1/report.md) |"]);
   });
 
-  test("puts the newest row first and keeps the older ones", () => {
+  test("puts the newest row first, above the older one", () => {
     writeRun(root, record({ date: "2026-12-05" }));
     writeRun(root, record({ date: "2026-12-06", tag: "v1.26.0", headline: "newer" }));
     const rows = readFileSync(join(root, "history.md"), "utf8").split("\n").filter((l) => l.startsWith("| 2026"));
-    expect(rows.map((r) => r.split(" | ")[1]!.trim())).toEqual(["v1.26.0", "v1.25.0"].map((s) => s));
+    expect(rows.map((r) => r.split(" | ")[1]!.trim())).toEqual(["v1.26.0", "v1.25.0"]);
     expect(rows[0]).toContain("newer");
   });
 
@@ -78,6 +78,28 @@ describe("writeRun", () => {
     expect(() => writeRun(root, record({ report: undefined as unknown as string }))).toThrow();
     expect(readFileSync(join(root, "runs/2026-12-05-v1.25.0-t1/report.md"), "utf8")).toBe("# Good\n");
     expect(readdirSync(join(root, "runs"))).toEqual(["2026-12-05-v1.25.0-t1"]);
+  });
+
+  test("a hand-edited separator and notes below the table lose nothing", () => {
+    writeFileSync(
+      join(root, "history.md"),
+      "# ranker runs\n\n| Date | Version | Commit | Tier | Headline | Run |\n|:--|---|---|---|---|---|\n| 2026-12-01 | v1.24.0 | abc1234 | 1 | old | [report](runs/old/report.md) |\n\nA note written by hand.\n",
+    );
+    writeRun(root, record());
+    const text = readFileSync(join(root, "history.md"), "utf8");
+    expect(text.split("\n").filter((l) => l.startsWith("| 2026")).map((l) => l.split(" | ")[1])).toEqual(["v1.25.0", "v1.24.0"]);
+    expect(text).toContain("A note written by hand.");
+    expect(text.match(/\| Date \|/g)).toHaveLength(1);
+  });
+
+  test("a history without a table keeps its text and gets a fresh header and row on top", () => {
+    writeFileSync(join(root, "history.md"), "Some prose.\n| 2026-12-01 | v1.24.0 | stray row |\n");
+    writeRun(root, record());
+    const text = readFileSync(join(root, "history.md"), "utf8");
+    expect(text.startsWith(HISTORY_HEADER)).toBe(true);
+    expect(text).toContain("Some prose.");
+    expect(text).toContain("| 2026-12-01 | v1.24.0 | stray row |");
+    expect(text).toContain("[report](runs/2026-12-05-v1.25.0-t1/report.md)");
   });
 
   test("another tier on the same day and tag is a different row", () => {
