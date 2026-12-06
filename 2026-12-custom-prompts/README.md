@@ -80,6 +80,29 @@ Blind judging: `scripts/pool.py` pools every finding with a shuffled id, a judge
 
 Caught = a finding names the key's cause in the key's file (demo-shop: lines within +-10). A finding in the right file about another cause is not caught. FP (s-012 only) = medium or higher (Wachiman blocker/fix; C high/medium). Standards findings = style, patterns, naming, docs/comments, commit messages. Hard cases: caught = key items named (10 for ao-9055, 1 for each t3 case). A key item named only in passing inside a finding about something else is counted and flagged in `note`. Wachiman cost = `execution.costUsdEstimate`; C cost = `total_cost_usd`. No run hit its budget cap.
 
+## Pitch matrix: one command
+This rerun compares the plain Claude Code arm with the five Wachiman arms of the pitch. Run it in this folder, from a checkout where the engine's `bin/wachiman` is the one to measure (or put `wachiman` on PATH):
+
+```
+scripts/rerun.sh --label <label> --wachiman /path/to/wachiman/bin/wachiman --arms C-dev-isolated,W-own-instead,W-own-instead-vsonnet,W-own-beside,W-default-graph,W-default-v2 --repeats 3 --budget <usd>
+```
+
+| Arm | What it runs |
+|---|---|
+| `C-dev-isolated` | `claude -p` with `prompts/dev.md`, alone (the baseline arm, unchanged) |
+| `W-own-instead` | `wachiman local --prompt prompts/dev.md --prompt-runs instead` |
+| `W-own-instead-vsonnet` | `W-own-instead` plus `--verify`, with the verifier on `claude-sonnet-5-5` |
+| `W-own-beside` | `wachiman local --prompt prompts/dev.md --prompt-runs beside` |
+| `W-default-graph` | Wachiman's default patrol |
+| `W-default-v2` | `--mode patrol-v2` |
+
+All five Wachiman arms run with `WACHIMAN_CONTEXT_GRAPH=1` and `--result-version 2`, so each finding keeps its `sources`, and `patrol-v2` keeps its `hunkLedger`. The verifier model comes from `WACHIMAN_VERIFIER_MODEL`, because the engine has no `--verifier-model` flag. The `--prompt` file is read from this folder, so the engine sees the same prompt in every run.
+
+Before you spend:
+- Run the same command with `--dry-run` first. It spends nothing, but it prices only `C-dev-isolated`: the Wachiman arms have no baseline cost, so the estimate leaves them out. Measure one or two cases, then set `--budget` from what they cost. The default budget of 15 USD stops the matrix before it completes.
+- A stopped run is safe to resume: rerun the same command with the same `--label`, and finished runs are skipped.
+- The engine flags used here were on the engine's `origin/main` when this section was written (2026-12-06): `--prompt`, `--prompt-runs`, `--result-version`, `--verify`, `--mode patrol-v2` and `WACHIMAN_CONTEXT_GRAPH`. Costs are API-equivalent estimates, as elsewhere in this folder.
+
 ## How to rerun
 One command reruns the arms, judges the findings with a scripted judge, scores the keys and prints a comparison with the baseline above:
 
@@ -93,7 +116,7 @@ scripts/calibrate-judge.sh --label v1.25.0          # re-judge 30 baseline findi
 |---|---|---|
 | `--label` | required | Name of the run. Output goes to `runs/<label>/`; the baseline under `runs/` is never touched |
 | `--wachiman` | `wachiman` on PATH | Command that starts the engine. A local checkout works: `/path/to/wachiman/bin/wachiman` (the launcher the installed command uses) |
-| `--arms` | `A` | Comma list of `A`, `B-dev`, `B-std`, `D`, `D-dev`, `C-dev-isolated`, `C-std-isolated`, `E0` to `E3` (E arms need `WACHIMAN_ENGINE_DIR`) |
+| `--arms` | `A` | Comma list of `A`, `B-dev`, `B-std`, `D`, `D-dev`, `C-dev-isolated`, `C-std-isolated`, `E0` to `E3` (E arms need `WACHIMAN_ENGINE_DIR`), and the pitch arms `W-own-instead`, `W-own-instead-vsonnet`, `W-own-beside`, `W-default-graph`, `W-default-v2` (see [Pitch matrix](#pitch-matrix-one-command)) |
 | `--repeats` | 3 | Repeats per case and arm |
 | `--cases` | all 8 | Comma list of the five demo-shop cases and the three in `hard-cases.tsv` |
 | `--work-dir` | `$HOME/.cache/wachiman-bench-tmp/work` | Full clones of the demo-shop and the hard-case sources (`src/`) and the scratch repos (`<label>/`). `TMPDIR` for every run is `$HOME/.cache/wachiman-bench-tmp` (override: `BENCH_TMPDIR`) |
@@ -110,7 +133,7 @@ How it judges and scores:
 - `report.md` compares, per arm, the baseline limited to the same cases with this label: cost per run, distinct real, real-minor, false, key hits, and recall (mean of one pass against all passes). It reuses `scripts/balance.py`.
 - `scripts/calibrate-judge.sh` re-judges a seeded sample of baseline findings and writes the agreement (exact verdict, real-or-minor versus not, same cluster) to `runs/<label>/calibration.md`, which `report.md` includes. Read it before trusting a difference: the baseline verdicts came from another judge setup.
 
-Tests of the pure parts (arguments, plan, budget gate, estimate, judge parsing, scoring, calibration, report join), no spend: `python3 -m unittest discover -s scripts -p 'test_bench_lib.py'`.
+Tests of the pure parts (arguments, plan, budget gate, estimate, judge parsing, scoring, calibration, report join, pitch-arm parsing and report), no spend: `python3 -m unittest discover -s scripts -p 'test_*.py'`. `test_run_arm.py` runs `run-arm.sh` against a stub engine and checks the flags and environment each pitch arm passes.
 
 ### Reference: the individual scripts
 The command above calls these. Each still works alone (`run-arm.sh` reads `RUNS_DIR`, `WACHIMAN_CMD`, `BENCH_TMPDIR`, `BENCH_PROFILE`, `BENCH_CLAUDE_CONFIG_DIR`).
@@ -119,7 +142,7 @@ The command above calls these. Each still works alone (`run-arm.sh` reads `RUNS_
 |---|---|---|
 | `scripts/build-repos.sh <case> <work-dir>` | Builds scratch repos A, B-dev and B-std for one demo-shop case | `DEMO_SHOP`: a wachiman-demo-shop checkout with `origin/scenarios` fetched |
 | `scripts/build-hard.sh <case> <src-clone> <work-dir>` | Builds the scratch repos for one hard case from `hard-cases.tsv` | A clone holding the base and head commits of the case |
-| `scripts/run-arm.sh <case> <arm> <work-dir> [rN]` | Runs one arm (A, B-dev, B-std, D, D-dev, C-dev-isolated, C-std-isolated, E0 to E3), appends to `runs/costs.tsv` | `wachiman` on PATH (A to D-dev), a local engine checkout in `WACHIMAN_ENGINE_DIR` (E arms), `claude` with an own-key profile (C arms), `jq` |
+| `scripts/run-arm.sh <case> <arm> <work-dir> [rN]` | Runs one arm (A, B-dev, B-std, D, D-dev, C-dev-isolated, C-std-isolated, E0 to E3, W-*), appends to `runs/costs.tsv` | `wachiman` on PATH (A to D-dev), a local engine checkout in `WACHIMAN_ENGINE_DIR` (E arms), `claude` with an own-key profile (C arms), `jq` |
 | `scripts/c-isolated.settings.json` | Settings file for the isolated C arms | Used by `run-arm.sh` |
 | `scripts/run-all.sh <work-dir> [case...]` | Builds and runs the five demo-shop cases | `DEMO_SHOP` |
 | `scripts/phase3.sh <hard-work-dir>` | Repeats r2 and r3 for A and C-dev-isolated and runs D and D-dev, with a cost gate ($6 per run, $20 total) | Built hard cases |
