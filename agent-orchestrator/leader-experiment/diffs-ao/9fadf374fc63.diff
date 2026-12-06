@@ -1,0 +1,633 @@
+diff --git a/backend/internal/adapters/device/local/provider.go b/backend/internal/adapters/device/local/provider.go
+index 266ef01386..8f8b316aa8 100644
+--- a/backend/internal/adapters/device/local/provider.go
++++ b/backend/internal/adapters/device/local/provider.go
+@@ -80,6 +80,15 @@ type Provider struct {
+ 	// in the hub, so a restarted hub would stream at full size (~90 Mbit/s for
+ 	// a simulator) until something asked again; they are put back instead.
+ 	tuned map[string]tunedStream
++	// bootIDs holds the boot each leased simulator was on when last seen
++	// running, and ownBoots the simulators this provider is booting, whose
++	// next boot is expected (see NoteBooted). replacingHub guards against a
++	// second replacement while one runs.
++	bootIDs      map[string]string
++	ownBoots     map[string]bool
++	replacingHub bool
++	// replaceHub stops the hub and starts a new one; a variable for tests.
++	replaceHub func()
+ }
+ 
+ type tunedStream struct {
+@@ -107,7 +116,7 @@ func New(cfg Config) *Provider {
+ 		log = slog.Default()
+ 	}
+ 	life, stopLife := context.WithCancel(context.Background())
+-	return &Provider{
++	p := &Provider{
+ 		cfg:      cfg,
+ 		log:      log,
+ 		life:     life,
+@@ -118,6 +127,8 @@ func New(cfg Config) *Provider {
+ 			return process.CommandContext(ctx, name, args...).CombinedOutput()
+ 		},
+ 	}
++	p.replaceHub = p.restartHub
++	return p
+ }
+ 
+ // Name is the provider id shown to users.
+@@ -239,6 +250,12 @@ func (p *Provider) EnsureReady(ctx context.Context) error {
+ 		return errProviderClosed
+ 	}
+ 	p.hub = hub
++	// Every helper of this hub belongs to the boot each simulator is on now.
++	go func() { //nolint:gosec // G118: outlives the request that started the hub
++		ctx, cancel := context.WithTimeout(p.life, 30*time.Second)
++		defer cancel()
++		p.recordBoots(ctx)
++	}()
+ 	if p.tuned == nil {
+ 		// A restarted daemon: put back what the last one had set.
+ 		p.tuned = p.loadTuned()
+@@ -649,10 +666,15 @@ func (p *Provider) listReport(ctx context.Context) ([]ports.DeviceInfo, map[port
+ 		}
+ 		out = append(out, ports.DeviceInfo{ID: d.ID, Name: d.Name, Platform: ports.DevicePlatform(d.Platform), Version: d.Version, Booted: d.Booted, Tablet: tabletModel(d.DeviceFrame)})
+ 	}
+-	sims, simErr := p.unlistedSimulators(ctx, out)
++	sims, bootIDs, simErr := p.unlistedSimulators(ctx, out)
+ 	if simErr != nil {
+ 		fail(ports.DevicePlatformIOS, simErr.Error())
+ 	}
++	for i := range out {
++		if out[i].Platform == ports.DevicePlatformIOS {
++			out[i].BootID = bootIDs[out[i].ID]
++		}
++	}
+ 	emus, emuErr := p.unlistedEmulators(ctx, out)
+ 	if emuErr != nil {
+ 		fail(ports.DevicePlatformAndroid, emuErr.Error())
+@@ -667,16 +689,17 @@ func (p *Provider) listReport(ctx context.Context) ([]ports.DeviceInfo, map[port
+ }
+ 
+ // unlistedSimulators returns the iOS Simulators `simctl` knows and the hub
+-// does not. The hub lists a simulator only once it has been booted, so on a
+-// fresh Xcode install, or for one just created, its list is empty; the hub
+-// still boots any simulator by id.
+-func (p *Provider) unlistedSimulators(ctx context.Context, listed []ports.DeviceInfo) ([]ports.DeviceInfo, error) {
++// does not, and each simulator's boot (its lastUsedAt, which simctl moves on
++// every boot) by UDID. The hub lists a simulator only once it has been booted,
++// so on a fresh Xcode install, or for one just created, its list is empty; the
++// hub still boots any simulator by id.
++func (p *Provider) unlistedSimulators(ctx context.Context, listed []ports.DeviceInfo) ([]ports.DeviceInfo, map[string]string, error) {
+ 	if runtime.GOOS != "darwin" {
+-		return nil, nil
++		return nil, nil, nil
+ 	}
+ 	out, err := p.run(ctx, "xcrun", "simctl", "list", "devices", "available", "-j")
+ 	if err != nil {
+-		return nil, fmt.Errorf("simctl list devices: %w", err)
++		return nil, nil, fmt.Errorf("simctl list devices: %w", err)
+ 	}
+ 	var parsed struct {
+ 		Devices map[string][]struct {
+@@ -684,11 +707,13 @@ func (p *Provider) unlistedSimulators(ctx context.Context, listed []ports.Device
+ 			Name       string `json:"name"`
+ 			State      string `json:"state"`
+ 			DeviceType string `json:"deviceTypeIdentifier"`
++			LastUsedAt string `json:"lastUsedAt"`
+ 		} `json:"devices"`
+ 	}
+ 	if err := json.Unmarshal(out, &parsed); err != nil {
+-		return nil, fmt.Errorf("simctl list devices: %w", err)
++		return nil, nil, fmt.Errorf("simctl list devices: %w", err)
+ 	}
++	bootIDs := map[string]string{}
+ 	known := make(map[string]bool, len(listed))
+ 	for _, d := range listed {
+ 		known[d.ID] = true
+@@ -700,13 +725,14 @@ func (p *Provider) unlistedSimulators(ctx context.Context, listed []ports.Device
+ 			continue
+ 		}
+ 		for _, sim := range sims {
++			bootIDs[sim.UDID] = sim.LastUsedAt
+ 			if !known[sim.UDID] {
+-				extra = append(extra, ports.DeviceInfo{ID: sim.UDID, Name: sim.Name, Platform: ports.DevicePlatformIOS, Version: version, Booted: sim.State == "Booted", Tablet: tabletModel(sim.DeviceType)})
++				extra = append(extra, ports.DeviceInfo{ID: sim.UDID, Name: sim.Name, Platform: ports.DevicePlatformIOS, Version: version, Booted: sim.State == "Booted", Tablet: tabletModel(sim.DeviceType), BootID: sim.LastUsedAt})
+ 			}
+ 		}
+ 	}
+ 	sort.Slice(extra, func(i, j int) bool { return extra[i].Name < extra[j].Name })
+-	return extra, nil
++	return extra, bootIDs, nil
+ }
+ 
+ // unlistedEmulators returns the Android Virtual Devices the SDK knows and the
+@@ -936,6 +962,17 @@ func (p *Provider) Boot(ctx context.Context, device ports.DeviceInfo) (ports.Dev
+ 		return device, nil
+ 	}
+ 	startedHere := !device.Booted
++	// The expected-boot mark only covers this call: a boot that does not finish
++	// must not let a later boot outside AO pass as this one, and one that does
++	// has recorded its boot by then.
++	expected := false
++	defer func() {
++		if expected {
++			p.mu.Lock()
++			delete(p.ownBoots, device.ID)
++			p.mu.Unlock()
++		}
++	}()
+ 	if device.Platform == ports.DevicePlatformIOS && startedHere {
+ 		// The listed state can be seconds old: a simulator another open just
+ 		// booted, or one started from Xcode, must not be reset (the reset shuts
+@@ -944,6 +981,10 @@ func (p *Provider) Boot(ctx context.Context, device ports.DeviceInfo) (ports.Dev
+ 			startedHere = false
+ 			device.Booted = true
+ 		} else {
++			// This boot gets a fresh helper below, so it must not count as one
++			// that happened behind AO's back (see NoteBooted).
++			p.expectBoot(device.ID)
++			expected = true
+ 			p.resetSimulatorHelper(ctx, device)
+ 		}
+ 	}
+@@ -991,6 +1032,12 @@ func (p *Provider) Boot(ctx context.Context, device ports.DeviceInfo) (ports.Dev
+ 		p.awaitLiveStream(ctx, device)
+ 	}
+ 	p.restoreQuality(ctx, device)
++	if expected {
++		// Its own deadline: the boot's may be nearly spent by the stream wait.
++		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
++		p.recordBoots(recordCtx, device.ID)
++		cancel()
++	}
+ 	return device, nil
+ }
+ 
+@@ -1021,6 +1068,117 @@ func (p *Provider) simulatorBooted(ctx context.Context, udid string) (booted, kn
+ 	return false, false
+ }
+ 
++// expectBoot marks a simulator this provider is about to boot.
++func (p *Provider) expectBoot(udid string) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.ownBoots == nil {
++		p.ownBoots = map[string]bool{}
++	}
++	p.ownBoots[udid] = true
++}
++
++// NoteBooted is told which boot a leased device is on each time the device
++// service looks at it. The hub's stream helper for a simulator outlives its
++// shutdown and keeps that boot's touch input; resetSimulatorHelper replaces it
++// for boots that go through Boot, but a simulator booted any other way (an
++// agent's `xcrun simctl boot` or `expo run:ios`, Xcode) got the old helper
++// back: video came, and every touch went nowhere until the hub restarted. So
++// a running simulator found on a boot this provider did not start gets the
++// hub replaced, which gives every simulator a fresh helper; viewers reconnect.
++// Boots are recorded whenever the helpers are known to belong to them, when a
++// hub starts and when Boot finishes (see recordBoots), so a reboot nobody was
++// watching is caught on the next look; a simulator first seen later (one
++// created after the hub started) only has its boot recorded then.
++func (p *Provider) NoteBooted(device ports.DeviceInfo) {
++	if device.Platform != ports.DevicePlatformIOS || !device.Booted || device.BootID == "" {
++		return
++	}
++	p.mu.Lock()
++	if p.bootIDs == nil {
++		p.bootIDs = map[string]string{}
++	}
++	previous, seen := p.bootIDs[device.ID]
++	p.bootIDs[device.ID] = device.BootID
++	changed := seen && previous != device.BootID
++	// A boot Boot is still running is expected: Boot records it and clears
++	// the mark when it ends.
++	replace := changed && !p.ownBoots[device.ID] && p.hub != nil && !p.closed && !p.replacingHub
++	if replace {
++		p.replacingHub = true
++	}
++	p.mu.Unlock()
++	if replace {
++		p.log.Info("simulator booted outside AO; restarting the device hub for fresh touch input", "device", device.ID)
++		go p.replaceHub() //nolint:gosec // G118: outlives the request that noticed the boot
++	}
++}
++
++// recordBoots stores the boot each simulator is on now as the one the hub's
++// helpers belong to: called when a hub starts (all its helpers are new) and
++// when Boot has booted a simulator (its helper was reset first). Only the
++// named simulators when any are given.
++func (p *Provider) recordBoots(ctx context.Context, only ...string) {
++	_, boots, err := p.unlistedSimulators(ctx, nil)
++	if err != nil || len(boots) == 0 {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.bootIDs == nil {
++		p.bootIDs = map[string]string{}
++	}
++	if len(only) == 0 {
++		for id, boot := range boots {
++			if boot != "" {
++				p.bootIDs[id] = boot
++			}
++		}
++		return
++	}
++	for _, id := range only {
++		if boot := boots[id]; boot != "" {
++			p.bootIDs[id] = boot
++		}
++	}
++}
++
++// restartHub stops the running hub and starts a new one, whose stream helpers
++// are fresh. Each device's stream quality is put back by EnsureReady.
++func (p *Provider) restartHub() {
++	defer func() {
++		p.mu.Lock()
++		p.replacingHub = false
++		p.mu.Unlock()
++	}()
++	p.mu.Lock()
++	hub, closed := p.hub, p.closed
++	p.mu.Unlock()
++	if hub == nil || closed {
++		return
++	}
++	// Cancelled on purpose: the exit watcher does not revive it.
++	hub.cancel()
++	select {
++	case <-hub.done:
++	case <-time.After(5 * time.Second):
++	}
++	p.mu.Lock()
++	if p.hub == hub {
++		p.hub = nil
++	}
++	p.mu.Unlock()
++	ctx, cancel := context.WithTimeout(p.life, 2*time.Minute)
++	defer cancel()
++	if err := p.EnsureReady(ctx); err != nil {
++		if errors.Is(err, errProviderClosed) {
++			return
++		}
++		p.log.Warn("restart device hub after an outside boot", "err", err)
++		go p.reviveHub()
++	}
++}
++
+ // resetSimulatorHelper drops the hub's stream helper for a simulator that is
+ // off. The helper outlives a shutdown and keeps the old boot's touch input:
+ // after the next boot its video came back but every touch went nowhere, until
+diff --git a/backend/internal/adapters/device/local/toolchain_test.go b/backend/internal/adapters/device/local/toolchain_test.go
+index f3f1cc00b0..68d5c9b0ba 100644
+--- a/backend/internal/adapters/device/local/toolchain_test.go
++++ b/backend/internal/adapters/device/local/toolchain_test.go
+@@ -16,6 +16,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -226,7 +227,7 @@ func TestUnlistedSimulatorsAddsWhatTheHubHides(t *testing.T) {
+ "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"udid":"SEEN","name":"Seen","state":"Shutdown"},{"udid":"NEW","name":"Fresh iPhone","state":"Shutdown"},{"udid":"UP","name":"Running","state":"Booted"}],
+ "com.apple.CoreSimulator.SimRuntime.tvOS-26-0":[{"udid":"TV","name":"Apple TV","state":"Shutdown"}]}}`), nil
+ 	}
+-	got, _ := p.unlistedSimulators(context.Background(), []ports.DeviceInfo{{ID: "SEEN"}})
++	got, _, _ := p.unlistedSimulators(context.Background(), []ports.DeviceInfo{{ID: "SEEN"}})
+ 	if len(got) != 2 || got[0].Name != "Fresh iPhone" || got[0].Version != "iOS 26.5" || got[1].Name != "Running" || !got[1].Booted {
+ 		t.Fatalf("got %+v, want the unlisted iOS simulators only", got)
+ 	}
+@@ -842,3 +843,227 @@ func TestListPlatformFailsForAPlatformThatDidNotList(t *testing.T) {
+ 		t.Fatalf("ListPlatform(ios) err = %v, want the listing failure", err)
+ 	}
+ }
++
++// replacementsSeen counts the hub replacements reported on replaced within a
++// short wait: NoteBooted starts them on a goroutine.
++func replacementsSeen(replaced <-chan struct{}) int {
++	n := 0
++	deadline := time.After(150 * time.Millisecond)
++	for {
++		select {
++		case <-replaced:
++			n++
++		case <-deadline:
++			return n
++		}
++	}
++}
++
++func fakeReplacements(p *Provider) <-chan struct{} {
++	replaced := make(chan struct{}, 8)
++	p.replaceHub = func() {
++		p.mu.Lock()
++		p.replacingHub = false
++		p.mu.Unlock()
++		replaced <- struct{}{}
++	}
++	return replaced
++}
++
++// A simulator booted outside AO (an agent's simctl boot, Xcode) keeps the
++// hub's stream helper from its last boot, whose touch input goes nowhere: the
++// hub is replaced once a leased simulator turns up on a boot AO did not start.
++// A first sighting, the same boot again, a device that is off and an emulator
++// are left alone.
++func TestNoteBootedReplacesTheHubForABootOutsideAO(t *testing.T) {
++	p := New(Config{DataDir: t.TempDir()})
++	p.hub = &hubProcess{done: make(chan struct{})}
++	replaced := fakeReplacements(p)
++	sim := func(boot string, booted bool) ports.DeviceInfo {
++		return ports.DeviceInfo{ID: "UDID-1", Platform: ports.DevicePlatformIOS, Booted: booted, BootID: boot}
++	}
++	p.NoteBooted(sim("boot-1", true))
++	p.NoteBooted(sim("boot-1", true))
++	p.NoteBooted(sim("boot-2", false))
++	p.NoteBooted(ports.DeviceInfo{ID: "emulator-5554", Platform: ports.DevicePlatformAndroid, Booted: true, BootID: "x"})
++	p.NoteBooted(ports.DeviceInfo{ID: "emulator-5554", Platform: ports.DevicePlatformAndroid, Booted: true, BootID: "y"})
++	if n := replacementsSeen(replaced); n != 0 {
++		t.Fatalf("replaced %d times before any outside boot", n)
++	}
++	p.NoteBooted(sim("boot-2", true))
++	p.NoteBooted(sim("boot-2", true))
++	if n := replacementsSeen(replaced); n != 1 {
++		t.Fatalf("replaced %d times for one outside boot, want 1", n)
++	}
++}
++
++// A boot Boot is running is expected and does not replace the hub, however
++// often it is seen; once Boot has ended, the next unexpected boot does.
++func TestNoteBootedAcceptsItsOwnBoot(t *testing.T) {
++	p := New(Config{DataDir: t.TempDir()})
++	p.hub = &hubProcess{done: make(chan struct{})}
++	replaced := fakeReplacements(p)
++	sim := func(boot string) ports.DeviceInfo {
++		return ports.DeviceInfo{ID: "UDID-1", Platform: ports.DevicePlatformIOS, Booted: true, BootID: boot}
++	}
++	p.NoteBooted(sim("boot-1"))
++	p.expectBoot("UDID-1")
++	p.NoteBooted(sim("boot-2"))
++	p.NoteBooted(sim("boot-2"))
++	if n := replacementsSeen(replaced); n != 0 {
++		t.Fatalf("AO's own boot replaced the hub %d times", n)
++	}
++	p.mu.Lock()
++	delete(p.ownBoots, "UDID-1") // Boot ended
++	p.mu.Unlock()
++	p.NoteBooted(sim("boot-3"))
++	if n := replacementsSeen(replaced); n != 1 {
++		t.Fatalf("the next outside boot replaced the hub %d times, want 1", n)
++	}
++}
++
++// simctlBoots answers `simctl list devices` with UDID-1 on the given boot.
++func simctlBoots(boot *string, mu *sync.Mutex) func(context.Context, string, ...string) ([]byte, error) {
++	return func(_ context.Context, name string, _ ...string) ([]byte, error) {
++		if name != "xcrun" {
++			return nil, errors.New("not here")
++		}
++		mu.Lock()
++		defer mu.Unlock()
++		return []byte(`{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"udid":"UDID-1","name":"Lab","state":"Shutdown","lastUsedAt":"` + *boot + `"}]}}`), nil
++	}
++}
++
++// An agent opens a device with nobody watching, then it is rebooted outside
++// AO: the first look at it afterwards must still catch the reboot, because
++// Boot recorded the boot it made.
++func TestOutsideBootAfterAnUnwatchedAOBootIsCaught(t *testing.T) {
++	if runtime.GOOS != "darwin" {
++		t.Skip("simctl is macOS only")
++	}
++	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = io.WriteString(w, `{"ok":true}`)
++	}))
++	t.Cleanup(hub.Close)
++	p := New(Config{DataDir: t.TempDir()})
++	p.hub = &hubProcess{origin: hub.URL, token: "tok", done: make(chan struct{})}
++	replaced := fakeReplacements(p)
++	var mu sync.Mutex
++	boot := "boot-ao"
++	p.run = simctlBoots(&boot, &mu)
++	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
++	defer cancel()
++	if _, err := p.Boot(ctx, ports.DeviceInfo{ID: "UDID-1", Name: "Lab", Platform: ports.DevicePlatformIOS}); err != nil {
++		t.Fatal(err)
++	}
++	p.mu.Lock()
++	recorded, expected := p.bootIDs["UDID-1"], p.ownBoots["UDID-1"]
++	p.mu.Unlock()
++	if recorded != "boot-ao" || expected {
++		t.Fatalf("after Boot: recorded %q, still expected %v; want boot-ao and no mark", recorded, expected)
++	}
++	p.NoteBooted(ports.DeviceInfo{ID: "UDID-1", Platform: ports.DevicePlatformIOS, Booted: true, BootID: "boot-outside"})
++	if n := replacementsSeen(replaced); n != 1 {
++		t.Fatalf("an unwatched outside boot replaced the hub %d times, want 1", n)
++	}
++}
++
++// A hub's helpers belong to the boots its simulators were on when it started:
++// a lease restored after a daemon restart, or taken on a simulator already
++// running, is caught on its first look after an outside reboot.
++func TestHubStartRecordsEverySimulatorsBoot(t *testing.T) {
++	if runtime.GOOS != "darwin" {
++		t.Skip("simctl is macOS only")
++	}
++	p := New(Config{DataDir: t.TempDir()})
++	p.hub = &hubProcess{done: make(chan struct{})}
++	replaced := fakeReplacements(p)
++	var mu sync.Mutex
++	boot := "boot-1"
++	p.run = simctlBoots(&boot, &mu)
++	p.recordBoots(context.Background())
++	p.NoteBooted(ports.DeviceInfo{ID: "UDID-1", Platform: ports.DevicePlatformIOS, Booted: true, BootID: "boot-2"})
++	if n := replacementsSeen(replaced); n != 1 {
++		t.Fatalf("a reboot since the hub started replaced the hub %d times, want 1", n)
++	}
++}
++
++// Boots seen while a replacement runs do not start another one.
++func TestNoteBootedReplacesOneAtATime(t *testing.T) {
++	p := New(Config{DataDir: t.TempDir()})
++	p.hub = &hubProcess{done: make(chan struct{})}
++	release := make(chan struct{})
++	var starts atomic.Int32
++	p.replaceHub = func() {
++		starts.Add(1)
++		<-release
++		p.mu.Lock()
++		p.replacingHub = false
++		p.mu.Unlock()
++	}
++	for _, boot := range []string{"boot-1", "boot-2", "boot-3", "boot-4"} {
++		p.NoteBooted(ports.DeviceInfo{ID: "UDID-1", Platform: ports.DevicePlatformIOS, Booted: true, BootID: boot})
++		time.Sleep(20 * time.Millisecond)
++	}
++	close(release)
++	if n := starts.Load(); n != 1 {
++		t.Fatalf("%d replacements started, want 1 while the first runs", n)
++	}
++}
++
++// A Boot that fails leaves no expected boot behind: a later boot outside AO
++// must not pass as this one.
++func TestBootThatFailsExpectsNoBoot(t *testing.T) {
++	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/api/devices/boot" {
++			http.Error(w, "no", http.StatusInternalServerError)
++			return
++		}
++		_, _ = io.WriteString(w, `{"ok":true}`)
++	}))
++	t.Cleanup(hub.Close)
++	p := New(Config{DataDir: t.TempDir()})
++	p.hub = &hubProcess{origin: hub.URL, token: "tok", done: make(chan struct{})}
++	p.run = func(context.Context, string, ...string) ([]byte, error) { return []byte(`{"devices":{}}`), nil }
++	if _, err := p.Boot(context.Background(), ports.DeviceInfo{ID: "UDID-1", Name: "Lab", Platform: ports.DevicePlatformIOS}); err == nil {
++		t.Fatal("Boot succeeded against a failing hub")
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.ownBoots["UDID-1"] {
++		t.Fatal("a failed Boot left its boot expected")
++	}
++}
++
++// The listing carries each simulator's boot (simctl's lastUsedAt), for the
++// hub's simulators and simctl's extras alike.
++func TestListCarriesSimulatorBoots(t *testing.T) {
++	if runtime.GOOS != "darwin" {
++		t.Skip("simctl is macOS only")
++	}
++	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = io.WriteString(w, `{"simulators":[{"id":"LISTED","name":"Lab","platform":"ios","version":"iOS 26.5","booted":true}],"emulators":[]}`)
++	}))
++	t.Cleanup(hub.Close)
++	p := New(Config{DataDir: t.TempDir()})
++	p.hub = &hubProcess{origin: hub.URL, token: "tok", done: make(chan struct{})}
++	p.run = func(_ context.Context, name string, _ ...string) ([]byte, error) {
++		if name == "xcrun" {
++			return []byte(`{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-5":[
++{"udid":"LISTED","name":"Lab","state":"Booted","lastUsedAt":"2026-11-25T01:00:00Z"},
++{"udid":"EXTRA","name":"Spare","state":"Shutdown","lastUsedAt":"2026-11-20T09:00:00Z"}]}}`), nil
++		}
++		return nil, errors.New("not here")
++	}
++	devices, err := p.List(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	boots := map[string]string{}
++	for _, d := range devices {
++		boots[d.ID] = d.BootID
++	}
++	if boots["LISTED"] != "2026-11-25T01:00:00Z" || boots["EXTRA"] != "2026-11-20T09:00:00Z" {
++		t.Fatalf("boots = %v, want simctl's lastUsedAt for both", boots)
++	}
++}
+diff --git a/backend/internal/devices/service.go b/backend/internal/devices/service.go
+index 0374bd8843..8cb735063d 100644
+--- a/backend/internal/devices/service.go
++++ b/backend/internal/devices/service.go
+@@ -900,6 +900,11 @@ func (s *Service) LiveLease(ctx context.Context, id domain.SessionID) (Lease, bo
+ 	}
+ 	if listed, found := s.listedDevice(ctx, l.Device); found {
+ 		l.Device.Booted = listed.Booted
++		// Viewers poll this while they watch: a reboot outside AO is noticed
++		// within seconds, before anyone taps into a dead touch input.
++		if watcher, ok := s.cfg.Provider.(ports.DeviceBootWatcher); ok && listed.Booted {
++			watcher.NoteBooted(listed)
++		}
+ 	}
+ 	s.mu.Lock()
+ 	if s.booting[deviceKey(l.Device)] {
+diff --git a/backend/internal/devices/service_test.go b/backend/internal/devices/service_test.go
+index c02bc524b0..ea7a7783a1 100644
+--- a/backend/internal/devices/service_test.go
++++ b/backend/internal/devices/service_test.go
+@@ -46,6 +46,14 @@ type fakeProvider struct {
+ 	controlErr  error
+ 	shutdownErr error
+ 	readyGate   chan struct{}
++	// noted records each device NoteBooted heard, as id@bootID.
++	noted []string
++}
++
++func (f *fakeProvider) NoteBooted(d ports.DeviceInfo) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.noted = append(f.noted, d.ID+"@"+d.BootID)
+ }
+ 
+ func (f *fakeProvider) removeDevice(id string) {
+@@ -659,6 +667,43 @@ func TestLiveLeaseReportsADeviceShutDownOutsideAO(t *testing.T) {
+ 	}
+ }
+ 
++// Each look at a running leased device tells the provider which boot it is on,
++// so a reboot outside AO can be caught (see the local provider's NoteBooted).
++// A device that is off is not reported.
++func TestLiveLeaseTellsTheProviderWhichBootADeviceIsOn(t *testing.T) {
++	ctx := context.Background()
++	p := iosFleet()
++	now := time.Unix(100, 0)
++	svc := newAvailable(Config{DataDir: t.TempDir(), Provider: p, Now: func() time.Time { return now }})
++	if _, err := svc.Setup(ctx); err != nil {
++		t.Fatal(err)
++	}
++	lease, err := svc.Open(ctx, "s-1", OpenRequest{DeviceID: "A"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	p.mu.Lock()
++	for i := range p.devices {
++		if p.devices[i].ID == lease.Device.ID {
++			p.devices[i].Booted, p.devices[i].BootID = true, "boot-2"
++		}
++	}
++	p.noted = nil
++	p.mu.Unlock()
++	now = now.Add(liveListTTL + time.Second)
++	if _, ok := svc.LiveLease(ctx, "s-1"); !ok {
++		t.Fatal("no live lease")
++	}
++	p.setBooted(lease.Device.ID, false)
++	now = now.Add(liveListTTL + time.Second)
++	svc.LiveLease(ctx, "s-1")
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if len(p.noted) != 1 || p.noted[0] != lease.Device.ID+"@boot-2" {
++		t.Fatalf("noted = %v, want the running device's boot once", p.noted)
++	}
++}
++
+ // While AO boots a device that was off, its lease reads as off: the stream is
+ // only ready when the boot returns, and a viewer that connected earlier got a
+ // black picture. Reopening a running device never reads as off.
+diff --git a/backend/internal/ports/device.go b/backend/internal/ports/device.go
+index e3052fa9fc..ca3c5d8ca9 100644
+--- a/backend/internal/ports/device.go
++++ b/backend/internal/ports/device.go
+@@ -26,6 +26,16 @@ type DeviceInfo struct {
+ 	// Tablet marks an iPad or tablet emulator, which a pick without a named
+ 	// device passes over for a phone.
+ 	Tablet bool
++	// BootID changes each time the device boots (a simulator's simctl
++	// lastUsedAt); empty when the provider cannot tell.
++	BootID string
++}
++
++// DeviceBootWatcher is implemented by providers whose stream helpers can
++// outlive a device's reboot. The device service tells it, on each look at a
++// leased device, which boot that device is on.
++type DeviceBootWatcher interface {
++	NoteBooted(device DeviceInfo)
+ }
+ 
+ // DevicePlatformAvailability reports whether a provider can run a platform,

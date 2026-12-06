@@ -1,0 +1,794 @@
+diff --git a/backend/internal/devices/leasestore.go b/backend/internal/devices/leasestore.go
+index 8f4a1df3a6..5243de597d 100644
+--- a/backend/internal/devices/leasestore.go
++++ b/backend/internal/devices/leasestore.go
+@@ -38,35 +38,46 @@ type leaseFile struct {
+ 	// Owned lists the devices this service booted, which a later session may
+ 	// reuse (see Service.owned).
+ 	Owned []string `json:"owned,omitempty"`
++	// Parked lists the owned devices no session holds, each with the session
++	// that last held it (see Service.parked).
++	Parked []storedParked `json:"parked,omitempty"`
++}
++
++type storedParked struct {
++	SessionID string       `json:"sessionId"`
++	Device    storedDevice `json:"device"`
++}
++
++func toStored(d ports.DeviceInfo) storedDevice {
++	return storedDevice{ID: d.ID, Name: d.Name, Platform: string(d.Platform), Version: d.Version}
++}
++
++func fromStored(d storedDevice) ports.DeviceInfo {
++	return ports.DeviceInfo{ID: d.ID, Name: d.Name, Platform: ports.DevicePlatform(d.Platform), Version: d.Version}
+ }
+ 
+ func leasesPath(dataDir string) string { return filepath.Join(dataDir, "devices", "leases.json") }
+ 
+ // loadLeases reads the record a previous daemon left. A missing or unreadable
+ // file is an empty one: the worst case is the old behaviour.
+-func loadLeases(dataDir string) (map[domain.SessionID]Lease, map[string]bool) {
+-	leases, owned := map[domain.SessionID]Lease{}, map[string]bool{}
++func loadLeases(dataDir string) (map[domain.SessionID]Lease, map[string]bool, map[string]parkedDevice) {
++	leases, owned, parked := map[domain.SessionID]Lease{}, map[string]bool{}, map[string]parkedDevice{}
+ 	raw, err := os.ReadFile(leasesPath(dataDir))
+ 	if err != nil {
+-		return leases, owned
++		return leases, owned, parked
+ 	}
+ 	var file leaseFile
+ 	if json.Unmarshal(raw, &file) != nil {
+-		return leases, owned
++		return leases, owned, parked
+ 	}
+ 	for _, l := range file.Leases {
+ 		if l.SessionID == "" || l.Device.ID == "" {
+ 			continue
+ 		}
+ 		leases[domain.SessionID(l.SessionID)] = Lease{
+-			SessionID: domain.SessionID(l.SessionID),
+-			Provider:  l.Provider,
+-			Device: ports.DeviceInfo{
+-				ID:       l.Device.ID,
+-				Name:     l.Device.Name,
+-				Platform: ports.DevicePlatform(l.Device.Platform),
+-				Version:  l.Device.Version,
+-			},
++			SessionID:    domain.SessionID(l.SessionID),
++			Provider:     l.Provider,
++			Device:       fromStored(l.Device),
+ 			Reason:       l.Reason,
+ 			AgentControl: ports.DeviceAgentControl{Command: l.Command, Args: l.Args},
+ 			OpenedAt:     l.OpenedAt,
+@@ -75,7 +86,14 @@ func loadLeases(dataDir string) (map[domain.SessionID]Lease, map[string]bool) {
+ 	for _, id := range file.Owned {
+ 		owned[id] = true
+ 	}
+-	return leases, owned
++	for _, p := range file.Parked {
++		device := fromStored(p.Device)
++		if p.SessionID == "" || device.ID == "" || !owned[deviceKey(device)] {
++			continue
++		}
++		parked[deviceKey(device)] = parkedDevice{session: domain.SessionID(p.SessionID), device: device}
++	}
++	return leases, owned, parked
+ }
+ 
+ // saveLocked writes the current leases. Callers hold s.mu. A failed write is
+@@ -86,21 +104,19 @@ func (s *Service) saveLocked() {
+ 		file.Leases = append(file.Leases, storedLease{
+ 			SessionID: string(l.SessionID),
+ 			Provider:  l.Provider,
+-			Device: storedDevice{
+-				ID:       l.Device.ID,
+-				Name:     l.Device.Name,
+-				Platform: string(l.Device.Platform),
+-				Version:  l.Device.Version,
+-			},
+-			Reason:   l.Reason,
+-			Command:  l.AgentControl.Command,
+-			Args:     l.AgentControl.Args,
+-			OpenedAt: l.OpenedAt,
++			Device:    toStored(l.Device),
++			Reason:    l.Reason,
++			Command:   l.AgentControl.Command,
++			Args:      l.AgentControl.Args,
++			OpenedAt:  l.OpenedAt,
+ 		})
+ 	}
+ 	for id := range s.owned {
+ 		file.Owned = append(file.Owned, id)
+ 	}
++	for _, p := range s.parked {
++		file.Parked = append(file.Parked, storedParked{SessionID: string(p.session), Device: toStored(p.device)})
++	}
+ 	if err := writeFileAtomic(leasesPath(s.cfg.DataDir), file); err != nil {
+ 		s.log.Warn("save device leases", "err", err)
+ 	}
+diff --git a/backend/internal/devices/leasestore_test.go b/backend/internal/devices/leasestore_test.go
+index 9eeac67410..62bfabf2f1 100644
+--- a/backend/internal/devices/leasestore_test.go
++++ b/backend/internal/devices/leasestore_test.go
+@@ -68,8 +68,32 @@ func TestUnreadableLeaseRecordStartsEmpty(t *testing.T) {
+ 	if err := writeFileAtomic(leasesPath(dir), "not a lease file"); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	leases, owned := loadLeases(dir)
+-	if len(leases) != 0 || len(owned) != 0 {
++	leases, owned, parked := loadLeases(dir)
++	if len(leases) != 0 || len(owned) != 0 || len(parked) != 0 {
+ 		t.Fatalf("leases=%v owned=%v from a corrupt file", leases, owned)
+ 	}
+ }
++
++// A device released warm is still powered off when its session ends after a
++// daemon restart.
++func TestParkedDevicesSurviveADaemonRestart(t *testing.T) {
++	ctx := context.Background()
++	dir := t.TempDir()
++	sessions := &endableSessions{}
++	p := iosFleet()
++	first := newEndableService(t, dir, p, sessions)
++	openBooted(t, first, p, "s-1", "A")
++	if err := first.Close(ctx, "s-1", false); err != nil {
++		t.Fatal(err)
++	}
++
++	second := newEndableService(t, dir, p, sessions)
++	sessions.end("s-1")
++	second.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 1 || got[0] != "A" {
++		t.Fatalf("shutdowns = %v after a restart, want [A]", got)
++	}
++	if _, _, parked := loadLeases(dir); len(parked) != 0 {
++		t.Fatalf("parked record = %v after powering A off, want empty", parked)
++	}
++}
+diff --git a/backend/internal/devices/service.go b/backend/internal/devices/service.go
+index 0374bd8843..9a919de27b 100644
+--- a/backend/internal/devices/service.go
++++ b/backend/internal/devices/service.go
+@@ -103,6 +103,12 @@ type Service struct {
+ 	// later session may reuse. A device someone else booted is not assumed
+ 	// free to take.
+ 	owned map[string]bool
++	// parked holds the owned devices (by deviceKey) whose lease ended with the
++	// device still running, and the session that last held each. A parked
++	// device waits for another session to take it; once its session has ended
++	// and nobody did, retireParked powers it off, so a simulator AO started
++	// does not run on for nobody.
++	parked map[string]parkedDevice
+ 	// listed caches the provider's device list for LiveLease, which viewers
+ 	// poll every couple of seconds.
+ 	listed   []ports.DeviceInfo
+@@ -146,6 +152,17 @@ type leaseWatch struct {
+ 	cancel   context.CancelFunc
+ }
+ 
++// parkedDevice is an owned device no session holds, and the session that
++// last held it.
++type parkedDevice struct {
++	session domain.SessionID
++	device  ports.DeviceInfo
++}
++
++// retireTimeout bounds one reaper pass of powering off parked devices: a
++// simulator can take a while to shut down.
++const retireTimeout = 2 * time.Minute
++
+ // Enabled reports whether the user opted into device support. Session prompts
+ // read it to decide whether to describe the device tools.
+ func Enabled(dataDir string) bool {
+@@ -203,19 +220,40 @@ func (s *Service) stopWatchLocked(id domain.SessionID) {
+ 	}
+ }
+ 
+-// finishRelease frees the driver's claims on a device whose lease ended,
+-// shuts it down when asked, and only then lets another session take it.
+-func (s *Service) finishRelease(ctx context.Context, device ports.DeviceInfo, shutdown bool) error {
++// finishRelease frees the driver's claims on a device whose lease (held by
++// session id) ended, shuts it down when asked, and only then lets another
++// session take it. A device this service booted that is still running is
++// parked under the session, for retireParked to power off once that session
++// ends.
++func (s *Service) finishRelease(ctx context.Context, id domain.SessionID, device ports.DeviceInfo, shutdown bool) error {
++	key := deviceKey(device)
+ 	defer func() {
+ 		s.mu.Lock()
+-		delete(s.releasing, deviceKey(device))
++		delete(s.releasing, key)
+ 		s.mu.Unlock()
+ 	}()
+ 	s.releaseControl(ctx, device, "")
+-	if !shutdown {
+-		return nil
++	var err error
++	if shutdown {
++		err = s.cfg.Provider.Shutdown(ctx, device)
+ 	}
+-	return s.cfg.Provider.Shutdown(ctx, device)
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	switch {
++	case shutdown && err == nil:
++		// Off now: whoever boots it next owns it, not this service.
++		delete(s.owned, key)
++		delete(s.parked, key)
++	case s.owned[key]:
++		if s.parked == nil {
++			s.parked = map[string]parkedDevice{}
++		}
++		s.parked[key] = parkedDevice{session: id, device: device}
++	default:
++		return err
++	}
++	s.saveLocked()
++	return err
+ }
+ 
+ // New builds the service. Nothing starts until SetAvailable turns devices on.
+@@ -229,8 +267,8 @@ func New(cfg Config) *Service {
+ 	if cfg.Now == nil {
+ 		cfg.Now = time.Now
+ 	}
+-	leases, owned := loadLeases(cfg.DataDir)
+-	s := &Service{cfg: cfg, log: cfg.Log, state: SetupOff, leases: leases, owned: owned}
++	leases, owned, parked := loadLeases(cfg.DataDir)
++	s := &Service{cfg: cfg, log: cfg.Log, state: SetupOff, leases: leases, owned: owned, parked: parked}
+ 	if cfg.Sessions != nil {
+ 		// A killed or archived session frees its device within half a minute
+ 		// even when nobody opens the Device tab or another device.
+@@ -252,10 +290,110 @@ func (s *Service) reap(ctx context.Context, every time.Duration) {
+ 			pass, cancel := context.WithTimeout(ctx, every)
+ 			s.pruneEnded(pass)
+ 			cancel()
++			// Here, not in pruneEnded: shutting a simulator down takes seconds,
++			// and Status and Open must not wait for it.
++			retire, cancel := context.WithTimeout(ctx, retireTimeout)
++			s.retireParked(retire)
++			cancel()
+ 		}
+ 	}
+ }
+ 
++// retireParked powers off the parked devices whose session ended and that no
++// other session took since. A device that is already off is only forgotten.
++// It needs the provider up to list and shut devices down, so until setup is
++// ready the devices wait. A failed shutdown is retried on the next pass.
++func (s *Service) retireParked(ctx context.Context) {
++	if s.cfg.Sessions == nil {
++		return
++	}
++	s.mu.Lock()
++	if s.state != SetupReady {
++		s.mu.Unlock()
++		return
++	}
++	candidates := make([]parkedDevice, 0, len(s.parked))
++	for key, p := range s.parked {
++		if s.idleLocked(key) {
++			candidates = append(candidates, p)
++		}
++	}
++	s.mu.Unlock()
++	var ended []parkedDevice
++	for _, p := range candidates {
++		if info, err := s.cfg.Sessions(ctx, p.session); sessionGone(info, err) {
++			ended = append(ended, p)
++		}
++	}
++	if len(ended) == 0 {
++		return
++	}
++	devices, err := s.cfg.Provider.List(ctx)
++	if err != nil {
++		s.log.Debug("keep parked devices: list failed", "err", err)
++		return
++	}
++	for _, p := range ended {
++		key := deviceKey(p.device)
++		// As listed now: an emulator runs under a new serial after a restart,
++		// and the old one may belong to another emulator.
++		var listed ports.DeviceInfo
++		running := false
++		for _, d := range devices {
++			if deviceKey(d) == key {
++				listed, running = d, d.Booted
++				break
++			}
++		}
++		s.mu.Lock()
++		if cur, still := s.parked[key]; !still || cur.session != p.session || !s.idleLocked(key) {
++			s.mu.Unlock()
++			continue
++		}
++		delete(s.parked, key)
++		delete(s.owned, key)
++		if running {
++			if s.releasing == nil {
++				s.releasing = map[string]bool{}
++			}
++			s.releasing[key] = true
++		}
++		s.listed = nil
++		s.saveLocked()
++		s.mu.Unlock()
++		if !running {
++			continue
++		}
++		err := s.cfg.Provider.Shutdown(ctx, listed)
++		s.mu.Lock()
++		delete(s.releasing, key)
++		if err != nil {
++			s.owned[key] = true
++			if s.parked == nil {
++				s.parked = map[string]parkedDevice{}
++			}
++			s.parked[key] = p
++			s.saveLocked()
++		}
++		s.mu.Unlock()
++		if err != nil {
++			s.log.Warn("power off a device whose session ended", "session", p.session, "device", listed.ID, "err", err)
++			continue
++		}
++		s.log.Info("powered off a device whose session ended", "session", p.session, "device", listed.ID)
++	}
++}
++
++// idleLocked reports whether no session holds, reserves, boots or releases
++// the device with this deviceKey. Callers hold s.mu.
++func (s *Service) idleLocked(key string) bool {
++	if _, held := s.ownerOfLocked(key); held {
++		return false
++	}
++	_, reserved := s.reserved[key]
++	return !reserved && !s.booting[key] && !s.releasing[key]
++}
++
+ // SetAvailable turns device support on or off for every client: the desktop
+ // app sends its Developer mode here whenever it connects to the daemon. While
+ // off, everything but reading status and releasing a device is refused, and
+@@ -390,7 +528,8 @@ func (s *Service) Status(ctx context.Context) Status {
+ 
+ // pruneEnded frees the leases of sessions that terminated or no longer
+ // exist, so a killed session's device is free for the next one. The device
+-// keeps running.
++// keeps running here; one this service booted is parked, and the reaper
++// powers it off (retireParked).
+ func (s *Service) pruneEnded(ctx context.Context) {
+ 	if s.cfg.Sessions == nil {
+ 		return
+@@ -413,7 +552,7 @@ func (s *Service) pruneEnded(ctx context.Context) {
+ 		lease, ok := s.endLeaseLocked(id)
+ 		s.mu.Unlock()
+ 		if ok {
+-			_ = s.finishRelease(ctx, lease.Device, false)
++			_ = s.finishRelease(ctx, id, lease.Device, false)
+ 		}
+ 	}
+ }
+@@ -534,6 +673,7 @@ func (s *Service) Open(ctx context.Context, id domain.SessionID, req OpenRequest
+ 	// Pick, check the cap and reserve under one lock, before booting: two opens
+ 	// racing for the last slot or the same device must not both boot one.
+ 	s.mu.Lock()
++	s.forgetStoppedLocked(devices)
+ 	device, err := s.pickLocked(devices, decision.Platform, req.DeviceID, id)
+ 	if err == nil {
+ 		err = s.capLocked(id, decision.Platform)
+@@ -565,6 +705,7 @@ func (s *Service) Open(ctx context.Context, id domain.SessionID, req OpenRequest
+ 		stop := started.ID != "" && !wasBooted && !held
+ 		if stop {
+ 			delete(s.owned, key)
++			delete(s.parked, key)
+ 		}
+ 		s.mu.Unlock()
+ 		if stop {
+@@ -616,13 +757,15 @@ func (s *Service) Open(ctx context.Context, id domain.SessionID, req OpenRequest
+ 	if !wasBooted {
+ 		s.owned[key] = true
+ 	}
++	// Held again: its last session ending no longer powers it off.
++	delete(s.parked, key)
+ 	delete(s.reserved, key)
+ 	committed = true
+ 	s.leases[id] = lease
+ 	s.saveLocked()
+ 	s.mu.Unlock()
+ 	if replaced {
+-		_ = s.finishRelease(ctx, previous.Device, false)
++		_ = s.finishRelease(ctx, id, previous.Device, false)
+ 	}
+ 	// No other AO session holds this device now, so any other claim on it is
+ 	// stale: an ended session, or one whose lease a daemon restart dropped.
+@@ -641,6 +784,26 @@ func deviceKey(d ports.DeviceInfo) string {
+ 	return string(d.Platform) + ":" + d.ID
+ }
+ 
++// forgetStoppedLocked drops this service's claim on idle devices it booted
++// that are off now: whoever boots one next owns it. Kept, a simulator the user
++// later boots themselves would read as AO's, to take over and power off.
++// Callers hold s.mu.
++func (s *Service) forgetStoppedLocked(devices []ports.DeviceInfo) {
++	changed := false
++	for _, d := range devices {
++		key := deviceKey(d)
++		if d.Booted || !s.owned[key] || !s.idleLocked(key) {
++			continue
++		}
++		delete(s.owned, key)
++		delete(s.parked, key)
++		changed = true
++	}
++	if changed {
++		s.saveLocked()
++	}
++}
++
+ // pickLocked picks a device for session id that no other session holds,
+ // reserved, is booting or is releasing. Callers hold s.mu.
+ func (s *Service) pickLocked(devices []ports.DeviceInfo, platform ports.DevicePlatform, wantID string, id domain.SessionID) (ports.DeviceInfo, error) {
+@@ -756,7 +919,7 @@ func (s *Service) releaseIfGone(ctx context.Context, id domain.SessionID, held L
+ 	ended, _ := s.endLeaseLocked(id)
+ 	s.listed = nil
+ 	s.mu.Unlock()
+-	_ = s.finishRelease(ctx, ended.Device, false)
++	_ = s.finishRelease(ctx, id, ended.Device, false)
+ 	s.log.Info("released the lease of a device that no longer exists", "session", id, "device", held.Device.ID)
+ 	return true
+ }
+@@ -891,7 +1054,7 @@ func (s *Service) LiveLease(ctx context.Context, id domain.SessionID) (Lease, bo
+ 			ended, held := s.endLeaseLocked(id)
+ 			s.mu.Unlock()
+ 			if held {
+-				_ = s.finishRelease(ctx, ended.Device, false)
++				_ = s.finishRelease(ctx, id, ended.Device, false)
+ 			}
+ 			return Lease{}, false
+ 		} else if err != nil {
+@@ -953,7 +1116,9 @@ func (s *Service) requireLease(id domain.SessionID) (Lease, error) {
+ 	return l, nil
+ }
+ 
+-// Close releases the session's device, optionally shutting it down.
++// Close releases the session's device, optionally shutting it down. One this
++// service booted that is left running is powered off when the session ends,
++// unless another session took it meanwhile.
+ func (s *Service) Close(ctx context.Context, id domain.SessionID, shutdown bool) error {
+ 	s.mu.Lock()
+ 	l, ok := s.endLeaseLocked(id)
+@@ -961,7 +1126,7 @@ func (s *Service) Close(ctx context.Context, id domain.SessionID, shutdown bool)
+ 	if !ok {
+ 		return nil
+ 	}
+-	if err := s.finishRelease(ctx, l.Device, shutdown); err != nil {
++	if err := s.finishRelease(ctx, id, l.Device, shutdown); err != nil {
+ 		return apierr.Unavailable("DEVICE_SHUTDOWN_FAILED", "Released "+l.Device.Name+", but it did not shut down: "+err.Error())
+ 	}
+ 	return nil
+@@ -1115,7 +1280,7 @@ func (s *Service) HubTarget(ctx context.Context, id domain.SessionID) (ports.Dev
+ 			ended, held := s.endLeaseLocked(id)
+ 			s.mu.Unlock()
+ 			if held {
+-				_ = s.finishRelease(ctx, ended.Device, false)
++				_ = s.finishRelease(ctx, id, ended.Device, false)
+ 			}
+ 			return ports.DeviceHubEndpoint{}, Lease{}, nil, apierr.NotFound("NO_DEVICE_LEASE", "This session has ended and no longer holds a device.")
+ 		}
+diff --git a/backend/internal/devices/service_test.go b/backend/internal/devices/service_test.go
+index c02bc524b0..e7c24ec045 100644
+--- a/backend/internal/devices/service_test.go
++++ b/backend/internal/devices/service_test.go
+@@ -501,8 +501,8 @@ func TestReusesOwnedDeviceBeforeBootingAnother(t *testing.T) {
+ 	if err := svc.Close(ctx, "s-1", false); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	// The device stays booted after its session ends; the next session reuses
+-	// it rather than booting a third while B belongs to someone else.
++	// The device stays booted after its session releases it; the next session
++	// reuses it rather than booting a third while B belongs to someone else.
+ 	for i := range p.devices {
+ 		if p.devices[i].ID == first.Device.ID {
+ 			p.devices[i].Booted = true
+@@ -1395,3 +1395,283 @@ func TestAFailedOpenRollsBackTheDeviceItStarted(t *testing.T) {
+ 		t.Fatalf("the next open of A: %v", err)
+ 	}
+ }
++
++// endableSessions is a session lookup whose sessions end when told to.
++type endableSessions struct {
++	mu    sync.Mutex
++	ended map[domain.SessionID]bool
++}
++
++func (e *endableSessions) end(id domain.SessionID) {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if e.ended == nil {
++		e.ended = map[domain.SessionID]bool{}
++	}
++	e.ended[id] = true
++}
++
++func (e *endableSessions) lookup(_ context.Context, id domain.SessionID) (SessionInfo, error) {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	return SessionInfo{Terminated: e.ended[id]}, nil
++}
++
++func newEndableService(t *testing.T, dir string, p *fakeProvider, sessions *endableSessions) *Service {
++	t.Helper()
++	svc := newAvailable(Config{DataDir: dir, Provider: p, Sessions: sessions.lookup, Now: func() time.Time { return time.Unix(1, 0) }})
++	if _, err := svc.Setup(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	waitFor(t, func() bool {
++		svc.mu.Lock()
++		defer svc.mu.Unlock()
++		return svc.state == SetupReady
++	})
++	return svc
++}
++
++func (f *fakeProvider) shutdownList() []string {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return append([]string(nil), f.shutdowns...)
++}
++
++// openBooted opens the named device for a session and lists it as running,
++// as the real provider does once the boot returns.
++func openBooted(t *testing.T, svc *Service, p *fakeProvider, id domain.SessionID, device string) {
++	t.Helper()
++	if _, err := svc.Open(context.Background(), id, OpenRequest{DeviceID: device}); err != nil {
++		t.Fatal(err)
++	}
++	p.setBooted(device, true)
++}
++
++// A simulator AO started for a session is powered off once that session ends,
++// instead of running on for nobody (#9084).
++func TestAnEndedSessionPowersOffTheDeviceAOStarted(t *testing.T) {
++	ctx := context.Background()
++	p := iosFleet()
++	sessions := &endableSessions{}
++	svc := newEndableService(t, t.TempDir(), p, sessions)
++	openBooted(t, svc, p, "s-1", "A")
++
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 0 {
++		t.Fatalf("shutdowns = %v while the session still holds its device", got)
++	}
++	sessions.end("s-1")
++	svc.pruneEnded(ctx)
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 1 || got[0] != "A" {
++		t.Fatalf("shutdowns = %v, want [A]", got)
++	}
++	svc.mu.Lock()
++	owned, parked := len(svc.owned), len(svc.parked)
++	svc.mu.Unlock()
++	if owned != 0 || parked != 0 {
++		t.Fatalf("owned=%d parked=%d after powering A off, want nothing kept", owned, parked)
++	}
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 1 {
++		t.Fatalf("shutdowns = %v, want A powered off once", got)
++	}
++}
++
++// A device that was running before the session took it belongs to someone
++// else (the user, another tool): the session ending leaves it on.
++func TestAnEndedSessionLeavesADeviceItFoundRunning(t *testing.T) {
++	ctx := context.Background()
++	p := iosFleet()
++	sessions := &endableSessions{}
++	svc := newEndableService(t, t.TempDir(), p, sessions)
++	openBooted(t, svc, p, "s-1", "B")
++	sessions.end("s-1")
++	svc.pruneEnded(ctx)
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 0 {
++		t.Fatalf("shutdowns = %v, want B left running", got)
++	}
++}
++
++// `ao device close` keeps the device on for another session to take. If none
++// does, it is powered off when the session that released it ends.
++func TestAClosedDevicePowersOffWhenItsSessionEnds(t *testing.T) {
++	ctx := context.Background()
++	p := iosFleet()
++	sessions := &endableSessions{}
++	svc := newEndableService(t, t.TempDir(), p, sessions)
++	openBooted(t, svc, p, "s-1", "A")
++	if err := svc.Close(ctx, "s-1", false); err != nil {
++		t.Fatal(err)
++	}
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 0 {
++		t.Fatalf("shutdowns = %v while the releasing session is still running", got)
++	}
++	sessions.end("s-1")
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 1 || got[0] != "A" {
++		t.Fatalf("shutdowns = %v, want [A]", got)
++	}
++}
++
++// A released device another session took is that session's now: the first
++// session ending leaves it on, and the second one ending powers it off.
++func TestAParkedDeviceFollowsTheSessionThatTookIt(t *testing.T) {
++	ctx := context.Background()
++	p := iosFleet()
++	sessions := &endableSessions{}
++	svc := newEndableService(t, t.TempDir(), p, sessions)
++	openBooted(t, svc, p, "s-1", "A")
++	if err := svc.Close(ctx, "s-1", false); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := svc.Open(ctx, "s-2", OpenRequest{DeviceID: "A"}); err != nil {
++		t.Fatal(err)
++	}
++	sessions.end("s-1")
++	svc.pruneEnded(ctx)
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 0 {
++		t.Fatalf("shutdowns = %v, want A left on for s-2", got)
++	}
++	sessions.end("s-2")
++	svc.pruneEnded(ctx)
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 1 || got[0] != "A" {
++		t.Fatalf("shutdowns = %v, want [A] once s-2 ended", got)
++	}
++}
++
++// A parked device someone already shut down is only forgotten, and a failed
++// power-off is tried again on the next pass.
++func TestRetiringSkipsStoppedDevicesAndRetriesFailures(t *testing.T) {
++	ctx := context.Background()
++	p := iosFleet()
++	sessions := &endableSessions{}
++	svc := newEndableService(t, t.TempDir(), p, sessions)
++	openBooted(t, svc, p, "s-1", "A")
++	openBooted(t, svc, p, "s-2", "C")
++	p.setBooted("C", false)
++	p.mu.Lock()
++	p.shutdownErr = errors.New("hub busy")
++	p.mu.Unlock()
++	sessions.end("s-1")
++	sessions.end("s-2")
++	svc.pruneEnded(ctx)
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 1 || got[0] != "A" {
++		t.Fatalf("shutdowns = %v, want only A tried (C is already off)", got)
++	}
++	p.mu.Lock()
++	p.shutdownErr = nil
++	p.mu.Unlock()
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 2 || got[1] != "A" {
++		t.Fatalf("shutdowns = %v, want A tried again", got)
++	}
++	svc.mu.Lock()
++	parked := len(svc.parked)
++	svc.mu.Unlock()
++	if parked != 0 {
++		t.Fatalf("parked = %d, want nothing left", parked)
++	}
++}
++
++// A device AO booted once and that has since stopped is no longer AO's: when
++// the user boots it again and a session borrows it, the session ending leaves
++// it on.
++func TestAStoppedDeviceIsNoLongerAOs(t *testing.T) {
++	ctx := context.Background()
++	p := iosFleet()
++	sessions := &endableSessions{}
++	svc := newEndableService(t, t.TempDir(), p, sessions)
++	openBooted(t, svc, p, "s-1", "A")
++	if err := svc.Close(ctx, "s-1", false); err != nil {
++		t.Fatal(err)
++	}
++	// Shut down outside AO; a later open's listing sees it off.
++	p.setBooted("A", false)
++	if _, err := svc.Open(ctx, "s-2", OpenRequest{DeviceID: "C"}); err != nil {
++		t.Fatal(err)
++	}
++	// The user boots A themselves; s-3 borrows it, then ends with s-1.
++	p.setBooted("A", true)
++	if _, err := svc.Open(ctx, "s-3", OpenRequest{DeviceID: "A"}); err != nil {
++		t.Fatal(err)
++	}
++	sessions.end("s-1")
++	sessions.end("s-3")
++	svc.pruneEnded(ctx)
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 0 {
++		t.Fatalf("shutdowns = %v, want the user's A left on", got)
++	}
++}
++
++// A shutdown through `ao device close --shutdown` ends AO's claim on the
++// device too.
++func TestCloseWithShutdownForgetsTheDevice(t *testing.T) {
++	ctx := context.Background()
++	p := iosFleet()
++	svc := newEndableService(t, t.TempDir(), p, &endableSessions{})
++	openBooted(t, svc, p, "s-1", "A")
++	if err := svc.Close(ctx, "s-1", true); err != nil {
++		t.Fatal(err)
++	}
++	svc.mu.Lock()
++	owned, parked := svc.owned[deviceKey(ports.DeviceInfo{ID: "A", Platform: ports.DevicePlatformIOS})], len(svc.parked)
++	svc.mu.Unlock()
++	if owned || parked != 0 {
++		t.Fatalf("owned(A)=%v parked=%d after shutting A down", owned, parked)
++	}
++}
++
++// An emulator is powered off under the serial it runs under now, never the
++// serial it ran under when parked, which another emulator may have taken.
++func TestRetiringAnEmulatorUsesItsCurrentSerial(t *testing.T) {
++	ctx := context.Background()
++	p := &fakeProvider{
++		platforms: []ports.DevicePlatformAvailability{{Platform: ports.DevicePlatformAndroid, Available: true}},
++		devices: []ports.DeviceInfo{
++			{ID: "Pixel_9", Name: "Pixel_9", Platform: ports.DevicePlatformAndroid},
++			{ID: "Other", Name: "Other", Platform: ports.DevicePlatformAndroid},
++		},
++		bootID: func(ports.DeviceInfo) string { return "emulator-5554" },
++	}
++	sessions := &endableSessions{}
++	svc := newEndableService(t, t.TempDir(), p, sessions)
++	if _, err := svc.Open(ctx, "s-1", OpenRequest{DeviceID: "Pixel_9"}); err != nil {
++		t.Fatal(err)
++	}
++	if err := svc.Close(ctx, "s-1", false); err != nil {
++		t.Fatal(err)
++	}
++	// Pixel_9 restarted as emulator-5556; Other now runs as emulator-5554.
++	p.mu.Lock()
++	p.devices = []ports.DeviceInfo{
++		{ID: "emulator-5556", Name: "Pixel_9", Platform: ports.DevicePlatformAndroid, Booted: true},
++		{ID: "emulator-5554", Name: "Other", Platform: ports.DevicePlatformAndroid, Booted: true},
++	}
++	p.mu.Unlock()
++	sessions.end("s-1")
++	svc.retireParked(ctx)
++	if got := p.shutdownList(); len(got) != 1 || got[0] != "emulator-5556" {
++		t.Fatalf("shutdowns = %v, want [emulator-5556]", got)
++	}
++}
++
++// The reaper powers the device off on its own, with nobody polling.
++func TestTheReaperPowersOffAnEndedSessionsDevice(t *testing.T) {
++	previous := reapEvery
++	reapEvery = 20 * time.Millisecond
++	t.Cleanup(func() { reapEvery = previous })
++	p := iosFleet()
++	sessions := &endableSessions{}
++	svc := newEndableService(t, t.TempDir(), p, sessions)
++	t.Cleanup(func() { _ = svc.Shutdown() })
++	openBooted(t, svc, p, "s-1", "A")
++	sessions.end("s-1")
++	waitFor(t, func() bool { return len(p.shutdownList()) == 1 })
++}
+diff --git a/backend/internal/skillassets/using-ao/commands/device.md b/backend/internal/skillassets/using-ao/commands/device.md
+index a43a2265ac..691bd82040 100644
+--- a/backend/internal/skillassets/using-ao/commands/device.md
++++ b/backend/internal/skillassets/using-ao/commands/device.md
+@@ -72,8 +72,10 @@ not run setup yourself unless the user asked for device support.
+    ao device close
+    ```
+ 
++   Without `--shutdown` the device stays on for another session to take.
+    A session that ends releases its device automatically within half a
+-   minute; the device keeps running for the next session.
++   minute, and a simulator or emulator AO started is powered off then unless
++   another session has taken it. One that was already running stays on.
+ 
+ ## Other commands
+ 

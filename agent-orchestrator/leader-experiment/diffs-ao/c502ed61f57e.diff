@@ -1,0 +1,1441 @@
+diff --git a/backend/internal/adapters/telemetry/posthog.go b/backend/internal/adapters/telemetry/posthog.go
+index f259b81ad3..e148d258c1 100644
+--- a/backend/internal/adapters/telemetry/posthog.go
++++ b/backend/internal/adapters/telemetry/posthog.go
+@@ -219,6 +219,29 @@ var remotePayloadAllowlist = map[string]map[string]struct{}{
+ 		"agent": {},
+ 		"port":  {},
+ 	},
++	// Daemon startup split into back-to-back steps, in milliseconds. The step
++	// names match backend/internal/daemon/startup_timing.go.
++	"ao.daemon.ready": {
++		"prepare_ms":           {},
++		"lock_wait_ms":         {},
++		"store_open_ms":        {},
++		"lifecycle_setup_ms":   {},
++		"chat_setup_ms":        {},
++		"session_setup_ms":     {},
++		"install_recovery_ms":  {},
++		"services_setup_ms":    {},
++		"codex_recovery_ms":    {},
++		"startup_reconcile_ms": {},
++		"listen_ms":            {},
++		"startup_ms":           {},
++	},
++	"ao.daemon.startup_reconciled": {
++		"chat_hosts_ms":        {},
++		"reviewer_recovery_ms": {},
++		"sessions_ms":          {},
++		"runtime_ms":           {},
++		"reconcile_ms":         {},
++	},
+ 	"ao.http.5xx": {
+ 		"count":        {},
+ 		"window_start": {},
+diff --git a/backend/internal/adapters/telemetry/posthog_test.go b/backend/internal/adapters/telemetry/posthog_test.go
+index 9fc6bede0a..6346364f06 100644
+--- a/backend/internal/adapters/telemetry/posthog_test.go
++++ b/backend/internal/adapters/telemetry/posthog_test.go
+@@ -595,6 +595,34 @@ func TestHarnessUpdatePayloadAllowlistCoversTheRolloutMetrics(t *testing.T) {
+ 	}
+ }
+ 
++// The launch dashboards read every daemon startup step; a key missing here
++// would export stripped and leave that step's time unnamed. The steps match
++// backend/internal/daemon/startup_timing.go.
++func TestDaemonStartupPayloadAllowlistCoversEveryStep(t *testing.T) {
++	want := map[string][]string{
++		"ao.daemon.ready": {
++			"prepare_ms", "lock_wait_ms", "store_open_ms", "lifecycle_setup_ms", "chat_setup_ms", "session_setup_ms",
++			"install_recovery_ms", "services_setup_ms", "codex_recovery_ms", "startup_reconcile_ms", "listen_ms", "startup_ms",
++		},
++		"ao.daemon.startup_reconciled": {"chat_hosts_ms", "reviewer_recovery_ms", "sessions_ms", "runtime_ms", "reconcile_ms"},
++	}
++	for name, keys := range want {
++		allowed, ok := remotePayloadAllowlist[name]
++		if !ok {
++			t.Errorf("%s has no allowlist entry", name)
++			continue
++		}
++		if len(allowed) != len(keys) {
++			t.Errorf("%s allowlist has %d keys, want %v", name, len(allowed), keys)
++		}
++		for _, key := range keys {
++			if _, ok := allowed[key]; !ok {
++				t.Errorf("%s is missing allowlisted key %q", name, key)
++			}
++		}
++	}
++}
++
+ // properties is pure, so the person-property derivation is exercised directly
+ // rather than through the HTTP fixture. When the sanitized payload carries the
+ // operator's GitHub handle, the sink mirrors it into $set and flips this one
+diff --git a/backend/internal/daemon/daemon.go b/backend/internal/daemon/daemon.go
+index daf4a29c1d..9608d400de 100644
+--- a/backend/internal/daemon/daemon.go
++++ b/backend/internal/daemon/daemon.go
+@@ -203,6 +203,7 @@ func Run(buildVersion string) (retErr error) {
+ 	}
+ 	lifecycle := lifecyclelog.Open(logRoot, cfg.Telemetry.AppVersion)
+ 	startedAt := time.Now()
++	steps := newStartupSteps(startedAt, time.Now)
+ 	startFields := lifecyclelog.ProcessContext()
+ 	startFields["owner"] = os.Getenv("AO_OWNER")
+ 	startFields["port"] = cfg.Port
+@@ -284,10 +285,12 @@ func Run(buildVersion string) (retErr error) {
+ 	// lifecycle stack) are not covered: a predecessor stuck in one past the
+ 	// wait still makes this daemon exit 75.
+ 	installerShutdownTimeout := max(cfg.ShutdownTimeout, cmp.Or(cfg.InstallerShutdownTimeout, systeminstall.DefaultShutdownTimeout()))
++	steps.done(stepPrepare)
+ 	dataDirLock, err := lockDataDir(context.Background(), cfg.DataDir, dataDirTakeoverWait(cfg.ShutdownTimeout, installerShutdownTimeout), log)
+ 	if err != nil {
+ 		return err
+ 	}
++	steps.done(stepLockWait)
+ 	openLogFile(cfg.DataDir)
+ 	defer func() { _ = dataDirLock.Release() }()
+ 
+@@ -302,6 +305,7 @@ func Run(buildVersion string) (retErr error) {
+ 	if _, err := store.RequeueClaimedReports(context.Background()); err != nil {
+ 		return fmt.Errorf("recover report delivery claims: %w", err)
+ 	}
++	steps.done(stepStoreOpen)
+ 	// Refresh the embedded using-ao skill into the data dir so worker sessions
+ 	// in any project can read the ao CLI catalog from a stable absolute path.
+ 	// Non-fatal: the skill is an enhancement over `ao --help`, not required.
+@@ -426,6 +430,7 @@ func Run(buildVersion string) (retErr error) {
+ 	messenger := newSessionMessenger(store, runtimeAdapter, log, agents)
+ 
+ 	lcStack := startLifecycle(ctx, cfg.DataDir, store, runtimeAdapter, lifecycleMessenger, notificationWriter, telemetrySink, agents, log, cdcPipe.sessionChanges())
++	steps.done(stepLifecycleSetup)
+ 	// ao.sessions.ended joins the usage summaries through the same grouping IDs,
+ 	// which are scoped to the install and only minted while export is on.
+ 	lcStack.LCM.DeliveryTelemetry().SetInstallID(func() string {
+@@ -681,6 +686,7 @@ func Run(buildVersion string) (retErr error) {
+ 		}
+ 		return fmt.Errorf("reviewer resolver: %w", err)
+ 	}
++	steps.done(stepChatSetup)
+ 	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserLifecycle, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, reviewRefresher, log)
+ 	if err != nil {
+ 		stop()
+@@ -901,6 +907,7 @@ func Run(buildVersion string) (retErr error) {
+ 		PrivateNPMPrefixes:        privateNPMPrefixes,
+ 		PrivateInstallerHomes:     privateInstallerHomes,
+ 	})
++	steps.done(stepSessionSetup)
+ 	if err := systemInstall.Recover(ctx); err != nil {
+ 		stop()
+ 		lcStack.Stop()
+@@ -909,6 +916,7 @@ func Run(buildVersion string) (retErr error) {
+ 		}
+ 		return fmt.Errorf("recover harness install jobs: %w", err)
+ 	}
++	steps.done(stepInstallRecovery)
+ 	sessMgr.SetHarnessUseGate(systemInstall)
+ 	systemInstall.SetHarnessUpdateObserver(sessMgr)
+ 	systemInstall.SetIdleUpdateCoordinator(sessMgr)
+@@ -1157,9 +1165,11 @@ func Run(buildVersion string) (retErr error) {
+ 
+ 	// Codex switch recovery is best effort and never blocks unrelated daemon
+ 	// startup. Its own credential gate still protects any local mutation.
++	steps.done(stepServicesSetup)
+ 	if reconcileErr := agentSvc.ReconcileCodexAccountSwitches(ctx); reconcileErr != nil {
+ 		log.Warn("Codex account switch recovery deferred", "err", reconcileErr)
+ 	}
++	steps.done(stepCodexRecovery)
+ 
+ 	// Durable interface-transition recovery is the startup
+ 	// safety boundary. The in-memory input fence disappeared with the previous
+@@ -1175,6 +1185,7 @@ func Run(buildVersion string) (retErr error) {
+ 		}
+ 		return fmt.Errorf("reconcile sessions on boot: %w", reconcileErr)
+ 	}
++	steps.done(stepStartupReconcile)
+ 	agentSvc.WarmCodexAccounts()
+ 	automationSvc, automationDone := startAutomations(ctx, store, sessionSvc, telemetrySink, log)
+ 	lcStack.automationDone = automationDone
+@@ -1502,6 +1513,8 @@ func Run(buildVersion string) (retErr error) {
+ 	var startupReconcileDone <-chan struct{}
+ 	var usageLimitResumeDone <-chan struct{}
+ 	runErr := srv.RunWithReady(ctx, func() {
++		steps.done(stepListen)
++		emitStartupSteps(telemetrySink, daemonReadyEvent, steps, daemonReadyTotal)
+ 		// Agent-readiness warming is advisory and idempotent, and request paths
+ 		// lazily Ensure on demand. Kick it here, after the listener is live, so its
+ 		// bounded subprocess probes no longer contend with the synchronous
+@@ -1521,10 +1534,12 @@ func Run(buildVersion string) (retErr error) {
+ 			defer sentryobs.RecoverBackground()
+ 			defer close(done)
+ 			defer lcStack.StartReaperLoop()
++			restore := newStartupSteps(time.Now(), time.Now)
+ 			if reconcileErr := reconcilePersistentChatHosts(ctx, cfg.DataDir, store, cfg.AppRunID); reconcileErr != nil {
+ 				log.Error("persistent chat host reconciliation on boot failed", "err", reconcileErr)
+ 				sentryobs.CaptureBackground(ctx, reconcileErr, "chat", "reconcile", map[string]string{"reason": "chat_host"})
+ 			}
++			restore.done(stepChatHosts)
+ 			close(persistentHostsReconciled)
+ 			// Reviewer-owned Chat controllers wait for persistent host reconciliation.
+ 			// Recover them only after the listener is ready and the gate is closed, or
+@@ -1532,14 +1547,21 @@ func Run(buildVersion string) (retErr error) {
+ 			if reconcileErr := reviewSvc.RecoverChatReviewers(ctx); reconcileErr != nil {
+ 				log.Warn("reviewer chat recovery deferred", "err", reconcileErr)
+ 			}
++			restore.done(stepReviewerRecovery)
+ 			close(reviewerChatsRecovered)
+ 			if reconcileErr := sessMgr.ReconcileBackground(ctx); reconcileErr != nil {
+ 				log.Error("background session reconciliation on boot failed", "err", reconcileErr)
+ 			}
++			restore.done(stepSessions)
+ 			if reconcileErr := lcStack.ReconcileRuntime(ctx); reconcileErr != nil {
+ 				log.Error("background agent-process reconciliation on boot failed", "err", reconcileErr)
+ 				sentryobs.CaptureBackground(ctx, reconcileErr, "lifecycle", "reconcile", map[string]string{"reason": "runtime"})
+ 			}
++			restore.done(stepRuntime)
++			// A restore cut short by shutdown is not a startup measurement.
++			if ctx.Err() == nil {
++				emitStartupSteps(telemetrySink, daemonStartupReconciledEvent, restore, daemonReconcileTotal)
++			}
+ 		}()
+ 		go func() {
+ 			defer sentryobs.RecoverBackground()
+diff --git a/backend/internal/daemon/startup_timing.go b/backend/internal/daemon/startup_timing.go
+new file mode 100644
+index 0000000000..c270190fdd
+--- /dev/null
++++ b/backend/internal/daemon/startup_timing.go
+@@ -0,0 +1,89 @@
++package daemon
++
++import (
++	"context"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// ao.daemon.ready is sent once the API listens: how long startup took from
++// Run, split into back-to-back steps that add up to startup_ms. A slow launch
++// whose sidebar waited on the daemon shows which step held it.
++const daemonReadyEvent = "ao.daemon.ready"
++
++// ao.daemon.startup_reconciled is sent when the background restore that starts
++// with the listener ends: chat hosts, reviewer chats, sessions and agent
++// processes, adding up to reconcile_ms.
++const daemonStartupReconciledEvent = "ao.daemon.startup_reconciled"
++
++// Steps of ao.daemon.ready, in order. Each is sent as <step>_ms; the payload
++// allowlist in adapters/telemetry lists the same keys.
++const (
++	stepPrepare          = "prepare"           // browser runtime tokens and the stale run-file probe
++	stepLockWait         = "lock_wait"         // the data directory lock, held by a predecessor still shutting down
++	stepStoreOpen        = "store_open"        // SQLite open, migrations and report claim recovery
++	stepLifecycleSetup   = "lifecycle_setup"   // skills, telemetry, notifications, CDC and the lifecycle manager
++	stepChatSetup        = "chat_setup"        // chat services, side chats, the Codex home and the reviewer resolver
++	stepSessionSetup     = "session_setup"     // the session services
++	stepInstallRecovery  = "install_recovery"  // harness install jobs left by a previous run
++	stepServicesSetup    = "services_setup"    // search, terminals, usage, SCM and the remaining services
++	stepCodexRecovery    = "codex_recovery"    // interrupted Codex account switches
++	stepStartupReconcile = "startup_reconcile" // the session safety reconcile that gates the API
++	stepListen           = "listen"            // the remaining listeners and the HTTP bind
++)
++
++// Steps of ao.daemon.startup_reconciled, in order.
++const (
++	stepChatHosts        = "chat_hosts"
++	stepReviewerRecovery = "reviewer_recovery"
++	stepSessions         = "sessions"
++	stepRuntime          = "runtime"
++)
++
++var (
++	daemonReadySteps     = []string{stepPrepare, stepLockWait, stepStoreOpen, stepLifecycleSetup, stepChatSetup, stepSessionSetup, stepInstallRecovery, stepServicesSetup, stepCodexRecovery, stepStartupReconcile, stepListen}
++	daemonReconcileSteps = []string{stepChatHosts, stepReviewerRecovery, stepSessions, stepRuntime}
++	daemonReadyTotal     = "startup_ms"
++	daemonReconcileTotal = "reconcile_ms"
++)
++
++// startupSteps splits a stretch of startup into back-to-back named steps, so
++// the steps always add up to the whole and no time goes unnamed.
++type startupSteps struct {
++	now   func() time.Time
++	start time.Time
++	last  time.Time
++	ms    map[string]int64
++}
++
++func newStartupSteps(start time.Time, now func() time.Time) *startupSteps {
++	return &startupSteps{now: now, start: start, last: start, ms: map[string]int64{}}
++}
++
++// done ends the step that ran since the previous one ended.
++func (s *startupSteps) done(step string) {
++	at := s.now()
++	s.ms[step+"_ms"] += at.Sub(s.last).Milliseconds()
++	s.last = at
++}
++
++// payload is each step and the total under totalKey, in milliseconds.
++func (s *startupSteps) payload(totalKey string) map[string]any {
++	out := make(map[string]any, len(s.ms)+1)
++	for key, ms := range s.ms {
++		out[key] = ms
++	}
++	out[totalKey] = s.last.Sub(s.start).Milliseconds()
++	return out
++}
++
++func emitStartupSteps(sink ports.EventSink, name string, steps *startupSteps, totalKey string) {
++	sink.Emit(context.Background(), ports.TelemetryEvent{
++		Name:       name,
++		Source:     "daemon",
++		OccurredAt: time.Now().UTC(),
++		Level:      ports.TelemetryLevelInfo,
++		Payload:    steps.payload(totalKey),
++	})
++}
+diff --git a/backend/internal/daemon/startup_timing_test.go b/backend/internal/daemon/startup_timing_test.go
+new file mode 100644
+index 0000000000..c771724e98
+--- /dev/null
++++ b/backend/internal/daemon/startup_timing_test.go
+@@ -0,0 +1,54 @@
++package daemon
++
++import (
++	"slices"
++	"testing"
++	"time"
++)
++
++func TestStartupStepsAddUpToTheTotal(t *testing.T) {
++	start := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
++	now := start
++	steps := newStartupSteps(start, func() time.Time { return now })
++	now = now.Add(120 * time.Millisecond)
++	steps.done(stepPrepare)
++	now = now.Add(4 * time.Second)
++	steps.done(stepLockWait)
++	now = now.Add(30 * time.Millisecond)
++	steps.done(stepStoreOpen)
++
++	got := steps.payload(daemonReadyTotal)
++	want := map[string]any{"prepare_ms": int64(120), "lock_wait_ms": int64(4000), "store_open_ms": int64(30), "startup_ms": int64(4150)}
++	if len(got) != len(want) {
++		t.Fatalf("payload = %v, want %v", got, want)
++	}
++	for key, value := range want {
++		if got[key] != value {
++			t.Errorf("%s = %v, want %v", key, got[key], value)
++		}
++	}
++}
++
++// These are the keys the PostHog payload allowlist lets through (see
++// TestDaemonStartupPayloadAllowlistCoversEveryStep); a step missing there
++// would export stripped.
++func TestStartupStepKeysMatchTheTelemetryAllowlist(t *testing.T) {
++	keys := func(steps []string, total string) []string {
++		out := make([]string, 0, len(steps)+1)
++		for _, step := range steps {
++			out = append(out, step+"_ms")
++		}
++		return append(out, total)
++	}
++	ready := []string{
++		"prepare_ms", "lock_wait_ms", "store_open_ms", "lifecycle_setup_ms", "chat_setup_ms", "session_setup_ms",
++		"install_recovery_ms", "services_setup_ms", "codex_recovery_ms", "startup_reconcile_ms", "listen_ms", "startup_ms",
++	}
++	if got := keys(daemonReadySteps, daemonReadyTotal); !slices.Equal(got, ready) {
++		t.Errorf("ao.daemon.ready keys = %v, want %v", got, ready)
++	}
++	reconciled := []string{"chat_hosts_ms", "reviewer_recovery_ms", "sessions_ms", "runtime_ms", "reconcile_ms"}
++	if got := keys(daemonReconcileSteps, daemonReconcileTotal); !slices.Equal(got, reconciled) {
++		t.Errorf("ao.daemon.startup_reconciled keys = %v, want %v", got, reconciled)
++	}
++}
+diff --git a/docs/telemetry.md b/docs/telemetry.md
+index d47214cd34..59be27df3e 100644
+--- a/docs/telemetry.md
++++ b/docs/telemetry.md
+@@ -187,6 +187,19 @@ Orchestrator.inc sends structured events in a few broad categories:
+   (`duration_ms`) and the names and line numbers of the four innermost code
+   functions that held it (`caller`). It never includes file paths, database
+   contents, or message text
++- Daemon startup time: once the daemon's API starts listening,
++  `ao.daemon.ready` sends `startup_ms`, the milliseconds from the daemon
++  process starting, split into back-to-back steps that add up to it:
++  `prepare_ms`, `lock_wait_ms` (waiting for a previous daemon to release the
++  data directory), `store_open_ms` (opening and migrating the database),
++  `lifecycle_setup_ms`, `chat_setup_ms`, `session_setup_ms`,
++  `install_recovery_ms` (agent installs left by a previous run),
++  `services_setup_ms`, `codex_recovery_ms`, `startup_reconcile_ms` (the
++  session safety check that must finish before the API opens), and
++  `listen_ms`. When the restore that starts alongside the API ends,
++  `ao.daemon.startup_reconciled` sends `reconcile_ms` split into
++  `chat_hosts_ms`, `reviewer_recovery_ms`, `sessions_ms`, and `runtime_ms`.
++  Both carry durations only
+ - Basic environment information, such as the Orchestrator.inc version, operating system,
+   release channel, and which supported agent types are available. Desktop and
+   daemon events carry the operating system name (`$os`) and version
+@@ -891,35 +904,44 @@ milliseconds, buckets, and the closed values listed here; like every event,
+ they also carry the shared context described above, such as `app_version` and
+ `install_id`. They never include a
+ session, project or file name, path, URL, message text, script URL, function
+-name, element text, or CSS selector, and the summary does not say which session
+-a measurement came from.
++name, element id, text or attribute, or CSS selector, and the summary does not
++say which session a measurement came from. The only names they carry are the
++app's own: a browser entry point type such as `BUTTON.onclick`, and the name
++of one of the app's code bundles such as `SessionView`.
+ 
+ | Event | When it is sent | Performance properties |
+ | --- | --- | --- |
+-| `ao.launches.timed` | Once per launch, when the window first shows the sidebar with live sessions, or when the window closes or 60 seconds pass without that frame (then without `to_usable_ms`). A reload sends none. `ao.app.loaded` is still sent at startup without these properties | `launch_kind`, `to_visible_ms`, `to_usable_ms` |
++| `ao.launches.timed` | Once per launch, when the window first shows the sidebar with live sessions, or when the window closes or 60 seconds pass without that frame (then without `to_usable_ms`). A reload sends none. `ao.app.loaded` is still sent at startup without these properties | `launch_kind`, `to_visible_ms`, `to_usable_ms`, and on a `first` or `cold` launch `to_app_ready_ms`, `to_window_shown_ms`, `to_server_spawn_ms`, `to_server_ready_ms`, `server_reused` |
+ | `ao.usage.ui_performance` | At the end of each window, 45 to 60 minutes of elapsed time (random in that range) that includes idle and hidden time, so a window can hold much less use than that. A window cut short by quitting is kept and sent at the next launch if its end has passed, otherwise when the rest of it runs out. Nothing is sent for a window with no use. Only installs with `experiment_cohort` below 50 send it | see below |
+ 
+ Properties on `ao.launches.timed`:
+ 
+-- `launch_kind` is `cold` (a new app process), `warm` (a window reopened while
+-  the app kept running), or `update` (the first cold launch on a new
+-  `app_version`).
++- `launch_kind` is `first` (a new app process that found no database, the
++  first run on this data directory), `cold` (a new app process), `warm` (a
++  window reopened while the app kept running), or `update` (the first cold
++  launch on a new `app_version`).
+ - `to_visible_ms` is the time from the start of the launch to the window's
+   first contentful paint. `to_usable_ms` is the time to the frame that first
+   shows the sidebar with live sessions, the same frame the desktop log's
+   "launch timing" line ends at. A cold launch starts when the app process
+   starts; a warm one when the window is requested.
++- A `first` or `cold` launch also sends the app's steps on the way, in ms
++  from the app process starting: `to_app_ready_ms` (Electron ready),
++  `to_window_shown_ms`, `to_server_spawn_ms` (the daemon process started) and
++  `to_server_ready_ms` (the daemon's API answered). `server_reused` is true
++  when the app attached to a daemon that was already running instead of
++  starting one. A step that had not happened is left out.
+ - A launch whose window was hidden after it first appeared but before it
+   became usable (the user minimized it or switched away) sends `launch_kind`
+   only. Hiding it after it became usable keeps the timings. The window is
+   created hidden and shown once the page loads; that wait is part of the
+   launch.
+ - A window closed before it became usable sends the event as it closes,
+-  without `to_usable_ms`.
++  without `to_usable_ms` or the app's steps.
+ 
+ Properties on `ao.usage.ui_performance`:
+ 
+-- Window: `measurement_schema_version` (2), `flush_reason` (`interval` or
++- Window: `measurement_schema_version` (3), `flush_reason` (`interval` or
+   `startup`), `window_seconds` (elapsed time while the app was running, so a
+   window kept across a quit leaves out the time the app was closed; never less
+   than `active_seconds`),
+@@ -947,14 +969,30 @@ Properties on `ao.usage.ui_performance`:
+   40 ms or more, so `interaction_p98_ms` is 0 when none reached 40 ms: a
+   fallback, not a measured duration.
+ - Frozen frames: `long_frame_count` (frames that took over 50 ms),
+-  `long_frame_blocking_ms` (their total blocking time), and
+-  `long_frame_top_cause`, the kind of work that took longest inside them:
+-  `rendering` (style, layout and paint), a script's invoker type
+-  (`event-listener`, `user-callback` for timers and animation frames,
+-  `resolve-promise`, `reject-promise`, `classic-script`, `module-script`), or
+-  `other`, the rest of those frames' time. The browser credits only scripts
+-  that ran over 5 ms, so shorter scripts count as `other`. Version 1 summaries
+-  put rendering-only frames under `other`.
++  `long_frame_blocking_ms` (their total blocking time), `long_frame_ms` (their
++  total duration), `long_frame_max_ms` (the longest one), and
++  `long_frame_no_script_count` (those the browser listed no script for). Each
++  frame's time is split by phase into causes, and each cause's total is sent
++  as `long_frame_<cause>_ms` with dashes as underscores, such as
++  `long_frame_frame_callbacks_ms`: before rendering starts, each script the
++  browser listed counts under its invoker type (`event-listener`,
++  `user-callback` for timers and animation frames, `resolve-promise`,
++  `reject-promise`, `classic-script`, `module-script`), less the style and
++  layout it forced (`forced-layout`), and the rest of that time is `unlisted`;
++  from the start of rendering to style and layout, listed scripts count the
++  same way and the rest is `frame-callbacks` (animation frame and observer
++  callbacks); style, layout and paint is `rendering`. The browser lists only
++  scripts over 5 ms, so `unlisted` holds shorter scripts (React splits its work
++  into slices of about 5 ms), garbage collection, parsing, other browser work,
++  and gaps between tasks. `long_frame_top_cause` names the cause with the most
++  time. `long_frame_top_invoker` is the entry point whose listed scripts took
++  longest, reduced to its interface or HTML tag and member, such as
++  `Window.requestAnimationFrame`, `MessagePort.onmessage` or `BUTTON.onclick`,
++  with no ids, attributes or URLs; script loads are not named.
++  `long_frame_top_bundle` is the app code bundle whose listed scripts took
++  longest, such as `SessionView`, and is left out for code from anywhere else.
++  Version 2 summaries put `unlisted` and `frame-callbacks` time under `other`,
++  and version 1 also put rendering there.
+ - Chat open: `chat_open_count` and `chat_open_p75_ms`, for opening a chat whose
+   messages were not in memory, from the click to the frame that shows them.
+ - Memory and CPU: `renderer_mb_bucket` (the window's peak memory) and
+diff --git a/frontend/e2e/support/fake-bridge.ts b/frontend/e2e/support/fake-bridge.ts
+index 1b96d53d6f..c5a81970ea 100644
+--- a/frontend/e2e/support/fake-bridge.ts
++++ b/frontend/e2e/support/fake-bridge.ts
+@@ -276,6 +276,7 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
+ 					getLifetimeSessions: async () => null,
+ 					takeLaunchStart: async () => null,
+ 					takeResourceSummary: async () => null,
++					launchSteps: async () => null,
+ 					claimFirstOpen: async () => "ineligible" as const,
+ 					getPolicy: async () => ({ eventsEnabled: false, consentGeneration: "e2e", updatedAt: new Date(0).toISOString(), acknowledged: false, consentRenewalRequired: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
+ 					setEventsEnabled: async () => ({ eventsEnabled: false, consentGeneration: "e2e", updatedAt: new Date(0).toISOString(), acknowledged: false, consentRenewalRequired: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
+@@ -1303,6 +1304,7 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
+ 					getLifetimeSessions: async () => null,
+ 					takeLaunchStart: async () => null,
+ 					takeResourceSummary: async () => null,
++					launchSteps: async () => null,
+ 					claimFirstOpen: async () => "ineligible" as const,
+ 					getPolicy: async () => ({ eventsEnabled: false, consentGeneration: "e2e", updatedAt: new Date(0).toISOString(), acknowledged: false, consentRenewalRequired: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
+ 					setEventsEnabled: async () => ({ eventsEnabled: false, consentGeneration: "e2e", updatedAt: new Date(0).toISOString(), acknowledged: false, consentRenewalRequired: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
+diff --git a/frontend/src/main.ts b/frontend/src/main.ts
+index 861cfb4817..a124969dbc 100644
+--- a/frontend/src/main.ts
++++ b/frontend/src/main.ts
+@@ -74,7 +74,7 @@ import { registerDictationIpc } from "./main/dictation";
+ import { launchCommand } from "./main/launch-command";
+ import { createLaunchTiming } from "./main/launch-timing";
+ import { createResourceSampler } from "./main/resource-sampler";
+-import type { LaunchTimingStart, ResourceSummary } from "./shared/performance-telemetry";
++import type { LaunchSteps, LaunchTimingStart, ResourceSummary } from "./shared/performance-telemetry";
+ import { readNativeAppIcon } from "./main/native-app-icon";
+ import { blocksRenderFrameNavigation, cloudArtifactPrefix } from "./main/render-frame-guard";
+ import { agentPageRequestAllowed } from "./main/render-frame-network";
+@@ -377,6 +377,9 @@ const desktopLaunchWorkingDirectory = process.cwd();
+ const processStartedAt = process.getCreationTime() ?? performance.timeOrigin;
+ const launchTiming = createLaunchTiming(processStartedAt);
+ const desktopDataDir = resolveDesktopDataDir(process.env, os.homedir(), desktopLaunchWorkingDirectory, app.isPackaged);
++// Read before the daemon can create it: no database means this launch is the
++// first run on this data directory, which ao.launches.timed reports apart.
++const firstRunAtLaunch = !existsSync(path.join(desktopDataDir, "ao.db"));
+ initializeDesktopLog(desktopDataDir);
+ let telemetryPolicyController: DesktopTelemetryController | null = null;
+ // PostHog identity: the user-facing analytics opt-out (marker file shared with the
+@@ -1152,7 +1155,9 @@ async function createWindowInternal(): Promise<void> {
+ 	trustedShellWebContents.set(shellWebContents.id, shellWebContents);
+ 	shellLaunchStarts.set(
+ 		shellWebContents.id,
+-		shellWindowsCreated++ === 0 ? { kind: "cold", startedAtMs: processStartedAt } : { kind: "warm", startedAtMs: windowRequestedAt },
++		shellWindowsCreated++ === 0
++			? { kind: "cold", startedAtMs: processStartedAt, ...(firstRunAtLaunch ? { firstRun: true } : {}) }
++			: { kind: "warm", startedAtMs: windowRequestedAt },
+ 	);
+ 	// The start belongs to the first document. A reload that lands before that
+ 	// page read it must not report a launch, so later documents get none.
+@@ -2692,6 +2697,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
+ 		...(autoRestartIntent ? { crashedPid: autoRestartIntent.crashedPid } : {}),
+ 	});
+ 	let child: ChildProcess;
++	launchTiming.mark("daemonSpawned");
+ 	try {
+ 		child = spawn(spawnLaunch.command, spawnLaunch.args, {
+ 			cwd: launch.cwd,
+@@ -3722,6 +3728,22 @@ ipcMain.handle("telemetry:takeLaunchStart", (event): LaunchTimingStart | null =>
+ 	shellLaunchStarts.delete(event.sender.id);
+ 	return start;
+ });
++// The cold launch's main-process steps, read when the renderer sends
++// ao.launches.timed. Marks keep their first time, so a later daemon restart
++// does not move them.
++ipcMain.handle("telemetry:launchSteps", (event): LaunchSteps | null => {
++	if (trustedShellWebContents.get(event.sender.id) !== event.sender) return null;
++	const marks = launchTiming.marks();
++	const spawned = marks.daemonSpawned;
++	const ready = marks.daemonReady;
++	return {
++		appReadyMs: marks.appReady,
++		windowShownMs: marks.windowShown,
++		serverSpawnMs: spawned,
++		serverReadyMs: ready,
++		...(ready === undefined ? {} : { serverReused: spawned === undefined || spawned > ready }),
++	};
++});
+ ipcMain.handle("telemetry:takeResourceSummary", (event): ResourceSummary | null => {
+ 	if (trustedShellWebContents.get(event.sender.id) !== event.sender) return null;
+ 	return resourceSampler.take();
+diff --git a/frontend/src/main/launch-timing.test.ts b/frontend/src/main/launch-timing.test.ts
+index 2eb9dc06b1..50b7269fc7 100644
+--- a/frontend/src/main/launch-timing.test.ts
++++ b/frontend/src/main/launch-timing.test.ts
+@@ -13,5 +13,6 @@ describe("createLaunchTiming", () => {
+ 		timing.mark("appReady");
+ 
+ 		expect(timing.line()).toBe("launch timing: appReady=312ms windowShown=900ms");
++		expect(timing.marks()).toEqual({ appReady: 312, windowShown: 900 });
+ 	});
+ });
+diff --git a/frontend/src/main/launch-timing.ts b/frontend/src/main/launch-timing.ts
+index 3d13f5fe59..da860267ec 100644
+--- a/frontend/src/main/launch-timing.ts
++++ b/frontend/src/main/launch-timing.ts
+@@ -6,6 +6,10 @@ export function createLaunchTiming(startedAt: number, now: () => number = Date.n
+ 		mark(name: string): void {
+ 			if (!marks.has(name)) marks.set(name, Math.round(now() - startedAt));
+ 		},
++		/** Each mark's ms since the process started. */
++		marks(): Record<string, number> {
++			return Object.fromEntries(marks);
++		},
+ 		line(): string {
+ 			return `launch timing: ${[...marks].map(([name, ms]) => `${name}=${ms}ms`).join(" ")}`;
+ 		},
+diff --git a/frontend/src/preload.ts b/frontend/src/preload.ts
+index ea5aa93b5e..a190b402bd 100644
+--- a/frontend/src/preload.ts
++++ b/frontend/src/preload.ts
+@@ -49,7 +49,7 @@ import type {
+ 	OpenSessionTargetResult,
+ } from "./shared/editor-handoff";
+ import type { TelemetryBootstrap } from "./shared/telemetry";
+-import type { LaunchTimingStart, ResourceSummary } from "./shared/performance-telemetry";
++import type { LaunchSteps, LaunchTimingStart, ResourceSummary } from "./shared/performance-telemetry";
+ import {
+ 	TELEMETRY_CLEAR_RENDERER_QUEUES_CHANNEL,
+ 	TELEMETRY_POLICY_CHANGED_CHANNEL,
+@@ -665,6 +665,7 @@ const api = {
+ 		getLifetimeSessions: () => ipcRenderer.invoke("telemetry:getLifetimeSessions") as Promise<number | null>,
+ 		takeLaunchStart: () => ipcRenderer.invoke("telemetry:takeLaunchStart") as Promise<LaunchTimingStart | null>,
+ 		takeResourceSummary: () => ipcRenderer.invoke("telemetry:takeResourceSummary") as Promise<ResourceSummary | null>,
++		launchSteps: () => ipcRenderer.invoke("telemetry:launchSteps") as Promise<LaunchSteps | null>,
+ 		claimFirstOpen: () => ipcRenderer.invoke("telemetry:claimFirstOpen") as Promise<"claimed" | "ineligible" | "unknown">,
+ 		getPolicy: async () => {
+ 			const view = await ipcRenderer.invoke("telemetry:getPolicy") as TelemetryPolicyView;
+diff --git a/frontend/src/renderer/lib/bridge.ts b/frontend/src/renderer/lib/bridge.ts
+index a4cdeb2fb7..7dc0521900 100644
+--- a/frontend/src/renderer/lib/bridge.ts
++++ b/frontend/src/renderer/lib/bridge.ts
+@@ -244,6 +244,7 @@ export const aoBridge: AoBridge =
+ 			getLifetimeSessions: async () => null,
+ 			takeLaunchStart: async () => null,
+ 			takeResourceSummary: async () => null,
++			launchSteps: async () => null,
+ 			claimFirstOpen: async () => "ineligible" as const,
+ 			getPolicy: async () => ({ eventsEnabled: false, consentGeneration: "preview", updatedAt: new Date(0).toISOString(), acknowledged: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
+ 			setEventsEnabled: async () => ({ eventsEnabled: false, consentGeneration: "preview", updatedAt: new Date(0).toISOString(), acknowledged: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
+diff --git a/frontend/src/renderer/lib/launch-telemetry.test.ts b/frontend/src/renderer/lib/launch-telemetry.test.ts
+index a4b185a1b7..e01fe920f8 100644
+--- a/frontend/src/renderer/lib/launch-telemetry.test.ts
++++ b/frontend/src/renderer/lib/launch-telemetry.test.ts
+@@ -1,6 +1,7 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+-vi.mock("./bridge", () => ({ aoBridge: { telemetry: {} } }));
++const telemetry = vi.hoisted(() => ({ launchSteps: undefined as undefined | (() => Promise<unknown>) }));
++vi.mock("./bridge", () => ({ aoBridge: { telemetry } }));
+ 
+ let visibility: DocumentVisibilityState = "hidden";
+ 
+@@ -19,6 +20,7 @@ describe("launch timings", () => {
+ 
+ 	beforeEach(() => {
+ 		localStorage.clear();
++		telemetry.launchSteps = undefined;
+ 		// Main creates the window hidden, so the page starts hidden.
+ 		visibility = "hidden";
+ 		vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+@@ -39,6 +41,33 @@ describe("launch timings", () => {
+ 		expect(properties?.to_usable_ms).toBeGreaterThanOrEqual(1_200);
+ 	});
+ 
++	it("reports the first run on a data directory with main's launch steps", async () => {
++		telemetry.launchSteps = async () => ({ appReadyMs: 300, windowShownMs: 2_500, serverSpawnMs: 900, serverReadyMs: 18_000, serverReused: false });
++		const launch = await loadLaunchTelemetry();
++		setVisibility("visible");
++		launch.markLaunchUsable();
++
++		expect(await launch.launchProperties({ ...start, firstRun: true }, "1.2.3")).toMatchObject({
++			launch_kind: "first",
++			to_app_ready_ms: 300,
++			to_window_shown_ms: 2_500,
++			to_server_spawn_ms: 900,
++			to_server_ready_ms: 18_000,
++			server_reused: false,
++		});
++	});
++
++	it("sends no main launch steps for a warm launch", async () => {
++		telemetry.launchSteps = async () => ({ appReadyMs: 300, serverReadyMs: 1_000, serverReused: true });
++		const launch = await loadLaunchTelemetry();
++		setVisibility("visible");
++		launch.markLaunchUsable();
++
++		const properties = await launch.launchProperties({ kind: "warm", startedAtMs: start.startedAtMs }, "1.2.3");
++		expect(properties?.launch_kind).toBe("warm");
++		expect(properties).not.toHaveProperty("to_server_ready_ms");
++	});
++
+ 	it("sends no timings when the window is hidden after it was shown", async () => {
+ 		const launch = await loadLaunchTelemetry();
+ 		setVisibility("visible");
+diff --git a/frontend/src/renderer/lib/launch-telemetry.ts b/frontend/src/renderer/lib/launch-telemetry.ts
+index fded1791fd..e9f7e0decc 100644
+--- a/frontend/src/renderer/lib/launch-telemetry.ts
++++ b/frontend/src/renderer/lib/launch-telemetry.ts
+@@ -1,5 +1,5 @@
+ import { aoBridge } from "./bridge";
+-import type { LaunchTimingStart } from "../../shared/performance-telemetry";
++import type { LaunchSteps, LaunchTimingStart } from "../../shared/performance-telemetry";
+ 
+ /**
+  * Launch timings for ao.launches.timed. Main hands each shell page its launch
+@@ -8,7 +8,9 @@ import type { LaunchTimingStart } from "../../shared/performance-telemetry";
+  *
+  * to_visible_ms ends at the first contentful paint. to_usable_ms ends at the
+  * frame that shows the sidebar with live sessions, the same frame main's
+- * "launch timing" log line ends at (the shell's reportSessionsShown).
++ * "launch timing" log line ends at (the shell's reportSessionsShown). A cold
++ * launch also carries main's steps on the way there, so a slow launch shows
++ * whether the window, the daemon or the first workspace load took the time.
+  */
+ 
+ const LAUNCH_VERSION_KEY = "ao.telemetry.launchVersion";
+@@ -43,7 +45,7 @@ export function markLaunchUsable(): void {
+ 	resolveUsable?.(usableAtMs);
+ }
+ 
+-function readLaunchKind(kind: "cold" | "warm", appVersion: string): "cold" | "warm" | "update" {
++function readLaunchKind(start: LaunchTimingStart, appVersion: string): "first" | "cold" | "warm" | "update" {
+ 	let previous: string | null = null;
+ 	try {
+ 		previous = window.localStorage.getItem(LAUNCH_VERSION_KEY);
+@@ -51,7 +53,26 @@ function readLaunchKind(kind: "cold" | "warm", appVersion: string): "cold" | "wa
+ 	} catch {
+ 		// Without storage an update launch reads as cold.
+ 	}
+-	return kind === "cold" && previous !== null && previous !== appVersion ? "update" : kind;
++	if (start.kind === "cold" && start.firstRun) return "first";
++	return start.kind === "cold" && previous !== null && previous !== appVersion ? "update" : start.kind;
++}
++
++/** Main's steps of a cold launch, as ao.launches.timed properties. */
++async function readLaunchSteps(): Promise<Record<string, unknown>> {
++	let steps: LaunchSteps | null = null;
++	try {
++		steps = (await aoBridge.telemetry.launchSteps?.()) ?? null;
++	} catch {
++		return {};
++	}
++	if (!steps) return {};
++	return {
++		to_app_ready_ms: steps.appReadyMs,
++		to_window_shown_ms: steps.windowShownMs,
++		to_server_spawn_ms: steps.serverSpawnMs,
++		to_server_ready_ms: steps.serverReadyMs,
++		server_reused: steps.serverReused,
++	};
+ }
+ 
+ function firstContentfulPaintAt(): number | undefined {
+@@ -79,14 +100,15 @@ export async function launchProperties(
+ 	appVersion: string,
+ 	sendOnClose?: (properties: Record<string, unknown>) => void,
+ ): Promise<Record<string, unknown> | undefined> {
+-	const launchKind = readLaunchKind(start.kind, appVersion);
+-	const properties = (usableAt: number | undefined): Record<string, unknown> => {
++	const launchKind = readLaunchKind(start, appVersion);
++	const properties = (usableAt: number | undefined, steps: Record<string, unknown> = {}): Record<string, unknown> => {
+ 		if (hiddenDuringLaunch) return { launch_kind: launchKind };
+ 		const visibleAt = firstContentfulPaintAt();
+ 		return {
+ 			launch_kind: launchKind,
+ 			...(visibleAt === undefined ? {} : { to_visible_ms: visibleAt - start.startedAtMs }),
+ 			...(usableAt === undefined ? {} : { to_usable_ms: usableAt - start.startedAtMs }),
++			...steps,
+ 		};
+ 	};
+ 	let timer = 0;
+@@ -108,5 +130,7 @@ export async function launchProperties(
+ 	]);
+ 	window.clearTimeout(timer);
+ 	window.removeEventListener("pagehide", onPageHide);
+-	return sentOnClose ? undefined : properties(usableAt);
++	if (sentOnClose) return undefined;
++	// Main's steps are measured from process start, so only a cold launch has them.
++	return properties(usableAt, start.kind === "cold" ? await readLaunchSteps() : {});
+ }
+diff --git a/frontend/src/renderer/lib/performance-telemetry-properties.test.ts b/frontend/src/renderer/lib/performance-telemetry-properties.test.ts
+index 65293bf250..87b335fc5e 100644
+--- a/frontend/src/renderer/lib/performance-telemetry-properties.test.ts
++++ b/frontend/src/renderer/lib/performance-telemetry-properties.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { memoryBucket, openSessionsBucket, sanitizePerformanceProperties, uptimeBucket } from "./performance-telemetry-properties";
++import { bundleName, invokerName, memoryBucket, openSessionsBucket, sanitizePerformanceProperties, uptimeBucket } from "./performance-telemetry-properties";
+ import { sanitizeRendererProperties } from "./telemetry";
+ 
+ describe("sanitizePerformanceProperties", () => {
+@@ -13,6 +13,19 @@ describe("sanitizePerformanceProperties", () => {
+ 		})).toEqual({ launch_kind: "update", to_visible_ms: 813, to_usable_ms: 600_000 });
+ 	});
+ 
++	it("keeps the main-process launch steps and whether the server was reused", () => {
++		expect(sanitizePerformanceProperties("ao.launches.timed", {
++			launch_kind: "first",
++			to_app_ready_ms: 310.2,
++			to_window_shown_ms: 2_480,
++			to_server_spawn_ms: 950,
++			to_server_ready_ms: 18_400,
++			server_reused: false,
++			server_pid: 4321,
++		})).toEqual({ launch_kind: "first", to_app_ready_ms: 310, to_window_shown_ms: 2_480, to_server_spawn_ms: 950, to_server_ready_ms: 18_400, server_reused: false });
++		expect(sanitizePerformanceProperties("ao.launches.timed", { launch_kind: "cold", server_reused: "yes" })).toEqual({ launch_kind: "cold" });
++	});
++
+ 	it("sends no timings without a launch kind", () => {
+ 		expect(sanitizePerformanceProperties("ao.launches.timed", { launch_kind: "reload", to_usable_ms: 900 })).toEqual({});
+ 		expect(sanitizePerformanceProperties("ao.launches.timed")).toEqual({});
+@@ -24,7 +37,7 @@ describe("sanitizePerformanceProperties", () => {
+ 
+ 	it("keeps only the documented summary properties and closed values", () => {
+ 		const safe = sanitizePerformanceProperties("ao.usage.ui_performance", {
+-			measurement_schema_version: 2,
++			measurement_schema_version: 3,
+ 			flush_reason: "interval",
+ 			window_seconds: 2_700,
+ 			active_seconds: 1_200.4,
+@@ -33,6 +46,11 @@ describe("sanitizePerformanceProperties", () => {
+ 			interaction_p98_ms: 216,
+ 			slowest_area: "composer",
+ 			long_frame_top_cause: "event-listener",
++			long_frame_unlisted_ms: 412.4,
++			long_frame_frame_callbacks_ms: 30,
++			long_frame_no_script_count: 2,
++			long_frame_top_invoker: "MessagePort.onmessage",
++			long_frame_top_bundle: "SessionView",
+ 			open_sessions_bucket: "4-10",
+ 			renderer_mb_bucket: "lt512",
+ 			app_mb_bucket: "lt1024",
+@@ -42,13 +60,18 @@ describe("sanitizePerformanceProperties", () => {
+ 			script_url: "file:///app.js",
+ 		});
+ 		expect(safe).toEqual({
+-			measurement_schema_version: 2,
++			measurement_schema_version: 3,
+ 			flush_reason: "interval",
+ 			window_seconds: 2_700,
+ 			active_seconds: 1_200,
+ 			switch_cached_lt150_count: 12,
+ 			interaction_p98_ms: 216,
+ 			long_frame_top_cause: "event-listener",
++			long_frame_unlisted_ms: 412,
++			long_frame_frame_callbacks_ms: 30,
++			long_frame_no_script_count: 2,
++			long_frame_top_invoker: "MessagePort.onmessage",
++			long_frame_top_bundle: "SessionView",
+ 			open_sessions_bucket: "4-10",
+ 			renderer_mb_bucket: "lt512",
+ 			app_mb_bucket: "lt1024",
+@@ -59,10 +82,12 @@ describe("sanitizePerformanceProperties", () => {
+ 
+ 	it("drops values outside the closed lists", () => {
+ 		expect(sanitizePerformanceProperties("ao.usage.ui_performance", {
+-			measurement_schema_version: 1,
++			measurement_schema_version: 2,
+ 			flush_reason: "quit",
+ 			slowest_area: "button.send",
+-			long_frame_top_cause: "renderSidebar",
++			long_frame_top_cause: "other",
++			long_frame_top_invoker: "https://example.com/app.js",
++			long_frame_top_bundle: "/Users/someone/app.js",
+ 			open_sessions_bucket: "5",
+ 			renderer_mb_bucket: "700",
+ 			uptime_hours_bucket: 3,
+@@ -78,6 +103,27 @@ describe("sanitizePerformanceProperties", () => {
+ 	});
+ });
+ 
++describe("long frame names", () => {
++	it("reduces an entry point to its interface or tag and member", () => {
++		expect(invokerName("Window.requestAnimationFrame")).toBe("Window.requestAnimationFrame");
++		expect(invokerName("BUTTON#send-message.onclick")).toBe("BUTTON.onclick");
++		expect(invokerName("IMG[src=https://example.com/a.png].onload")).toBe("IMG.onload");
++		expect(invokerName("Response.json.then")).toBe("Response.then");
++		expect(invokerName("#secret")).toBeUndefined();
++		expect(invokerName("https://example.com/app.js")).toBeUndefined();
++		expect(invokerName("MY-ELEMENT.onclick")).toBeUndefined();
++		expect(invokerName(42)).toBeUndefined();
++	});
++
++	it("names only the app's own bundles, without their hash", () => {
++		expect(bundleName("app://renderer/assets/SessionView-BHqaR3Jk.js")).toBe("SessionView");
++		expect(bundleName("app://renderer/assets/dom-selectors-C8d_JSbT.js")).toBe("dom-selectors");
++		expect(bundleName("https://example.com/assets/SessionView-BHqaR3Jk.js")).toBeUndefined();
++		expect(bundleName("file:///Users/someone/app.js")).toBeUndefined();
++		expect(bundleName("")).toBeUndefined();
++	});
++});
++
+ describe("performance buckets", () => {
+ 	it("buckets open sessions", () => {
+ 		expect([0, 1, 3, 4, 10, 11, 30, 31].map(openSessionsBucket)).toEqual(["0", "1-3", "1-3", "4-10", "4-10", "11-30", "11-30", "31+"]);
+diff --git a/frontend/src/renderer/lib/performance-telemetry-properties.ts b/frontend/src/renderer/lib/performance-telemetry-properties.ts
+index 9bd239df13..1e879024ed 100644
+--- a/frontend/src/renderer/lib/performance-telemetry-properties.ts
++++ b/frontend/src/renderer/lib/performance-telemetry-properties.ts
+@@ -9,22 +9,61 @@ type Properties = Record<string, unknown>;
+ 
+ export const PERFORMANCE_EVENTS: ReadonlySet<string> = new Set(["ao.launches.timed", "ao.usage.ui_performance"]);
+ 
+-export const LAUNCH_KINDS = ["cold", "warm", "update"] as const;
++export const LAUNCH_KINDS = ["first", "cold", "warm", "update"] as const;
+ export const FLUSH_REASONS = ["interval", "startup"] as const;
+ /**
+- * Long Animation Frame script invoker types, "rendering" for style, layout and
+- * paint, and "other" for a frame with neither attributed.
++ * Where a long frame's time went. "rendering" is style, layout and paint;
++ * "frame-callbacks" is animation frame and observer callbacks the browser did
++ * not list; "forced-layout" is style and layout a script forced; the script
++ * invoker types are the scripts the browser listed; "unlisted" is the rest of
++ * the frame's tasks: scripts under the browser's 5 ms floor, garbage
++ * collection, parsing, other browser work and gaps between tasks.
+  */
+ export const LONG_FRAME_CAUSES = [
+ 	"rendering",
++	"frame-callbacks",
++	"forced-layout",
+ 	"event-listener",
+ 	"user-callback",
+ 	"resolve-promise",
+ 	"reject-promise",
+ 	"classic-script",
+ 	"module-script",
+-	"other",
++	"unlisted",
+ ] as const;
++
++/** The ao.usage.ui_performance property that carries a long-frame cause's milliseconds. */
++export function longFrameCauseProperty(cause: (typeof LONG_FRAME_CAUSES)[number]): string {
++	return `long_frame_${cause.replace(/-/g, "_")}_ms`;
++}
++
++/** A script entry point reduced to its interface or tag and member, such as `Window.requestAnimationFrame`. */
++const INVOKER_NAME = /^[A-Za-z][A-Za-z0-9]{0,39}(\.[A-Za-z][A-Za-z0-9]{0,63})?$/;
++/** The name of one of the app's own code bundles, such as `SessionView`. */
++const BUNDLE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
++const APP_BUNDLE_URL = /^app:\/\/renderer\/assets\/(.+)-[A-Za-z0-9_-]{8}\.js$/;
++
++/**
++ * A Long Animation Frame script invoker without ids, classes, attributes or
++ * URLs: "BUTTON#send.onclick" becomes "BUTTON.onclick",
++ * "IMG[src=...].onload" becomes "IMG.onload". Undefined for anything else.
++ */
++export function invokerName(invoker: unknown): string | undefined {
++	if (typeof invoker !== "string") return undefined;
++	const head = /^[A-Za-z][A-Za-z0-9]*/.exec(invoker)?.[0];
++	// An id, attributes or a member follow the head; anything else (a URL's "https:") is not an entry point.
++	if (!head || (invoker.length > head.length && !".#[".includes(invoker.charAt(head.length)))) return undefined;
++	const member = invoker.length > head.length ? /\.([A-Za-z][A-Za-z0-9]*)$/.exec(invoker)?.[1] : undefined;
++	const name = member ? `${head}.${member}` : head;
++	return INVOKER_NAME.test(name) ? name : undefined;
++}
++
++/** The bundle name of a script from the app's own renderer build, without its hash. Undefined for any other URL. */
++export function bundleName(sourceURL: unknown): string | undefined {
++	if (typeof sourceURL !== "string") return undefined;
++	const name = APP_BUNDLE_URL.exec(sourceURL)?.[1];
++	return name && BUNDLE_NAME.test(name) ? name : undefined;
++}
+ export const OPEN_SESSIONS_BUCKETS = ["0", "1-3", "4-10", "11-30", "31+"] as const;
+ export const MEMORY_BUCKETS = ["lt256", "lt512", "lt1024", "lt2048", "ge2048"] as const;
+ export const UPTIME_BUCKETS = ["lt1", "lt8", "lt24", "lt72", "ge72"] as const;
+@@ -49,9 +88,16 @@ export const PERFORMANCE_SUMMARY_COUNTS = [
+ 	"interaction_p98_ms",
+ 	"long_frame_count",
+ 	"long_frame_blocking_ms",
++	"long_frame_ms",
++	"long_frame_max_ms",
++	"long_frame_no_script_count",
++	...LONG_FRAME_CAUSES.map(longFrameCauseProperty),
+ 	"chat_open_count",
+ 	"chat_open_p75_ms",
+-] as const;
++];
++
++/** Main-process launch steps on a cold or first launch, in ms since the process started. */
++export const LAUNCH_STEP_PROPERTIES = ["to_app_ready_ms", "to_window_shown_ms", "to_server_spawn_ms", "to_server_ready_ms"] as const;
+ 
+ const MAX_COUNT = 10_000_000;
+ const MAX_LAUNCH_MS = 600_000;
+@@ -76,12 +122,18 @@ export function sanitizePerformanceProperties(event: string, properties?: Proper
+ 		if (candidates.launch_kind !== undefined) {
+ 			candidates.to_visible_ms = wholeNumber(properties?.to_visible_ms, MAX_LAUNCH_MS);
+ 			candidates.to_usable_ms = wholeNumber(properties?.to_usable_ms, MAX_LAUNCH_MS);
++			for (const key of LAUNCH_STEP_PROPERTIES) candidates[key] = wholeNumber(properties?.[key], MAX_LAUNCH_MS);
++			candidates.server_reused = typeof properties?.server_reused === "boolean" ? properties.server_reused : undefined;
+ 		}
+ 	} else if (event === "ao.usage.ui_performance") {
+-		candidates.measurement_schema_version = properties?.measurement_schema_version === 2 ? 2 : undefined;
++		candidates.measurement_schema_version = properties?.measurement_schema_version === 3 ? 3 : undefined;
+ 		candidates.flush_reason = oneOf(properties?.flush_reason, FLUSH_REASONS);
+ 		for (const key of PERFORMANCE_SUMMARY_COUNTS) candidates[key] = wholeNumber(properties?.[key]);
+ 		candidates.long_frame_top_cause = oneOf(properties?.long_frame_top_cause, LONG_FRAME_CAUSES);
++		candidates.long_frame_top_invoker = invokerName(properties?.long_frame_top_invoker);
++		candidates.long_frame_top_bundle = typeof properties?.long_frame_top_bundle === "string" && BUNDLE_NAME.test(properties.long_frame_top_bundle)
++			? properties.long_frame_top_bundle
++			: undefined;
+ 		candidates.open_sessions_bucket = oneOf(properties?.open_sessions_bucket, OPEN_SESSIONS_BUCKETS);
+ 		candidates.renderer_mb_bucket = oneOf(properties?.renderer_mb_bucket, MEMORY_BUCKETS);
+ 		candidates.app_mb_bucket = oneOf(properties?.app_mb_bucket, MEMORY_BUCKETS);
+diff --git a/frontend/src/renderer/lib/performance-telemetry.test.ts b/frontend/src/renderer/lib/performance-telemetry.test.ts
+index a9054bb793..ca3cc2ef8f 100644
+--- a/frontend/src/renderer/lib/performance-telemetry.test.ts
++++ b/frontend/src/renderer/lib/performance-telemetry.test.ts
+@@ -1,5 +1,5 @@
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+-import { PerformanceAccumulator, discardPerformanceWindow, percentile, renderDuration } from "./performance-telemetry";
++import { PerformanceAccumulator, discardPerformanceWindow, percentile } from "./performance-telemetry";
+ 
+ type Capture = (event: string, properties: Record<string, unknown>) => Promise<void>;
+ 
+@@ -99,39 +99,72 @@ describe("PerformanceAccumulator", () => {
+ 		expect(state.summary.longest).toEqual([]);
+ 	});
+ 
+-	it("sums long frame blocking time and names the cause that blocked longest", async () => {
++	it("splits a long frame into its phases and names the cause, entry point and bundle that took longest", async () => {
+ 		const accumulator = create();
+ 		accumulator.activity();
+-		accumulator.recordLongFrame(40, [{ invokerType: "event-listener", duration: 70 }, { invokerType: "user-callback", duration: 20 }]);
+-		accumulator.recordLongFrame(30, [{ invokerType: "user-callback", duration: 60 }, { invokerType: "https://example.com/app.js", duration: 5 }]);
+-		accumulator.recordLongFrame(10, []);
++		// A 120 ms frame: tasks until 80, frame callbacks until 100, then style, layout and paint.
++		accumulator.recordLongFrame({
++			startTime: 0,
++			duration: 120,
++			blockingDuration: 70,
++			renderStart: 80,
++			styleAndLayoutStart: 100,
++			scripts: [
++				{ invokerType: "event-listener", invoker: "BUTTON#send.onclick", sourceURL: "app://renderer/assets/SessionView-BHqaR3Jk.js", startTime: 5, duration: 40, forcedStyleAndLayoutDuration: 10 },
++				{ invokerType: "user-callback", invoker: "Window.requestAnimationFrame", sourceURL: "app://renderer/assets/index-AbCd_f12.js", startTime: 82, duration: 12 },
++			],
++		});
+ 		now += 10_000;
+ 		await accumulator.flush();
+ 
+-		expect(flushed()).toMatchObject({ long_frame_count: 3, long_frame_blocking_ms: 80, long_frame_top_cause: "user-callback" });
++		expect(flushed()).toMatchObject({
++			measurement_schema_version: 3,
++			long_frame_count: 1,
++			long_frame_blocking_ms: 70,
++			long_frame_ms: 120,
++			long_frame_max_ms: 120,
++			long_frame_no_script_count: 0,
++			long_frame_unlisted_ms: 40,
++			long_frame_event_listener_ms: 30,
++			long_frame_forced_layout_ms: 10,
++			long_frame_user_callback_ms: 12,
++			long_frame_frame_callbacks_ms: 8,
++			long_frame_rendering_ms: 20,
++			long_frame_top_cause: "unlisted",
++			long_frame_top_invoker: "BUTTON.onclick",
++			long_frame_top_bundle: "SessionView",
++		});
+ 	});
+ 
+-	it("names rendering when style, layout and paint outweigh scripts", async () => {
++	it("names rendering when style, layout and paint outweigh the rest", async () => {
+ 		const accumulator = create();
+ 		accumulator.activity();
+-		// Frames with no script long enough to be credited: rendering work only.
+-		accumulator.recordLongFrame(10, [], 55);
+-		accumulator.recordLongFrame(12, [], 58);
+-		accumulator.recordLongFrame(30, [{ invokerType: "event-listener", duration: 70 }], 8);
++		accumulator.recordLongFrame({ startTime: 0, duration: 60, renderStart: 2, styleAndLayoutStart: 5 });
++		accumulator.recordLongFrame({ startTime: 100, duration: 70, renderStart: 104, styleAndLayoutStart: 110 });
+ 		now += 10_000;
+ 		await accumulator.flush();
+ 
+-		expect(flushed()).toMatchObject({ long_frame_count: 3, long_frame_top_cause: "rendering", measurement_schema_version: 2 });
++		expect(flushed()).toMatchObject({ long_frame_count: 2, long_frame_no_script_count: 2, long_frame_max_ms: 70, long_frame_rendering_ms: 115, long_frame_top_cause: "rendering" });
++		expect(flushed()).not.toHaveProperty("long_frame_top_invoker");
+ 	});
+ 
+-	it("puts a frame's uncredited time under other, so a sliver of rendering cannot win", async () => {
++	it("keeps URLs and element details out of entry point and bundle names", async () => {
+ 		const accumulator = create();
+ 		accumulator.activity();
+-		accumulator.recordLongFrame(50, [], 2, 100);
++		accumulator.recordLongFrame({
++			startTime: 0,
++			duration: 100,
++			scripts: [
++				{ invokerType: "classic-script", invoker: "https://example.com/app.js", sourceURL: "https://example.com/app.js", duration: 50 },
++				{ invokerType: "event-listener", invoker: "IMG[src=https://example.com/a.png].onload", sourceURL: "blob:app://renderer/1234", duration: 20 },
++				{ invokerType: "a-future-type", duration: 25 },
++			],
++		});
+ 		now += 10_000;
+ 		await accumulator.flush();
+ 
+-		expect(flushed()).toMatchObject({ long_frame_top_cause: "other" });
++		expect(flushed()).toMatchObject({ long_frame_classic_script_ms: 50, long_frame_event_listener_ms: 20, long_frame_unlisted_ms: 30, long_frame_top_invoker: "IMG.onload" });
++		expect(flushed()).not.toHaveProperty("long_frame_top_bundle");
+ 	});
+ 
+ 	it("never reports a window shorter than its active time after the clock is set back", async () => {
+@@ -145,14 +178,14 @@ describe("PerformanceAccumulator", () => {
+ 		expect(flushed()).toMatchObject({ active_seconds: 240, window_seconds: 240 });
+ 	});
+ 
+-	it("drops a window saved by the version 1 format", async () => {
++	it("drops a window saved by an earlier format", async () => {
+ 		const first = create();
+ 		first.activity();
+ 		first.recordOpen({ isSwitch: true, cached: true, chatLoaded: false, visibleMs: 20, usableMs: 100 });
+ 		now += 60_000;
+ 		first.pause();
+ 		const saved = JSON.parse(localStorage.getItem("ao.telemetry.performance.v1") ?? "{}");
+-		localStorage.setItem("ao.telemetry.performance.v1", JSON.stringify({ ...saved, version: 1 }));
++		localStorage.setItem("ao.telemetry.performance.v1", JSON.stringify({ ...saved, version: 2 }));
+ 
+ 		now += 61 * 60_000;
+ 		const second = create();
+@@ -257,15 +290,3 @@ describe("percentile", () => {
+ 		expect(percentile([40, 10, 30, 20], 0.75)).toBe(30);
+ 	});
+ });
+-
+-describe("renderDuration", () => {
+-	it("measures from style and layout to the end of the frame, not from requestAnimationFrame", () => {
+-		// A 120 ms frame: rendering starts at 40 with a requestAnimationFrame script, style and layout at 90.
+-		expect(renderDuration({ startTime: 0, duration: 120, styleAndLayoutStart: 90 })).toBe(30);
+-	});
+-
+-	it("is 0 for a frame that did not render", () => {
+-		expect(renderDuration({ startTime: 0, duration: 80, styleAndLayoutStart: 0 })).toBe(0);
+-		expect(renderDuration({ startTime: 0, duration: 80 })).toBe(0);
+-	});
+-});
+diff --git a/frontend/src/renderer/lib/performance-telemetry.ts b/frontend/src/renderer/lib/performance-telemetry.ts
+index 5a8e1b2a52..2dbcb87076 100644
+--- a/frontend/src/renderer/lib/performance-telemetry.ts
++++ b/frontend/src/renderer/lib/performance-telemetry.ts
+@@ -3,7 +3,10 @@ import { aoBridge } from "./bridge";
+ import { queryClient } from "./query-client";
+ import { captureRendererEvent, isDeniedEvent, withTelemetryContext } from "./telemetry";
+ import {
++	bundleName,
++	invokerName,
+ 	LONG_FRAME_CAUSES,
++	longFrameCauseProperty,
+ 	memoryBucket,
+ 	openSessionsBucket,
+ 	uptimeBucket,
+@@ -40,7 +43,13 @@ const SWITCH_BUCKETS_MS = [150, 500, 1000] as const;
+ 
+ type Cause = (typeof LONG_FRAME_CAUSES)[number];
+ /** Script invoker types the browser reports, each its own cause. */
+-const SCRIPT_CAUSES: readonly string[] = LONG_FRAME_CAUSES.filter((cause) => cause !== "rendering" && cause !== "other");
++const SCRIPT_CAUSES: readonly string[] = LONG_FRAME_CAUSES.filter(
++	(cause) => !["rendering", "frame-callbacks", "forced-layout", "unlisted"].includes(cause),
++);
++/** Invoker types whose invoker is a script URL rather than an entry point name. */
++const URL_INVOKER_TYPES: readonly string[] = ["classic-script", "module-script"];
++/** Distinct entry points and bundles kept per window; later new ones are not counted. */
++const NAMES_KEPT = 40;
+ type SwitchBuckets = [number, number, number, number];
+ 
+ type Summary = {
+@@ -57,14 +66,26 @@ type Summary = {
+ 	longest: Array<{ id: number; ms: number }>;
+ 	longFrames: number;
+ 	longFrameBlockingMs: number;
++	/** Total and longest duration of the long frames. */
++	longFrameMs: number;
++	longFrameMaxMs: number;
++	/** Long frames the browser listed no script for. */
++	longFrameNoScript: number;
+ 	causes: Partial<Record<Cause, number>>;
++	/** Listed script time by entry point name, such as Window.requestAnimationFrame. */
++	invokers: Record<string, number>;
++	/** Listed script time by the app's own bundle name. */
++	bundles: Record<string, number>;
+ 	chatOpenMs: number[];
+ 	chatOpenSeen: number;
+ };
+ 
+ type PersistedState = {
+-	/** 2 since causes gained "rendering" and windows gained closedMs; a version 1 window is dropped. */
+-	version: 2;
++	/**
++	 * 3 since frames split into phases ("other" became "unlisted") and kept
++	 * entry points and bundles; an earlier window is dropped.
++	 */
++	version: 3;
+ 	windowStartedAt: number;
+ 	windowFlushAt: number;
+ 	/** When this state was last saved, so a later launch knows how long the app was closed. */
+@@ -100,32 +121,43 @@ const zeroSummary = (): Summary => ({
+ 	longest: [],
+ 	longFrames: 0,
+ 	longFrameBlockingMs: 0,
++	longFrameMs: 0,
++	longFrameMaxMs: 0,
++	longFrameNoScript: 0,
+ 	causes: {},
++	invokers: {},
++	bundles: {},
+ 	chatOpenMs: [],
+ 	chatOpenSeen: 0,
+ });
+ 
+ function freshState(now: number): PersistedState {
+-	return { version: 2, windowStartedAt: now, windowFlushAt: now + FLUSH_MIN_MS + Math.random() * FLUSH_JITTER_MS, closedMs: 0, summary: zeroSummary() };
++	return { version: 3, windowStartedAt: now, windowFlushAt: now + FLUSH_MIN_MS + Math.random() * FLUSH_JITTER_MS, closedMs: 0, summary: zeroSummary() };
+ }
+ 
+ const isCount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+ const isCountList = (value: unknown, max: number): value is number[] => Array.isArray(value) && value.length <= max && value.every(isCount);
+ const isBuckets = (value: unknown): value is SwitchBuckets => isCountList(value, 4) && value.length === 4;
++const isNameTotals = (value: unknown, valid: (name: string) => boolean): value is Record<string, number> =>
++	typeof value === "object" && value !== null && !Array.isArray(value) &&
++	Object.keys(value).length <= NAMES_KEPT &&
++	Object.entries(value).every(([name, ms]) => valid(name) && isCount(ms));
+ 
+ function loadState(storage: Storage, now: number): PersistedState {
+ 	try {
+ 		const parsed = JSON.parse(storage.getItem(STORAGE_KEY) ?? "null") as Partial<PersistedState> | null;
+ 		const summary = parsed?.summary as Partial<Summary> | undefined;
+ 		if (
+-			parsed?.version === 2 && isCount(parsed.windowStartedAt) && isCount(parsed.windowFlushAt) && summary &&
++			parsed?.version === 3 && isCount(parsed.windowStartedAt) && isCount(parsed.windowFlushAt) && summary &&
+ 			isBuckets(summary.switchCached) && isBuckets(summary.switchUncached) &&
+ 			isCountList(summary.switchVisibleMs, SAMPLES_KEPT) && isCountList(summary.chatOpenMs, SAMPLES_KEPT) &&
+ 			Array.isArray(summary.longest) && summary.longest.length <= LONGEST_KEPT &&
+ 			summary.longest.every((entry) => isCount(entry?.ms)) &&
+ 			typeof summary.causes === "object" && summary.causes !== null &&
+ 			Object.entries(summary.causes).every(([cause, ms]) => (LONG_FRAME_CAUSES as readonly string[]).includes(cause) && isCount(ms)) &&
+-			(["activeMs", "switchVisibleSeen", "switchDropped", "interactions", "slowInteractions", "verySlowInteractions", "longFrames", "longFrameBlockingMs", "chatOpenSeen"] as const)
++			isNameTotals(summary.invokers, (name) => invokerName(name) === name) &&
++			isNameTotals(summary.bundles, (name) => bundleName(`app://renderer/assets/${name}-00000000.js`) === name) &&
++			(["activeMs", "switchVisibleSeen", "switchDropped", "interactions", "slowInteractions", "verySlowInteractions", "longFrames", "longFrameBlockingMs", "longFrameMs", "longFrameMaxMs", "longFrameNoScript", "chatOpenSeen"] as const)
+ 				.every((key) => isCount(summary[key]))
+ 		) {
+ 			// Interaction ids restart with each page, so kept ones cannot be matched again.
+@@ -167,6 +199,13 @@ function bucketIndex(ms: number): number {
+ 
+ const BUCKET_SUFFIXES = ["lt150", "lt500", "lt1000", "ge1000"] as const;
+ 
++/** The name with the most time, or undefined when none has any. */
++function topName<K extends string>(totals: Partial<Record<K, number>>): K | undefined {
++	return (Object.entries(totals) as Array<[K, number]>)
++		.filter(([, ms]) => ms > 0)
++		.sort((a, b) => b[1] - a[1])[0]?.[0];
++}
++
+ export class PerformanceAccumulator {
+ 	private state: PersistedState;
+ 	private activeSince: number | null = null;
+@@ -237,34 +276,52 @@ export class PerformanceAccumulator {
+ 	}
+ 
+ 	/**
+-	 * Splits a long frame's time among causes: each script's run time under its
+-	 * invoker type, style, layout and paint under "rendering", and the rest of
+-	 * the frame (scripts under the browser's 5 ms floor, other browser work)
+-	 * under "other". Without the frame's duration, a frame with nothing
+-	 * credited adds its blocking time to "other".
++	 * Splits a long frame's time into causes by phase. Before rendering began:
++	 * each listed script under its invoker type, less the style and layout it
++	 * forced ("forced-layout"), and the rest of those tasks under "unlisted".
++	 * From the start of rendering to style and layout: listed scripts the same
++	 * way and the rest under "frame-callbacks". Style, layout and paint:
++	 * "rendering". The browser lists only scripts over 5 ms.
+ 	 */
+-	recordLongFrame(
+-		blockingMs: number,
+-		scripts: ReadonlyArray<{ invokerType?: string; duration: number }>,
+-		renderMs = 0,
+-		durationMs?: number,
+-	): void {
++	recordLongFrame(frame: LongFrame): void {
+ 		const summary = this.state.summary;
+-		let credited = 0;
+ 		const add = (cause: Cause, ms: number) => {
+-			if (!(ms > 0)) return;
+-			summary.causes[cause] = (summary.causes[cause] ?? 0) + ms;
+-			credited += ms;
++			if (ms > 0) summary.causes[cause] = (summary.causes[cause] ?? 0) + ms;
+ 		};
+-		summary.longFrames += 1;
+-		summary.longFrameBlockingMs += Math.max(0, blockingMs);
++		const addName = (totals: Record<string, number>, name: string | undefined, ms: number) => {
++			if (!name || !(ms > 0)) return;
++			if (totals[name] === undefined && Object.keys(totals).length >= NAMES_KEPT) return;
++			totals[name] = (totals[name] ?? 0) + ms;
++		};
++		const duration = Math.max(0, frame.duration);
++		const end = frame.startTime + duration;
++		const renderStart = frame.renderStart ?? 0;
++		const rendered = renderStart > 0;
++		const tasksEnd = rendered ? Math.min(end, renderStart) : end;
++		const styleStart = rendered && (frame.styleAndLayoutStart ?? 0) > 0 ? Math.min(end, frame.styleAndLayoutStart!) : end;
++		const scripts = frame.scripts ?? [];
++		let listedInTasks = 0;
++		let listedInCallbacks = 0;
+ 		for (const script of scripts) {
+-			const cause = SCRIPT_CAUSES.includes(script.invokerType ?? "") ? (script.invokerType as Cause) : "other";
+-			add(cause, script.duration);
++			const ms = Math.max(0, script.duration);
++			const forced = Math.min(ms, Math.max(0, script.forcedStyleAndLayoutDuration ?? 0));
++			const type = script.invokerType ?? "";
++			// A type this code does not know is still task time no cause names.
++			add(SCRIPT_CAUSES.includes(type) ? (type as Cause) : "unlisted", ms - forced);
++			add("forced-layout", forced);
++			if (rendered && (script.startTime ?? frame.startTime) >= tasksEnd) listedInCallbacks += ms;
++			else listedInTasks += ms;
++			if (!URL_INVOKER_TYPES.includes(type)) addName(summary.invokers, invokerName(script.invoker), ms);
++			addName(summary.bundles, bundleName(script.sourceURL), ms);
+ 		}
+-		add("rendering", renderMs);
+-		if (durationMs !== undefined) add("other", durationMs - credited);
+-		else if (credited === 0) add("other", blockingMs);
++		add("unlisted", tasksEnd - frame.startTime - listedInTasks);
++		if (rendered) add("frame-callbacks", styleStart - tasksEnd - listedInCallbacks);
++		add("rendering", end - styleStart);
++		summary.longFrames += 1;
++		summary.longFrameBlockingMs += Math.max(0, frame.blockingDuration ?? 0);
++		summary.longFrameMs += duration;
++		summary.longFrameMaxMs = Math.max(summary.longFrameMaxMs, duration);
++		if (scripts.length === 0) summary.longFrameNoScript += 1;
+ 	}
+ 
+ 	recordOpen(timing: OpenTiming): void {
+@@ -310,13 +367,11 @@ export class PerformanceAccumulator {
+ 		const longest = [...summary.longest].sort((a, b) => b.ms - a.ms);
+ 		// The web-vitals INP method: skip one of the longest per 50 interactions.
+ 		const p98 = longest.length ? longest[Math.min(longest.length - 1, Math.floor(summary.interactions / 50))]!.ms : 0;
+-		const topCause = (Object.entries(summary.causes) as Array<[Cause, number]>)
+-			.filter(([, ms]) => ms > 0)
+-			.sort((a, b) => b[1] - a[1])[0]?.[0];
++		const topCause = topName(summary.causes);
+ 		const resources = await this.readResources().catch(() => null);
+ 		const openSessions = this.countOpenSessions();
+ 		const properties: Record<string, unknown> = {
+-			measurement_schema_version: 2,
++			measurement_schema_version: 3,
+ 			flush_reason: reason,
+ 			// Never shorter than the active time, even after the clock was set back.
+ 			window_seconds: Math.round(Math.max(summary.activeMs, now - windowStartedAt - closedMs) / 1000),
+@@ -329,7 +384,12 @@ export class PerformanceAccumulator {
+ 			interaction_p98_ms: Math.round(p98),
+ 			long_frame_count: summary.longFrames,
+ 			long_frame_blocking_ms: Math.round(summary.longFrameBlockingMs),
++			long_frame_ms: Math.round(summary.longFrameMs),
++			long_frame_max_ms: Math.round(summary.longFrameMaxMs),
++			long_frame_no_script_count: summary.longFrameNoScript,
+ 			long_frame_top_cause: topCause,
++			long_frame_top_invoker: topName(summary.invokers),
++			long_frame_top_bundle: topName(summary.bundles),
+ 			chat_open_count: summary.chatOpenSeen,
+ 			chat_open_p75_ms: percentile(summary.chatOpenMs, 0.75),
+ 			open_sessions_bucket: openSessions === undefined ? undefined : openSessionsBucket(openSessions),
+@@ -342,6 +402,10 @@ export class PerformanceAccumulator {
+ 				}
+ 				: {}),
+ 		};
++		for (const cause of LONG_FRAME_CAUSES) {
++			const ms = summary.causes[cause];
++			if (ms) properties[longFrameCauseProperty(cause)] = Math.round(ms);
++		}
+ 		BUCKET_SUFFIXES.forEach((suffix, index) => {
+ 			properties[`switch_cached_${suffix}_count`] = summary.switchCached[index];
+ 			properties[`switch_uncached_${suffix}_count`] = summary.switchUncached[index];
+@@ -362,23 +426,27 @@ export class PerformanceAccumulator {
+ // --- Runtime: observers, input tracking and session open timing ---
+ 
+ type EventTimingEntry = PerformanceEntry & { interactionId?: number };
+-type LongFrameEntry = Pick<PerformanceEntry, "startTime" | "duration"> & {
++/** The fields of a Long Animation Frame entry and its scripts that the summary reads. */
++export type LongFrame = {
++	startTime: number;
++	duration: number;
+ 	blockingDuration?: number;
+-	/** When style and layout began; 0 for a frame that did not render. */
++	/** When rendering began; 0 for a frame that did not render. */
++	renderStart?: number;
++	/** When style and layout began; 0 for a frame that did not reach them. */
+ 	styleAndLayoutStart?: number;
+-	scripts?: Array<{ invokerType?: string; duration: number }>;
++	scripts?: ReadonlyArray<{
++		invokerType?: string;
++		/** The entry point, such as "BUTTON#send.onclick"; reduced to "BUTTON.onclick" before it is kept. */
++		invoker?: string;
++		/** Only the bundle name of the app's own code is kept. */
++		sourceURL?: string;
++		startTime?: number;
++		duration: number;
++		forcedStyleAndLayoutDuration?: number;
++	}>;
+ };
+ 
+-/**
+- * Time from the start of style and layout to the end of the frame: style,
+- * layout and paint. Not renderStart, which also covers requestAnimationFrame
+- * and observer callbacks that are already counted as scripts.
+- */
+-export function renderDuration(entry: LongFrameEntry): number {
+-	const start = entry.styleAndLayoutStart ?? 0;
+-	return start > 0 ? Math.max(0, entry.startTime + entry.duration - start) : 0;
+-}
+-
+ type PendingOpen = {
+ 	sessionId: string;
+ 	isSwitch: boolean;
+@@ -609,7 +677,7 @@ function startRuntime(): void {
+ 	// during the opt-out belong to no window.
+ 	const frameObserver = observe("long-animation-frame", (entries) => {
+ 		if (!visible()) return;
+-		for (const entry of entries as LongFrameEntry[]) accumulator.recordLongFrame(entry.blockingDuration ?? 0, entry.scripts ?? [], renderDuration(entry), entry.duration);
++		for (const entry of entries as unknown as LongFrame[]) accumulator.recordLongFrame(entry);
+ 	}, { buffered: !restarted });
+ 
+ 	const checkpoint = window.setInterval(() => {
+diff --git a/frontend/src/renderer/test/setup.ts b/frontend/src/renderer/test/setup.ts
+index 20e6a53155..1bd934e531 100644
+--- a/frontend/src/renderer/test/setup.ts
++++ b/frontend/src/renderer/test/setup.ts
+@@ -310,6 +310,7 @@ if (typeof window !== "undefined") {
+ 			getLifetimeSessions: async () => null,
+ 			takeLaunchStart: async () => null,
+ 			takeResourceSummary: async () => null,
++			launchSteps: async () => null,
+ 			claimFirstOpen: async () => "ineligible" as const,
+ 			getPolicy: async () => ({ eventsEnabled: false, consentGeneration: "test", updatedAt: new Date(0).toISOString(), acknowledged: false, state: "applied", environmentVeto: true, durabilitySupported: false }),
+ 			setEventsEnabled: async () => ({ eventsEnabled: false, consentGeneration: "test", updatedAt: new Date(0).toISOString(), acknowledged: false, state: "applied", environmentVeto: true, durabilitySupported: false }),
+diff --git a/frontend/src/shared/performance-telemetry.ts b/frontend/src/shared/performance-telemetry.ts
+index 5f7c122a07..97b3da32f4 100644
+--- a/frontend/src/shared/performance-telemetry.ts
++++ b/frontend/src/shared/performance-telemetry.ts
+@@ -3,7 +3,26 @@
+  * process creation, "warm" when a window was reopened in a running process.
+  * Main hands this to each shell page once, so a reload gets null.
+  */
+-export type LaunchTimingStart = { kind: "cold" | "warm"; startedAtMs: number };
++export type LaunchTimingStart = {
++	kind: "cold" | "warm";
++	startedAtMs: number;
++	/** A cold launch that found no database: the first run on this data directory. */
++	firstRun?: boolean;
++};
++
++/**
++ * Main-process launch steps, in ms since the process started: Electron ready,
++ * the window shown, the daemon spawned and the daemon ready. A step that has
++ * not happened is absent. serverReused is true when the app attached to a
++ * daemon that was already running instead of spawning one.
++ */
++export type LaunchSteps = {
++	appReadyMs?: number;
++	windowShownMs?: number;
++	serverSpawnMs?: number;
++	serverReadyMs?: number;
++	serverReused?: boolean;
++};
+ 
+ /** App process resource use since the previous read. Memory is the peak sample. */
+ export type ResourceSummary = {

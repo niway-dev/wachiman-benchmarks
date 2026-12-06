@@ -1,0 +1,336 @@
+diff --git a/frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx b/frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx
+index bfde398bc9..959bbed783 100644
+--- a/frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx
++++ b/frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx
+@@ -105,6 +105,33 @@ describe("optimistic message delivery", () => {
+ 		expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+ 	});
+ 
++	it("takes a file for the next message during a send and keeps it when that send lands first", async () => {
++		const sessionId = "optimistic-next-message-file";
++		const pending = pendingSend();
++		let finishStaging!: (paths: string[]) => void;
++		const stage = vi.fn(() => new Promise<string[]>((resolve) => { finishStaging = resolve; }));
++		render(
++			<TooltipProvider>
++				<ChatComposer draftSessionId={sessionId} onSend={pending.onSend} onStageAttachments={stage} />
++			</TooltipProvider>,
++		);
++		const field = await startSend(pending.onSend, "first message");
++		expect(screen.getByRole("button", { name: "Attach a file" })).toBeEnabled();
++		const next = new File([new Uint8Array([137, 80, 78, 71])], "next.png", { type: "image/png" });
++		fireEvent.paste(field, { clipboardData: { files: [next], items: [], getData: () => "", setData: () => undefined } });
++		await waitFor(() => expect(stage).toHaveBeenCalledOnce());
++
++		await act(async () => pending.resolve());
++		await waitFor(() => expect(readChatSessionDraft(sessionId).composer.delivery).toBeUndefined());
++		await act(async () => finishStaging([".ao/attachments/next.png"]));
++
++		await screen.findByLabelText("Remove next.png");
++		expect(readChatSessionDraft(sessionId).composer.attachments.map((attachment) => attachment.path)).toEqual([".ao/attachments/next.png"]);
++		fireEvent.keyDown(field, { key: "Enter" });
++		await waitFor(() => expect(pending.onSend).toHaveBeenCalledTimes(2));
++		expect(pending.onSend.mock.calls[1][0]).toContain(".ao/attachments/next.png");
++	});
++
+ 	it("sends nothing extra when Enter is pressed again on the cleared box during a send", async () => {
+ 		const sessionId = "optimistic-repeat-enter";
+ 		const pending = pendingSend();
+diff --git a/frontend/src/renderer/components/chat/ChatComposer.tsx b/frontend/src/renderer/components/chat/ChatComposer.tsx
+index 5fded18ba5..5ad2d4e337 100644
+--- a/frontend/src/renderer/components/chat/ChatComposer.tsx
++++ b/frontend/src/renderer/components/chat/ChatComposer.tsx
+@@ -926,7 +926,10 @@ export const ChatComposer = memo(function ChatComposer({
+ 	const sendConcealed = sendInFlight && !concealExpired;
+ 	const nextDraftHasChanged = Boolean(durableDelivery?.draft && composerRevision.current > durableDelivery.revision + 1);
+ 	const stripConcealed = steerInFlight && sendConcealed;
+-	const stripAttachments = (optimisticSend || nextDraftHasChanged || stripConcealed ? [] : [...visibleRetainedAttachments, ...fileAttachments.attachments]).map((file) => {
++	const sentAttachmentIds = durableDelivery?.draft?.attachments.map((attachment) => attachment.id) ?? [];
++	const stripAttachments = (stripConcealed ? [] : optimisticSend || nextDraftHasChanged
++		? fileAttachments.attachments.filter((attachment) => !sentAttachmentIds.includes(attachment.id))
++		: [...visibleRetainedAttachments, ...fileAttachments.attachments]).map((file) => {
+ 		const path = "stagedPath" in file ? file.stagedPath : "path" in file ? file.path : undefined;
+ 		const assetOrigin = remoteHost ? assetBaseUrl : assetBaseUrl ?? getApiBaseUrl();
+ 		// A cloud file's reference is no daemon path: it previews from its bytes
+@@ -950,6 +953,7 @@ export const ChatComposer = memo(function ChatComposer({
+ 	const acceptedClearFailed = composerMutation.accepted?.result.ok === false;
+ 	const draftMutationPending =
+ 		submitting || composerMutation.pending || acceptedMutationWaiting || Boolean(durableDelivery);
++	const attachBlocked = fileAttachments.preparing || (draftMutationPending && !optimisticSend);
+ 	const canRecoverDelivery = Boolean(
+ 		durableDelivery &&
+ 			(!busy || durableDelivery.state === "accepted") &&
+@@ -1167,7 +1171,7 @@ export const ChatComposer = memo(function ChatComposer({
+ 			} else if (!unsavedText.current && editor.current?.getSnapshot().text !== "") {
+ 				clearEditorView();
+ 			}
+-			if (result.draft.composer.attachments.length === 0) {
++			if (result.draft.composer.attachments.length === 0 && !fileAttachments.preparing) {
+ 				fileAttachments.clear();
+ 			} else {
+ 				for (const attachment of fileAttachments.getAttachments()) {
+@@ -2437,8 +2441,12 @@ export const ChatComposer = memo(function ChatComposer({
+ 		});
+ 	}
+ 
++	function acceptsFiles(): boolean {
++		return canAttach && !attachBlocked && !(submitInFlight.current && !optimisticSend);
++	}
++
+ 	function onPaste(event: ClipboardEvent<HTMLDivElement>) {
+-		if (!canAttach || fileAttachments.preparing || draftMutationPending || submitInFlight.current) return;
++		if (!acceptsFiles()) return;
+ 		const clipboard = event.clipboardData;
+ 		const files = Array.from(clipboard?.files ?? []);
+ 		if (files.length === 0) return;
+@@ -2450,12 +2458,8 @@ export const ChatComposer = memo(function ChatComposer({
+ 		attachFiles(files);
+ 	}
+ 
+-	function acceptsDroppedFiles(): boolean {
+-		return canAttach && !fileAttachments.preparing && !draftMutationPending && !submitInFlight.current;
+-	}
+-
+ 	function acceptDroppedFiles(files: File[]): boolean {
+-		if (!acceptsDroppedFiles() || files.length === 0) return false;
++		if (!acceptsFiles() || files.length === 0) return false;
+ 		uiUsage.attachmentAdded("drop");
+ 		attachFiles(files);
+ 		return true;
+@@ -2470,8 +2474,8 @@ export const ChatComposer = memo(function ChatComposer({
+ 
+ 	// Files dropped anywhere in the window, outside any drop zone of their own,
+ 	// land here when this is the nearest composer (see composer-drop-targets).
+-	const dropHandlersRef = useRef({ accepts: acceptsDroppedFiles, attach: acceptDroppedFiles });
+-	dropHandlersRef.current = { accepts: acceptsDroppedFiles, attach: acceptDroppedFiles };
++	const dropHandlersRef = useRef({ accepts: acceptsFiles, attach: acceptDroppedFiles });
++	dropHandlersRef.current = { accepts: acceptsFiles, attach: acceptDroppedFiles };
+ 	const dropTarget = useMemo<ComposerDropTarget>(() => ({
+ 		element: () => formRef.current,
+ 		accepts: () => dropHandlersRef.current.accepts(),
+@@ -2582,7 +2586,7 @@ export const ChatComposer = memo(function ChatComposer({
+ 			onSubmit={(event) => void submit(event, steersDraft, "button")}
+ 			data-telemetry-surface="composer"
+ 				onDragOver={(event) => {
+-					if (!canAttach || submitInFlight.current) return;
++					if (!canAttach || (submitInFlight.current && !optimisticSend)) return;
+ 					event.preventDefault();
+ 					setDragging(true);
+ 				}}
+@@ -2685,7 +2689,7 @@ export const ChatComposer = memo(function ChatComposer({
+ 											} else fileAttachments.remove(file.id);
+ 											editor.current?.focus();
+ 											}}
+-											disabled={controlsDisabled || queuedEditRecovery || draftMutationPending || fileAttachments.preparing}
++											disabled={Boolean(disabled) || queuedEditRecovery || attachBlocked}
+ 											aria-label={`Remove ${file.name}`}
+ 										>
+ 											<X aria-hidden="true" className="size-3" />
+@@ -2826,9 +2830,9 @@ export const ChatComposer = memo(function ChatComposer({
+ 									type="file"
+ 									multiple
+ 									hidden
+-									disabled={controlsDisabled}
++									disabled={Boolean(disabled) || (submitting && !optimisticSend)}
+ 									onChange={(event) => {
+-										if (!disabled && !submitInFlight.current && !draftMutationPending && !fileAttachments.preparing) {
++										if (!disabled && acceptsFiles()) {
+ 											if (event.target.files?.length) uiUsage.attachmentAdded("picker");
+ 											attachFiles(Array.from(event.target.files ?? []));
+ 										}
+@@ -2849,7 +2853,7 @@ export const ChatComposer = memo(function ChatComposer({
+ 										<OptionMenuTrigger variant="ghost"
+ 											ref={addMenuTrigger}
+ 											showCaret={false}
+-											disabled={controlsDisabled}
++											disabled={Boolean(disabled) || (submitting && !optimisticSend)}
+ 											aria-label="Add"
+ 											title="Add files or change mode"
+ 											className={cn("size-7 shrink-0 justify-center rounded-full bg-transparent p-0 text-muted-foreground hover:text-foreground data-[state=open]:text-foreground", GHOST_PILL_CLASS)}
+@@ -2870,7 +2874,7 @@ export const ChatComposer = memo(function ChatComposer({
+ 												icon={Paperclip}
+ 												title="Files"
+ 												description="Attach files to this message"
+-												disabled={queuedEditRecovery || draftMutationPending || fileAttachments.preparing}
++												disabled={queuedEditRecovery || attachBlocked}
+ 												onSelect={() => filePicker.current?.click()}
+ 											/>
+ 											{addMenuItems}
+@@ -2883,7 +2887,7 @@ export const ChatComposer = memo(function ChatComposer({
+ 										variant="quiet"
+ 										size="icon-sm"
+ 										shape="pill"
+-										disabled={controlsDisabled || queuedEditRecovery || draftMutationPending || fileAttachments.preparing}
++										disabled={Boolean(disabled) || queuedEditRecovery || attachBlocked}
+ 										onClick={() => filePicker.current?.click()}
+ 										data-telemetry-id="composer.attach"
+ 										aria-label="Attach a file"
+diff --git a/frontend/src/renderer/components/chat/SessionChatSurface.test.tsx b/frontend/src/renderer/components/chat/SessionChatSurface.test.tsx
+index 66a2f00fcc..21e22ab75a 100644
+--- a/frontend/src/renderer/components/chat/SessionChatSurface.test.tsx
++++ b/frontend/src/renderer/components/chat/SessionChatSurface.test.tsx
+@@ -59,6 +59,7 @@ const {
+ 	workspacePathsState: { paths: [] as string[] },
+ 	conversationCommandState: {
+ 		busy: false,
++		resumingAgent: false,
+ 		send: vi.fn(),
+ 		chooseSettings: vi.fn(),
+ 		pendingAcceptedTurnId: undefined as string | undefined,
+@@ -326,6 +327,7 @@ beforeEach(() => {
+ 	conversationState.loadOlder = vi.fn();
+ 	conversationCommandState.send = vi.fn().mockResolvedValue({});
+ 	conversationCommandState.busy = false;
++	conversationCommandState.resumingAgent = false;
+ 	conversationCommandState.pendingAcceptedTurnId = undefined;
+ 	conversationCommandState.acknowledgeAcceptedTurn.mockReset();
+ 	conversationCommandState.echoBeforeSend.mockReset();
+@@ -352,10 +354,15 @@ describe("SessionChatSurface recovery", () => {
+ 		expect(conversationCommandArgs.at(-1)).toEqual([target.id, undefined, terminated, false, undefined]);
+ 	});
+ 
+-	it("takes files only once an archived session is back", () => {
++	it("takes files in an archived session once the restore its message runs is under way", () => {
+ 		const client = new QueryClient();
+-		const view = render(<Wrapper client={client}><SessionChatSurface session={{ ...session, isTerminated: true }} /></Wrapper>);
++		const archived = { ...session, isTerminated: true };
++		const view = render(<Wrapper client={client}><SessionChatSurface session={archived} /></Wrapper>);
+ 		expect(sideMocks.stageAttachments).toBeUndefined();
++		conversationCommandState.resumingAgent = true;
++		view.rerender(<Wrapper client={client}><SessionChatSurface session={{ ...archived }} /></Wrapper>);
++		expect(sideMocks.stageAttachments).toEqual(expect.any(Function));
++		conversationCommandState.resumingAgent = false;
+ 		view.rerender(<Wrapper client={client}><SessionChatSurface session={session} /></Wrapper>);
+ 		expect(sideMocks.stageAttachments).toEqual(expect.any(Function));
+ 	});
+diff --git a/frontend/src/renderer/components/chat/SessionChatSurface.tsx b/frontend/src/renderer/components/chat/SessionChatSurface.tsx
+index 7a8f085d52..3ff97c321f 100644
+--- a/frontend/src/renderer/components/chat/SessionChatSurface.tsx
++++ b/frontend/src/renderer/components/chat/SessionChatSurface.tsx
+@@ -951,8 +951,8 @@ export const SessionChatSurface = memo(function SessionChatSurface({
+ 				filePathsLoading={filePathsLoading}
+ 				localEchos={localEchos}
+ 				// An archived session's worktree is gone until the restore its first message
+-				// runs, so files are taken once it is back, as an archived Cloud chat does.
+-				onStageAttachments={sessionIsActive(session) ? stageAttachments : undefined}
++				// runs, so files are taken once that restore is under way and staged once it is back.
++				onStageAttachments={sessionIsActive(session) || commands.resumingAgent ? stageAttachments : undefined}
+ 				nativeImages={can(renderSnapshot, "images")}
+ 				// Gated on what the daemon advertises, so the control is never drawn for a
+ 				// harness that cannot steer. The refusal check stays as a backstop: it
+diff --git a/frontend/src/renderer/hooks/useConversation.test.tsx b/frontend/src/renderer/hooks/useConversation.test.tsx
+index ca3335bd36..1cae98f555 100644
+--- a/frontend/src/renderer/hooks/useConversation.test.tsx
++++ b/frontend/src/renderer/hooks/useConversation.test.tsx
+@@ -30,6 +30,7 @@ import {
+ 	useConversationCommands,
+ 	useConversationConfigOptions,
+ 	useConversationSkills,
++	useStageAttachments,
+ 	toSnapshot,
+ } from "./useConversation";
+ import { workspaceQueryKey } from "./useWorkspaceQuery";
+@@ -1711,6 +1712,57 @@ describe("controller recovery", () => {
+ 			expect(sentIds()).toEqual(["m1"]);
+ 		});
+ 
++		it("stages a file taken during the restore only once the restore is done", async () => {
++			const ATTACHMENTS = "/api/v1/sessions/{sessionId}/attachments";
++			const restored = deferred<{ data: object; error: undefined }>();
++			postMock.mockImplementation((path: string) => path === RESTORE
++				? restored.promise
++				: Promise.resolve({ data: path === ATTACHMENTS ? { paths: [".ao/attachments/a.png"] } : { turnId: "turn-1", state: "running" }, error: undefined }));
++			const queryClient = archivedClient();
++			const { result } = renderHook(() => ({ commands: useConversationCommands("ao-1", undefined, true), stage: useStageAttachments("ao-1") }), {
++				wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>,
++			});
++
++			let sending: Promise<unknown> = Promise.resolve();
++			act(() => {
++				sending = result.current.commands.send({ text: "pick this up", clientMessageId: "m1" });
++			});
++			await waitFor(() => expect(paths()).toEqual([RESTORE]));
++			const staging = result.current.stage([{ mimeType: "image/png", data: "iVBORw0KGgo=" }]);
++			await act(async () => {});
++			expect(paths()).toEqual([RESTORE]);
++
++			await act(async () => {
++				restored.resolve({ data: {}, error: undefined });
++				await sending;
++			});
++			await expect(staging).resolves.toEqual([".ao/attachments/a.png"]);
++			expect(paths().indexOf(RESTORE)).toBeLessThan(paths().indexOf(ATTACHMENTS));
++		});
++
++		it("stages nothing when the restore fails", async () => {
++			apiErrorMessageMock.mockImplementation((error: { message?: string }, fallback: string) => error?.message ?? fallback);
++			const restored = deferred<{ data: undefined; error: object; response: { status: number } }>();
++			postMock.mockImplementation((path: string) => path === RESTORE ? restored.promise : Promise.reject(new Error(`unexpected ${path}`)));
++			const queryClient = archivedClient();
++			const { result } = renderHook(() => ({ commands: useConversationCommands("ao-1", undefined, true), stage: useStageAttachments("ao-1") }), {
++				wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>,
++			});
++
++			let sending: Promise<unknown> = Promise.resolve();
++			act(() => {
++				sending = result.current.commands.send({ text: "keep me", clientMessageId: "m1" }).catch(() => undefined);
++			});
++			await waitFor(() => expect(paths()).toEqual([RESTORE]));
++			const staging = result.current.stage([{ mimeType: "image/png", data: "iVBORw0KGgo=" }]).catch((error: unknown) => error);
++			await act(async () => {
++				restored.resolve({ data: undefined, error: { code: "WORKSPACE_RESTORE_FAILED", message: "Workspace restore failed" }, response: { status: 500 } });
++				await sending;
++			});
++			expect(await staging).toMatchObject({ code: "SESSION_RESTORE_FAILED" });
++			expect(paths()).toEqual([RESTORE]);
++		});
++
+ 		it("sends nothing and keeps the session archived when the restore fails", async () => {
+ 			apiErrorMessageMock.mockImplementation((error: { message?: string }, fallback: string) => error?.message ?? fallback);
+ 			postMock.mockResolvedValue({ data: undefined, error: { code: "WORKSPACE_RESTORE_FAILED", message: "Workspace restore failed" }, response: { status: 500 } });
+diff --git a/frontend/src/renderer/hooks/useConversation.ts b/frontend/src/renderer/hooks/useConversation.ts
+index edec0fd153..d518f9c270 100644
+--- a/frontend/src/renderer/hooks/useConversation.ts
++++ b/frontend/src/renderer/hooks/useConversation.ts
+@@ -970,6 +970,8 @@ export function useProviderSwitchCommand(sessionId: string, hostId?: string) {
+ /** Restoring an archived session before its message failed, so the message never left. ChatComposer treats this code as a definitive refusal. */
+ const SESSION_RESTORE_FAILED = "SESSION_RESTORE_FAILED";
+ 
++const restoresInFlight = new Map<string, Promise<void>>();
++
+ /**
+  * Commands against a conversation. Each refetches the snapshot on success.
+  * `turnActive` and `activeTurnId` come from the caller's snapshot: reading the
+@@ -1245,11 +1247,19 @@ export function useConversationCommands(
+ 			// The daemon refuses to resume a terminated session. Only a restore, which
+ 			// also brings its worktree back, can start it again.
+ 			if (terminated) {
+-				const restored = await restoreSession(sessionId as string, hostId);
+-				// Restored meanwhile from another window or device: it is live, as asked.
+-				const alreadyLive = restored.status === "error" && restored.code === "SESSION_NOT_RESTORABLE";
+-				if (restored.status !== "success" && !alreadyLive) {
+-					throw Object.assign(new Error(restored.message), { code: SESSION_RESTORE_FAILED });
++				const key = `${hostId ?? "local"}:${sessionId}`;
++				const restore = restoreSession(sessionId as string, hostId).then((restored) => {
++					// Restored meanwhile from another window or device: it is live, as asked.
++					const alreadyLive = restored.status === "error" && restored.code === "SESSION_NOT_RESTORABLE";
++					if (restored.status !== "success" && !alreadyLive) {
++						throw Object.assign(new Error(restored.message), { code: SESSION_RESTORE_FAILED });
++					}
++				});
++				restoresInFlight.set(key, restore);
++				try {
++					await restore;
++				} finally {
++					restoresInFlight.delete(key);
+ 				}
+ 				// Stay pending until the chat reads the live agent: its cached snapshot
+ 				// still says stopped, which would flash as a crash. A send that restored
+@@ -2425,6 +2435,7 @@ export function useStageAttachments(sessionId: string | undefined, hostId?: stri
+ 			// A file too large to inline is streamed from disk to this session's
+ 			// daemon first, and the request names the upload.
+ 			const wire = await toWireAttachments(attachments, hostId, signal);
++			await restoresInFlight.get(`${hostId ?? "local"}:${sessionId}`);
+ 			const { data, error } = await clientForSessionHost(hostId).POST("/api/v1/sessions/{sessionId}/attachments", {
+ 				params: { path: { sessionId } },
+ 				// The daemon names staged files itself; only the bytes go.

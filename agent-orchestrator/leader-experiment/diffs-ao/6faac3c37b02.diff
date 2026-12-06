@@ -1,0 +1,1206 @@
+diff --git a/packages/mobile/app/_layout.tsx b/packages/mobile/app/_layout.tsx
+index 4176d30d63..4d69d2b85a 100644
+--- a/packages/mobile/app/_layout.tsx
++++ b/packages/mobile/app/_layout.tsx
+@@ -17,6 +17,8 @@ import { TelemetryManager } from "../lib/TelemetryManager";
+ import { rootTouchStart } from "../lib/touchOutside";
+ import { PushManager } from "../lib/PushManager";
+ import { UpdatesManager } from "../lib/UpdatesManager";
++import { UpdateScreen } from "../lib/UpdateScreen";
++import { UpdateRouteKeeper } from "../lib/UpdateRouteKeeper";
+ import { StoreUpdateManager } from "../lib/StoreUpdateManager";
+ import { boardTitle } from "../lib/board-tabs";
+ import { GLASS_HEADER_OPTIONS, stackScreenOptions } from "../lib/stackScreenOptions";
+@@ -176,6 +178,8 @@ function Shell() {
+ 			<TelemetryManager />
+ 			<PushManager />
+ 			<UpdatesManager />
++			<UpdateScreen />
++			<UpdateRouteKeeper />
+ 			<StoreUpdateManager />
+ 			<OnboardingGate />
+ 			{/* The navigator paints surfaces of its own, and it reads them from *its*
+diff --git a/packages/mobile/app/settings/index.tsx b/packages/mobile/app/settings/index.tsx
+index 738861084b..e79951ef27 100644
+--- a/packages/mobile/app/settings/index.tsx
++++ b/packages/mobile/app/settings/index.tsx
+@@ -60,6 +60,8 @@ import { useTheme, useThemeState } from "../../lib/ThemeProvider";
+ import { preferenceLabel, type ThemePreference } from "../../lib/themePreference";
+ import { ToastHost, type ToastController } from "../../lib/Toast";
+ import { checkAndDownload, describeUpdateRow, type UpdateOutcome } from "../../lib/updates";
++import { applyUpdate } from "../../lib/updateScreenState";
++import { reloadIntoUpdate } from "../../lib/updateResumeStore";
+ import { useToast } from "../../lib/useToast";
+ import { VERSION_FLOOR } from "../../lib/versionFloor";
+ import { getThemeDefinition } from "../../../shared/theme/palettes";
+@@ -459,7 +461,7 @@ function SoftwareUpdateRow() {
+ 			return;
+ 		}
+ 		if (row.action === "restart") {
+-			try { await Updates.reloadAsync(); } catch (error) { console.warn("[updates] reload failed", error); }
++			try { await applyUpdate({ reloadAsync: reloadIntoUpdate }); } catch (error) { console.warn("[updates] reload failed", error); }
+ 			return;
+ 		}
+ 		if (row.action !== "check") return;
+diff --git a/packages/mobile/lib/UpdateMascot.tsx b/packages/mobile/lib/UpdateMascot.tsx
+new file mode 100644
+index 0000000000..c50a7e3f61
+--- /dev/null
++++ b/packages/mobile/lib/UpdateMascot.tsx
+@@ -0,0 +1,236 @@
++import { useEffect } from "react";
++import { StyleSheet, View } from "react-native";
++import Animated, {
++	cancelAnimation,
++	Easing,
++	useAnimatedStyle,
++	useSharedValue,
++	withRepeat,
++	withTiming,
++	type SharedValue,
++} from "react-native-reanimated";
++import Svg, { Circle, G, Line, Path, Rect } from "react-native-svg";
++
++import { eyesAt, glowAt, hopAt, LOOP_MS, sparkleAt, SPARKLE_COUNT, wandAt } from "./updateMascotPose";
++import { useReducedMotion } from "./useReducedMotion";
++
++// `assets/mascot.png`, redrawn as parts so each can move: the body (with trunk
++// and legs), the eyes, and the arm holding the wand. Coordinates are the PNG's
++// own 512x447 pixel grid, so the drawing can be checked against the artwork
++// shape for shape. The frame is padded beyond the PNG on the top and right for
++// the sparkles, and centred on body + wand rather than on the body alone.
++const VB = { x: -40, y: -80, w: 540, h: 530 };
++const VIEWBOX = `${VB.x} ${VB.y} ${VB.w} ${VB.h}`;
++
++// Sampled from the PNG.
++const C = {
++	body: "#79B0DC",
++	light: "#A9CDEB",
++	shade: "#2C3E6B",
++	eye: "#1F2A3C",
++	wandLight: "#DCE6EA",
++	wandDark: "#7E8BB0",
++	glow: "#FFE58A",
++	spark: ["#FFE08A", "#CFE7FF"],
++} as const;
++
++// The PNG draws its depth as a dark edge along the right and bottom of each
++// block; a dark copy of the shape offset by this much reproduces it.
++const DEPTH = 6;
++
++const BODY_RECTS: readonly [number, number, number, number][] = [
++	[75, 159, 243, 219], // head and body
++	[12, 242, 70, 58], // trunk root
++	[12, 300, 46, 50], // trunk
++	[75, 370, 36, 46], // legs
++	[135, 370, 33, 46],
++	[228, 370, 33, 46],
++	[285, 370, 33, 46],
++];
++const HIGHLIGHT_RECTS: readonly [number, number, number, number][] = [
++	[75, 159, 243, 6],
++	[75, 159, 6, 83],
++	[12, 242, 63, 6],
++	[12, 242, 6, 108],
++];
++const EYES: readonly [number, number][] = [
++	[129, 213],
++	[251, 213],
++];
++const EYE_W = 27;
++const EYE_H = 33;
++const GLANCE = 7;
++const HOP = 30;
++
++// The arm starts inside the body so rotating it never opens a seam at the
++// shoulder; its depth edge starts at the body's edge so it never darkens the body.
++const ARM_FILL = "M296 240 H390 Q406 240 404 258 Q400 282 370 286 H296 Z";
++const ARM_DEPTH = "M318 240 H390 Q406 240 404 258 Q400 282 370 286 H318 Z";
++const HAND = { cx: 377, cy: 229, r: 27 };
++const SHOULDER = { x: 318, y: 262 };
++const TIP = { x: 440, y: 34 };
++const FEET = { x: 200, y: 416 };
++
++const STAR = "M0 -10 C1.6 -1.6 1.6 -1.6 10 0 C1.6 1.6 1.6 1.6 0 10 C-1.6 1.6 -1.6 1.6 -10 0 C-1.6 -1.6 -1.6 -1.6 0 -10 Z";
++
++export function UpdateMascot({ size = 200, shadowColor }: { size?: number; shadowColor: string }) {
++	const reduceMotion = useReducedMotion();
++	const clock = useSharedValue(0);
++
++	useEffect(() => {
++		if (reduceMotion) {
++			cancelAnimation(clock);
++			clock.value = 0;
++			return;
++		}
++		clock.value = 0;
++		clock.value = withRepeat(withTiming(LOOP_MS, { duration: LOOP_MS, easing: Easing.linear }), -1, false);
++		return () => cancelAnimation(clock);
++	}, [reduceMotion, clock]);
++
++	const k = size / VB.w;
++	const px = (x: number) => (x - VB.x) * k;
++	const py = (y: number) => (y - VB.y) * k;
++	const height = VB.h * k;
++
++	const hopStyle = useAnimatedStyle(() => {
++		const { lift, squash } = hopAt(clock.value);
++		return {
++			transform: [{ translateY: -lift * HOP * k }, { scaleX: 1 + 0.05 * squash }, { scaleY: 1 - 0.07 * squash }],
++		};
++	});
++	const shadowStyle = useAnimatedStyle(() => {
++		const { lift } = hopAt(clock.value);
++		return { opacity: 1 - 0.55 * lift, transform: [{ scaleX: 1 - 0.3 * lift }] };
++	});
++	const armStyle = useAnimatedStyle(() => ({ transform: [{ rotate: `${wandAt(clock.value)}deg` }] }));
++	const eyeStyle = useAnimatedStyle(() => {
++		const { open, glance } = eyesAt(clock.value);
++		return { transform: [{ translateX: glance * GLANCE * k }, { scaleY: open }] };
++	});
++	const glowStyle = useAnimatedStyle(() => {
++		const g = glowAt(clock.value);
++		return { opacity: 0.18 + 0.3 * g, transform: [{ scale: 0.75 + 0.45 * g }] };
++	});
++
++	const glowSize = 54 * k;
++
++	return (
++		<View
++			style={{ width: size, height }}
++			accessible
++			accessibilityRole="image"
++			accessibilityLabel="Orchestrator mascot"
++		>
++			<Animated.View
++				style={[
++					styles.abs,
++					{
++						left: px(FEET.x - 130),
++						top: py(FEET.y + 4),
++						width: 260 * k,
++						height: 20 * k,
++						borderRadius: 10 * k,
++						backgroundColor: shadowColor,
++					},
++					shadowStyle,
++				]}
++			/>
++			<Animated.View style={[StyleSheet.absoluteFill, { transformOrigin: [px(FEET.x), py(FEET.y), 0] }, hopStyle]}>
++				<Svg width={size} height={height} viewBox={VIEWBOX}>
++					<G transform={`translate(${DEPTH} ${DEPTH})`} fill={C.shade}>
++						{BODY_RECTS.map(([x, y, w, h]) => (
++							<Rect key={`d${x},${y}`} x={x} y={y} width={w} height={h} />
++						))}
++					</G>
++					<G fill={C.body}>
++						{BODY_RECTS.map(([x, y, w, h]) => (
++							<Rect key={`b${x},${y}`} x={x} y={y} width={w} height={h} />
++						))}
++					</G>
++					<G fill={C.light}>
++						{HIGHLIGHT_RECTS.map(([x, y, w, h]) => (
++							<Rect key={`h${x},${y},${w}`} x={x} y={y} width={w} height={h} />
++						))}
++					</G>
++				</Svg>
++				{EYES.map(([x, y]) => (
++					<Animated.View
++						key={x}
++						style={[
++							styles.abs,
++							{ left: px(x), top: py(y), width: EYE_W * k, height: EYE_H * k, borderRadius: 2 * k, backgroundColor: C.eye },
++							eyeStyle,
++						]}
++					/>
++				))}
++				<Animated.View
++					style={[StyleSheet.absoluteFill, { transformOrigin: [px(SHOULDER.x), py(SHOULDER.y), 0] }, armStyle]}
++				>
++					<Svg width={size} height={height} viewBox={VIEWBOX}>
++						<Path d={ARM_DEPTH} fill={C.shade} transform={`translate(${DEPTH} ${DEPTH})`} />
++						<Circle cx={HAND.cx + DEPTH} cy={HAND.cy + DEPTH} r={HAND.r} fill={C.shade} />
++						<Path d={ARM_FILL} fill={C.body} />
++						<Circle cx={HAND.cx} cy={HAND.cy} r={HAND.r} fill={C.body} />
++						<Rect x={318} y={240} width={28} height={5} fill={C.light} />
++						<Line x1={366} y1={248} x2={TIP.x} y2={TIP.y} stroke={C.wandDark} strokeWidth={13} strokeLinecap="round" />
++						<Line x1={363} y1={247} x2={TIP.x - 3} y2={TIP.y - 1} stroke={C.wandLight} strokeWidth={7} strokeLinecap="round" />
++					</Svg>
++					<Animated.View
++						style={[
++							styles.abs,
++							{
++								left: px(TIP.x) - glowSize / 2,
++								top: py(TIP.y) - glowSize / 2,
++								width: glowSize,
++								height: glowSize,
++								borderRadius: glowSize / 2,
++								backgroundColor: C.glow,
++							},
++							glowStyle,
++						]}
++					/>
++					{reduceMotion
++						? null
++						: Array.from({ length: SPARKLE_COUNT }, (_, i) => (
++								<Sparkle key={i} index={i} clock={clock} k={k} left={px(TIP.x)} top={py(TIP.y)} />
++							))}
++				</Animated.View>
++			</Animated.View>
++		</View>
++	);
++}
++
++function Sparkle({
++	index,
++	clock,
++	k,
++	left,
++	top,
++}: {
++	index: number;
++	clock: SharedValue<number>;
++	k: number;
++	left: number;
++	top: number;
++}) {
++	const side = (index % 2 === 0 ? 26 : 18) * k;
++	const style = useAnimatedStyle(() => {
++		const s = sparkleAt(clock.value, index);
++		return {
++			opacity: s.opacity,
++			transform: [{ translateX: s.x * k }, { translateY: s.y * k }, { rotate: `${s.rotate}deg` }, { scale: s.scale }],
++		};
++	});
++	return (
++		<Animated.View style={[styles.abs, { left: left - side / 2, top: top - side / 2, width: side, height: side }, style]}>
++			<Svg width={side} height={side} viewBox="-10 -10 20 20">
++				<Path d={STAR} fill={C.spark[index % 2]} />
++			</Svg>
++		</Animated.View>
++	);
++}
++
++const styles = StyleSheet.create({
++	abs: { position: "absolute" },
++});
+diff --git a/packages/mobile/lib/UpdateRouteKeeper.tsx b/packages/mobile/lib/UpdateRouteKeeper.tsx
+new file mode 100644
+index 0000000000..02f094f267
+--- /dev/null
++++ b/packages/mobile/lib/UpdateRouteKeeper.tsx
+@@ -0,0 +1,51 @@
++import { useGlobalSearchParams, usePathname, useRootNavigationState, useRouter, useSegments, type Href } from "expo-router";
++import { useEffect, useRef, useState } from "react";
++
++import { useApp } from "./store";
++import { classifyRoute, restoreAction } from "./updateResume";
++import { setCurrentPage, takeResumeRoute } from "./updateResumeStore";
++
++// Headless, mounted once in the root layout. Two jobs around an OTA restart:
++//
++//   - Keeps updateResumeStore told which page the user is on, so the restart
++//     can save it. Sheets and onboarding leave the previous page in place.
++//   - On launch, reopens the page a restart saved, once navigation and the saved
++//     config are ready. Pushed over the board, so Back still leads home; if the
++//     reload came back on some other page (expo-router reopens the last deep
++//     link after a reload), that page is replaced.
++export function UpdateRouteKeeper(): null {
++	const router = useRouter();
++	const pathname = usePathname();
++	const segments = useSegments();
++	const params = useGlobalSearchParams();
++	const navState = useRootNavigationState();
++	const { config } = useApp();
++
++	useEffect(() => {
++		const route = classifyRoute(pathname, segments, params);
++		if (route.kind === "page") setCurrentPage(route.href);
++		else if (route.kind === "root") setCurrentPage(null);
++	}, [pathname, segments, params]);
++
++	const [saved, setSaved] = useState<string | null | undefined>(undefined);
++	useEffect(() => {
++		void takeResumeRoute().then(setSaved);
++	}, []);
++
++	const restored = useRef(false);
++	useEffect(() => {
++		if (restored.current || saved === undefined) return;
++		if (saved === null) {
++			restored.current = true;
++			return;
++		}
++		if (!navState?.key) return; // wait until navigation can accept routes
++		if (config === null) return; // the page may need the paired machine; wait for the store's first load
++		restored.current = true;
++		const action = restoreAction(pathname, saved);
++		if (action === "push") router.push(saved as Href);
++		else if (action === "replace") router.replace(saved as Href);
++	}, [saved, navState?.key, config, pathname, router]);
++
++	return null;
++}
+diff --git a/packages/mobile/lib/UpdateScreen.tsx b/packages/mobile/lib/UpdateScreen.tsx
+new file mode 100644
+index 0000000000..89722da767
+--- /dev/null
++++ b/packages/mobile/lib/UpdateScreen.tsx
+@@ -0,0 +1,125 @@
++import { useEffect, useSyncExternalStore } from "react";
++import { Modal, StyleSheet, Text, useWindowDimensions, View } from "react-native";
++import Animated, {
++	cancelAnimation,
++	Easing,
++	useAnimatedStyle,
++	useSharedValue,
++	withRepeat,
++	withTiming,
++} from "react-native-reanimated";
++import { useSafeAreaInsets } from "react-native-safe-area-context";
++
++import { useTheme, useThemeState } from "./ThemeProvider";
++import { space, type } from "./tokens";
++import { Button } from "./ui";
++import { UpdateMascot } from "./UpdateMascot";
++import {
++	applyUpdate,
++	dismissUpdateScreen,
++	getUpdateScreen,
++	subscribeUpdateScreen,
++	type UpdateScreenPhase,
++} from "./updateScreenState";
++import { reloadIntoUpdate } from "./updateResumeStore";
++import { useReducedMotion } from "./useReducedMotion";
++
++const BAR_W = 168;
++const SEGMENT_W = 48;
++
++/**
++ * Full-screen "update ready" moment: once an over-the-air update has downloaded,
++ * the mascot hops and waves its wand over a Restart button. The app restarts
++ * only on that tap; Not now (or Android back) returns to the app. Mounted once
++ * in the root layout; raised through updateScreenState.ts.
++ *
++ * A Modal rather than an absolute overlay: Settings is a native form sheet, and
++ * a view in the root hierarchy would sit underneath it.
++ */
++export function UpdateScreen() {
++	const screen = useSyncExternalStore(subscribeUpdateScreen, getUpdateScreen);
++	return (
++		<Modal
++			visible={screen.visible}
++			transparent
++			animationType="fade"
++			statusBarTranslucent
++			navigationBarTranslucent
++			onRequestClose={dismissUpdateScreen}
++		>
++			{screen.visible ? <UpdateScreenBody phase={screen.phase} /> : null}
++		</Modal>
++	);
++}
++
++function UpdateScreenBody({ phase }: { phase: UpdateScreenPhase }) {
++	const t = useTheme();
++	const { scheme } = useThemeState();
++	const { width } = useWindowDimensions();
++	const insets = useSafeAreaInsets();
++	const restarting = phase === "restarting";
++
++	return (
++		<View
++			style={[styles.root, { backgroundColor: t.bgBase, paddingBottom: insets.bottom + space.lg }]}
++			accessibilityViewIsModal
++		>
++			<View style={styles.stage}>
++				<UpdateMascot
++					size={Math.min(260, width * 0.64)}
++					shadowColor={scheme === "dark" ? "rgba(255,255,255,0.08)" : "rgba(10,11,13,0.10)"}
++				/>
++				<Text style={[styles.title, { color: t.textPrimary }]} accessibilityRole="header">
++					Update ready
++				</Text>
++				{/* Both blocks below stay laid out in either phase and only swap
++				    visibility, so nothing moves when the buttons give way to the
++				    progress line. */}
++				<View style={!restarting && styles.hidden} importantForAccessibility={restarting ? "auto" : "no-hide-descendants"}>
++					<View style={[styles.track, { backgroundColor: t.bgSubtle }]}>
++						{restarting ? <Segment color={t.textSecondary} /> : null}
++					</View>
++					<Text style={[styles.status, { color: t.textSecondary }]} accessibilityLiveRegion="polite">
++						{restarting ? "Restarting…" : " "}
++					</Text>
++				</View>
++			</View>
++			<View
++				style={[styles.actions, restarting && styles.hidden]}
++				pointerEvents={restarting ? "none" : "auto"}
++				importantForAccessibility={restarting ? "no-hide-descendants" : "auto"}
++			>
++				<Button
++					title="Restart to update"
++					onPress={() => {
++						applyUpdate({ reloadAsync: reloadIntoUpdate }).catch((e) => console.warn("[updates] reload failed", e));
++					}}
++				/>
++				<Button title="Not now" variant="ghost" onPress={dismissUpdateScreen} />
++			</View>
++		</View>
++	);
++}
++
++function Segment({ color }: { color: string }) {
++	const reduceMotion = useReducedMotion();
++	const x = useSharedValue(0);
++	useEffect(() => {
++		if (reduceMotion) return;
++		x.value = withRepeat(withTiming(1, { duration: 1100, easing: Easing.inOut(Easing.quad) }), -1, true);
++		return () => cancelAnimation(x);
++	}, [reduceMotion, x]);
++	const style = useAnimatedStyle(() => ({ transform: [{ translateX: x.value * (BAR_W - SEGMENT_W) }] }));
++	return <Animated.View style={[styles.fill, { width: SEGMENT_W, backgroundColor: color }, style]} />;
++}
++
++const styles = StyleSheet.create({
++	root: { flex: 1, paddingHorizontal: space.xxl },
++	stage: { flex: 1, alignItems: "center", justifyContent: "center" },
++	title: { ...type.title2, marginTop: space.xxl, textAlign: "center" },
++	track: { width: BAR_W, height: 3, borderRadius: 1.5, overflow: "hidden", marginTop: space.lg },
++	fill: { height: 3, borderRadius: 1.5 },
++	status: { ...type.footnote, marginTop: space.sm, textAlign: "center" },
++	actions: { alignSelf: "stretch", gap: space.sm },
++	hidden: { opacity: 0 },
++});
+diff --git a/packages/mobile/lib/UpdatesManager.tsx b/packages/mobile/lib/UpdatesManager.tsx
+index 1fffdb6ac3..04e6fc399a 100644
+--- a/packages/mobile/lib/UpdatesManager.tsx
++++ b/packages/mobile/lib/UpdatesManager.tsx
+@@ -1,17 +1,28 @@
+ import * as Updates from "expo-updates";
+ import { useEffect, useRef } from "react";
+ import { AppState } from "react-native";
+-import { checkAndDownload, onForeground } from "./updates";
++import { checkAndDownload, onForeground, shouldOfferUpdate } from "./updates";
++import { showUpdateReady } from "./updateScreenState";
+ 
+-// Headless, mounted once in the root layout. After the app has been in the
+-// background a while, a resume applies a downloaded update (the JS reloads and
+-// reconnects; sessions live in the daemon) or checks for one and downloads it
+-// silently. Short absences never interrupt the user.
++// Headless, mounted once in the root layout. Whenever an update finishes
++// downloading — natively at launch, on a resume check, or from Settings — it
++// raises the update screen, which restarts only when the user taps Restart.
++// After the app has been in the background a while, a resume offers a pending
++// update again (if it was put off) or checks for a new one in the background.
+ export function UpdatesManager(): null {
+-	const { isUpdatePending } = Updates.useUpdates();
++	const { isUpdatePending, downloadedUpdate } = Updates.useUpdates();
+ 	const pending = useRef(isUpdatePending);
+ 	pending.current = isUpdatePending;
+ 	const backgroundedAt = useRef<number | null>(null);
++	const lastOffered = useRef<string | null>(null);
++	const updateId = downloadedUpdate?.updateId;
++
++	useEffect(() => {
++		if (!Updates.isEnabled) return;
++		if (!shouldOfferUpdate(isUpdatePending, updateId, lastOffered.current)) return;
++		lastOffered.current = updateId ?? "embedded";
++		showUpdateReady();
++	}, [isUpdatePending, updateId]);
+ 
+ 	useEffect(() => {
+ 		// Disabled in dev builds; every call would reject.
+@@ -24,9 +35,10 @@ export function UpdatesManager(): null {
+ 			if (state !== "active") return;
+ 			const action = onForeground(pending.current, backgroundedAt.current, Date.now());
+ 			backgroundedAt.current = null;
+-			if (action === "reload") {
+-				Updates.reloadAsync().catch((e) => console.warn("[updates] reload failed", e));
++			if (action === "prompt") {
++				showUpdateReady();
+ 			} else if (action === "check") {
++				// A new download flips `isUpdatePending`, and the effect above offers it.
+ 				void checkAndDownload(Updates).then((outcome) => {
+ 					if (outcome.kind === "error") console.warn("[updates] check failed", outcome.error);
+ 				});
+diff --git a/packages/mobile/lib/root-stack.test.tsx b/packages/mobile/lib/root-stack.test.tsx
+index f6582bf081..176f5a38c7 100644
+--- a/packages/mobile/lib/root-stack.test.tsx
++++ b/packages/mobile/lib/root-stack.test.tsx
+@@ -32,6 +32,8 @@ vi.mock("./OnboardingGate", () => ({ OnboardingGate: () => null }));
+ vi.mock("./TelemetryManager", () => ({ TelemetryManager: () => null }));
+ vi.mock("./PushManager", () => ({ PushManager: () => null }));
+ vi.mock("./UpdatesManager", () => ({ UpdatesManager: () => null }));
++vi.mock("./UpdateScreen", () => ({ UpdateScreen: () => null }));
++vi.mock("./UpdateRouteKeeper", () => ({ UpdateRouteKeeper: () => null }));
+ vi.mock("./StoreUpdateManager", () => ({ StoreUpdateManager: () => null }));
+ 
+ import RootLayout, { unstable_settings } from "../app/_layout";
+diff --git a/packages/mobile/lib/settings-sheet.test.tsx b/packages/mobile/lib/settings-sheet.test.tsx
+index ec8e7ff5c6..f3779fb4a8 100644
+--- a/packages/mobile/lib/settings-sheet.test.tsx
++++ b/packages/mobile/lib/settings-sheet.test.tsx
+@@ -26,6 +26,8 @@ vi.mock("./OnboardingGate", () => ({ OnboardingGate: () => null }));
+ vi.mock("./TelemetryManager", () => ({ TelemetryManager: () => null }));
+ vi.mock("./PushManager", () => ({ PushManager: () => null }));
+ vi.mock("./UpdatesManager", () => ({ UpdatesManager: () => null }));
++vi.mock("./UpdateScreen", () => ({ UpdateScreen: () => null }));
++vi.mock("./UpdateRouteKeeper", () => ({ UpdateRouteKeeper: () => null }));
+ vi.mock("./StoreUpdateManager", () => ({ StoreUpdateManager: () => null }));
+ 
+ import RootLayout from "../app/_layout";
+diff --git a/packages/mobile/lib/updateMascotPose.test.ts b/packages/mobile/lib/updateMascotPose.test.ts
+new file mode 100644
+index 0000000000..8805d2d476
+--- /dev/null
++++ b/packages/mobile/lib/updateMascotPose.test.ts
+@@ -0,0 +1,57 @@
++import { describe, expect, it } from "vitest";
++import { BLINK_MS, eyesAt, glowAt, HOP_MS, hopAt, LOOP_MS, sparkleAt, SPARKLE_COUNT, wandAt } from "./updateMascotPose";
++
++const close = (a: number, b: number) => expect(a).toBeCloseTo(b, 6);
++
++describe("update mascot choreography", () => {
++	it("loops seamlessly: the last frame is the first", () => {
++		expect(LOOP_MS % HOP_MS).toBe(0);
++		expect(LOOP_MS % BLINK_MS).toBe(0);
++		close(hopAt(LOOP_MS).lift, hopAt(0).lift);
++		close(hopAt(LOOP_MS).squash, hopAt(0).squash);
++		close(wandAt(LOOP_MS), wandAt(0));
++		close(eyesAt(LOOP_MS).open, eyesAt(0).open);
++		close(glowAt(LOOP_MS), glowAt(0));
++		for (let i = 0; i < SPARKLE_COUNT; i++) close(sparkleAt(LOOP_MS, i).x, sparkleAt(0, i).x);
++	});
++
++	it("rests on the ground, eyes open and wand level at time zero (the reduced-motion pose)", () => {
++		expect(hopAt(0)).toEqual({ lift: 0, squash: 0 });
++		expect(eyesAt(0)).toEqual({ open: 1, glance: 0 });
++		close(wandAt(0), 0);
++	});
++
++	it("keeps every curve inside its range across the loop", () => {
++		for (let ms = 0; ms < LOOP_MS; ms += 7) {
++			const hop = hopAt(ms);
++			expect(hop.lift).toBeGreaterThanOrEqual(0);
++			expect(hop.lift).toBeLessThanOrEqual(1);
++			expect(hop.squash).toBeGreaterThanOrEqual(0);
++			expect(hop.squash).toBeLessThanOrEqual(1);
++			expect(Math.abs(wandAt(ms))).toBeLessThanOrEqual(12);
++			const eyes = eyesAt(ms);
++			expect(eyes.open).toBeGreaterThanOrEqual(0.1 - 1e-9);
++			expect(eyes.open).toBeLessThanOrEqual(1);
++			expect(eyes.glance).toBeGreaterThanOrEqual(0);
++			expect(eyes.glance).toBeLessThanOrEqual(1);
++			for (let i = 0; i < SPARKLE_COUNT; i++) {
++				const s = sparkleAt(ms, i);
++				expect(s.opacity).toBeGreaterThanOrEqual(0);
++				expect(s.opacity).toBeLessThanOrEqual(1);
++				// Sparkles only ever rise from the tip.
++				expect(s.y).toBeLessThanOrEqual(1e-9);
++			}
++		}
++	});
++
++	it("blinks twice per blink period", () => {
++		let closures = 0;
++		let wasClosed = false;
++		for (let ms = 0; ms < BLINK_MS; ms += 5) {
++			const closed = eyesAt(ms).open < 0.3;
++			if (closed && !wasClosed) closures++;
++			wasClosed = closed;
++		}
++		expect(closures).toBe(2);
++	});
++});
+diff --git a/packages/mobile/lib/updateMascotPose.ts b/packages/mobile/lib/updateMascotPose.ts
+new file mode 100644
+index 0000000000..4fea85286d
+--- /dev/null
++++ b/packages/mobile/lib/updateMascotPose.ts
+@@ -0,0 +1,113 @@
++// The update screen mascot's choreography, as pure functions of one clock.
++//
++// Every moving part reads the same millisecond value, so the hop, the wand
++// flick, the blink and the sparkles never drift apart. The clock runs from 0 to
++// LOOP_MS and wraps; LOOP_MS is a multiple of every period below, so the frame
++// at LOOP_MS is the frame at 0 and the wrap is invisible.
++//
++// Each function is a Reanimated worklet (UI thread) and plain TypeScript
++// (vitest), so the curves are tested without a React Native runtime.
++
++/** One hop, one wand flick and one sparkle burst. */
++export const HOP_MS = 1400;
++/** The eyes blink, glance at the wand and come back once per this period. */
++export const BLINK_MS = 4200;
++/** Shortest loop containing whole periods of both. */
++export const LOOP_MS = 8400;
++/** Sparkles alive at once, evenly staggered across a hop. */
++export const SPARKLE_COUNT = 5;
++
++export type HopPose = {
++	/** Lift above the ground, 0..1 (multiply by the hop height). */
++	lift: number;
++	/** Landing squash, 0..1: wider and shorter when it touches down. */
++	squash: number;
++};
++
++const TAU = Math.PI * 2;
++
++function phase(ms: number, period: number): number {
++	"worklet";
++	const p = (ms % period) / period;
++	return p < 0 ? p + 1 : p;
++}
++
++/** A 0→1→0 bump across [start, start + width), 0 outside it. */
++function bump(p: number, start: number, width: number): number {
++	"worklet";
++	if (p < start || p >= start + width) return 0;
++	return Math.sin((Math.PI * (p - start)) / width);
++}
++
++export function hopAt(ms: number): HopPose {
++	"worklet";
++	const p = phase(ms, HOP_MS);
++	// Airborne for the first 36%, a squash on landing, then a small crouch at the
++	// end of the cycle as anticipation for the next jump.
++	const lift = bump(p, 0, 0.36);
++	const squash = bump(p, 0.36, 0.14) + 0.45 * bump(p, 0.86, 0.14);
++	return { lift, squash };
++}
++
++/** Wand angle in degrees, clockwise positive. Flicks up as the mascot leaves the ground. */
++export function wandAt(ms: number): number {
++	"worklet";
++	const p = phase(ms, HOP_MS);
++	return -9 * Math.sin(TAU * p) + 3 * Math.sin(2 * TAU * p);
++}
++
++export type EyePose = {
++	/** Vertical scale, 1 open → ~0.1 closed. */
++	open: number;
++	/** Glance toward the wand, 0..1 (multiply by the glance distance). */
++	glance: number;
++};
++
++export function eyesAt(ms: number): EyePose {
++	"worklet";
++	const p = phase(ms, BLINK_MS);
++	const open = 1 - 0.9 * (bump(p, 0.02, 0.045) + bump(p, 0.62, 0.045));
++	// Ease over to the wand, hold, ease back.
++	let glance = 0;
++	if (p >= 0.3 && p < 0.38) glance = 0.5 - 0.5 * Math.cos((Math.PI * (p - 0.3)) / 0.08);
++	else if (p >= 0.38 && p < 0.55) glance = 1;
++	else if (p >= 0.55 && p < 0.63) glance = 0.5 + 0.5 * Math.cos((Math.PI * (p - 0.55)) / 0.08);
++	return { open, glance };
++}
++
++export type SparklePose = {
++	/** Offset from the wand tip, in mascot units. */
++	x: number;
++	y: number;
++	scale: number;
++	opacity: number;
++	rotate: number;
++};
++
++// Fixed headings, fanned up and outward from the tip, so the burst looks
++// scattered without randomness (which would differ between frames and runs).
++const HEADINGS = [-62, -100, -30, -128, -80];
++const DISTANCES = [70, 54, 62, 46, 78];
++
++export function sparkleAt(ms: number, index: number): SparklePose {
++	"worklet";
++	const p = phase(ms + (index * HOP_MS) / SPARKLE_COUNT, HOP_MS);
++	const heading = (HEADINGS[index % HEADINGS.length] * Math.PI) / 180;
++	const distance = DISTANCES[index % DISTANCES.length];
++	// Fast out, slow settle: ease-out on travel.
++	const travel = 1 - (1 - p) * (1 - p);
++	return {
++		x: Math.cos(heading) * distance * travel,
++		y: Math.sin(heading) * distance * travel,
++		scale: Math.sin(Math.PI * p),
++		opacity: p < 0.7 ? 1 : 1 - (p - 0.7) / 0.3,
++		rotate: 90 * p,
++	};
++}
++
++/** Wand-tip glow, 0..1, brightest just after each flick. */
++export function glowAt(ms: number): number {
++	"worklet";
++	const p = phase(ms, HOP_MS);
++	return 0.55 + 0.45 * Math.cos(TAU * (p - 0.2));
++}
+diff --git a/packages/mobile/lib/updateResume.test.ts b/packages/mobile/lib/updateResume.test.ts
+new file mode 100644
+index 0000000000..6f67222c03
+--- /dev/null
++++ b/packages/mobile/lib/updateResume.test.ts
+@@ -0,0 +1,70 @@
++import { describe, expect, it } from "vitest";
++import { classifyRoute, decodeResumeRoute, encodeResumeRoute, restoreAction, RESUME_MAX_AGE_MS } from "./updateResume";
++
++describe("classifyRoute", () => {
++	it("keeps a session page with its machine, without repeating the id in the query", () => {
++		expect(classifyRoute("/session/abc", ["session", "[id]"], { id: "abc", hostId: "h_1" })).toEqual({
++			kind: "page",
++			href: "/session/abc?hostId=h_1",
++		});
++	});
++
++	it("keeps plain pages, including Settings", () => {
++		expect(classifyRoute("/settings", ["settings"], {})).toEqual({ kind: "page", href: "/settings" });
++		expect(classifyRoute("/notifications", ["notifications"], {})).toEqual({ kind: "page", href: "/notifications" });
++	});
++
++	it("encodes query values and repeats array params", () => {
++		expect(classifyRoute("/review/r1", ["review", "[id]"], { id: "r1", tag: ["a b", "c"] })).toEqual({
++			kind: "page",
++			href: "/review/r1?tag=a%20b&tag=c",
++		});
++	});
++
++	it("treats the board as nothing to reopen", () => {
++		expect(classifyRoute("/", ["(tabs)", "(workers)"], {})).toEqual({ kind: "root" });
++	});
++
++	it("leaves sheets, onboarding and pairing to the page underneath", () => {
++		expect(classifyRoute("/sheets/model", ["sheets", "model"], {})).toEqual({ kind: "transient" });
++		expect(classifyRoute("/onboarding", ["onboarding"], {})).toEqual({ kind: "transient" });
++		expect(classifyRoute("/pair", ["pair"], {})).toEqual({ kind: "transient" });
++	});
++});
++
++describe("resume record", () => {
++	const now = 1_000_000;
++
++	it("round-trips a fresh page", () => {
++		expect(decodeResumeRoute(encodeResumeRoute("/session/abc?hostId=h_1", now), now + 3_000)).toBe(
++			"/session/abc?hostId=h_1",
++		);
++	});
++
++	it("ignores a page left over from a restart long ago", () => {
++		expect(decodeResumeRoute(encodeResumeRoute("/settings", now), now + RESUME_MAX_AGE_MS + 1)).toBeNull();
++	});
++
++	it("ignores missing, malformed, future-dated or non-path records", () => {
++		expect(decodeResumeRoute(null, now)).toBeNull();
++		expect(decodeResumeRoute("not json", now)).toBeNull();
++		expect(decodeResumeRoute(JSON.stringify({ href: "/settings" }), now)).toBeNull();
++		expect(decodeResumeRoute(encodeResumeRoute("/settings", now + 10), now)).toBeNull();
++		expect(decodeResumeRoute(encodeResumeRoute("https://example.com", now), now)).toBeNull();
++	});
++});
++
++describe("restoreAction", () => {
++	it("pushes the page over the board", () => {
++		expect(restoreAction("/", "/session/abc?hostId=h_1")).toBe("push");
++	});
++
++	it("replaces a stale deep-linked page the reload came back on", () => {
++		expect(restoreAction("/session/old", "/session/abc?hostId=h_1")).toBe("replace");
++	});
++
++	it("does nothing when the reload already landed on the page", () => {
++		expect(restoreAction("/settings/theme", "/settings/theme")).toBe("none");
++		expect(restoreAction("/session/abc", "/session/abc?hostId=h_1")).toBe("none");
++	});
++});
+diff --git a/packages/mobile/lib/updateResume.ts b/packages/mobile/lib/updateResume.ts
+new file mode 100644
+index 0000000000..8e2ee96ccd
+--- /dev/null
++++ b/packages/mobile/lib/updateResume.ts
+@@ -0,0 +1,89 @@
++// Where the app reopens after restarting into an OTA update. `reloadAsync()`
++// starts the JS from scratch at the root route, so without this a user who
++// tapped Restart inside a chat would land back on the board. The page they were
++// on is saved just before the reload and reopened once, right after it.
++//
++// Pure rules here; storage in updateResumeStore.ts, navigation in
++// UpdateRouteKeeper.tsx — the same split as onboarding.ts / onboardingStore.ts.
++
++export const RESUME_ROUTE_KEY = "ao.updateResumeRoute";
++
++/**
++ * A saved page older than this is ignored. The reload takes seconds; anything
++ * older is left over from a reload that never happened (the app was killed
++ * mid-restart), and reopening it on some later launch would be a surprise.
++ */
++export const RESUME_MAX_AGE_MS = 2 * 60 * 1000;
++
++export type RouteKind =
++	/** A page worth reopening, as a full href. */
++	| { kind: "page"; href: string }
++	/** The board itself: nothing to reopen. */
++	| { kind: "root" }
++	/**
++	 * A sheet, the onboarding flow or the pairing scanner: not a place to come
++	 * back to on its own (a picker sheet returns its result to the page that
++	 * opened it), so the page underneath is what gets reopened.
++	 */
++	| { kind: "transient" };
++
++const TRANSIENT = [/^\/sheets(\/|$)/, /^\/onboarding(\/|$)/, /^\/pair(\/|$)/];
++const DYNAMIC_SEGMENT = /^\[(?:\.\.\.)?([^\]]+)\]$/;
++
++/**
++ * Classify the current route. `pathname` is expo-router's resolved path
++ * (`/session/abc`), `segments` its file segments (`["session", "[id]"]`) and
++ * `params` its global params — which repeat the dynamic segments (`id`) beside
++ * the real query (`hostId`). Only the query is appended, so the href is exactly
++ * the one a deep link would use.
++ */
++export function classifyRoute(
++	pathname: string,
++	segments: readonly string[],
++	params: Readonly<Record<string, string | string[] | undefined>>,
++): RouteKind {
++	if (pathname === "/" || pathname === "") return { kind: "root" };
++	if (TRANSIENT.some((pattern) => pattern.test(pathname))) return { kind: "transient" };
++	const inPath = new Set<string>();
++	for (const segment of segments) {
++		const match = DYNAMIC_SEGMENT.exec(segment);
++		if (match) inPath.add(match[1]);
++	}
++	const query: string[] = [];
++	for (const [key, value] of Object.entries(params)) {
++		if (inPath.has(key) || value === undefined) continue;
++		for (const one of Array.isArray(value) ? value : [value]) {
++			query.push(`${encodeURIComponent(key)}=${encodeURIComponent(one)}`);
++		}
++	}
++	return { kind: "page", href: query.length > 0 ? `${pathname}?${query.join("&")}` : pathname };
++}
++
++/**
++ * How to reopen the saved page from where the reload landed. Usually the board:
++ * push, so Back leads home. But expo-router reopens the last deep link after a
++ * reload — a notification tapped long before — and that stale page must not
++ * win over the page the user was on a second ago, so it is replaced.
++ */
++export function restoreAction(currentPath: string, saved: string): "none" | "push" | "replace" {
++	const savedPath = saved.split("?")[0];
++	if (currentPath === savedPath) return "none";
++	return currentPath === "/" || currentPath === "" ? "push" : "replace";
++}
++
++export function encodeResumeRoute(href: string, now: number): string {
++	return JSON.stringify({ href, at: now });
++}
++
++/** The page to reopen, or null when there is none, it is stale, or the record is unreadable. */
++export function decodeResumeRoute(raw: string | null, now: number, maxAge = RESUME_MAX_AGE_MS): string | null {
++	if (!raw) return null;
++	try {
++		const parsed = JSON.parse(raw) as { href?: unknown; at?: unknown };
++		if (typeof parsed.href !== "string" || !parsed.href.startsWith("/")) return null;
++		if (typeof parsed.at !== "number" || now - parsed.at > maxAge || parsed.at > now) return null;
++		return parsed.href;
++	} catch {
++		return null;
++	}
++}
+diff --git a/packages/mobile/lib/updateResumeStore.ts b/packages/mobile/lib/updateResumeStore.ts
+new file mode 100644
+index 0000000000..18ae624e45
+--- /dev/null
++++ b/packages/mobile/lib/updateResumeStore.ts
+@@ -0,0 +1,46 @@
++import AsyncStorage from "@react-native-async-storage/async-storage";
++import * as Updates from "expo-updates";
++
++import { decodeResumeRoute, encodeResumeRoute, RESUME_ROUTE_KEY } from "./updateResume";
++
++// Storage side of updateResume.ts. A page path is not a secret, so AsyncStorage.
++
++// The last page the user was on, kept current by UpdateRouteKeeper. Null on the
++// board. Module state rather than React state: the reload reads it from outside
++// any component.
++let currentPage: string | null = null;
++
++export function setCurrentPage(href: string | null): void {
++	currentPage = href;
++}
++
++/**
++ * Restart into the downloaded update, reopening the current page afterwards.
++ * Used as the `reloadAsync` for `applyUpdate`. A reload that fails clears the
++ * saved page again so a later launch does not jump to it.
++ */
++export async function reloadIntoUpdate(): Promise<void> {
++	const page = currentPage;
++	try {
++		if (page) await AsyncStorage.setItem(RESUME_ROUTE_KEY, encodeResumeRoute(page, Date.now()));
++	} catch {
++		/* losing the page only means the app reopens on the board */
++	}
++	try {
++		await Updates.reloadAsync();
++	} catch (error) {
++		await AsyncStorage.removeItem(RESUME_ROUTE_KEY).catch(() => {});
++		throw error;
++	}
++}
++
++/** The page saved by the restart, removed as it is read so it is used at most once. Never throws. */
++export async function takeResumeRoute(): Promise<string | null> {
++	try {
++		const raw = await AsyncStorage.getItem(RESUME_ROUTE_KEY);
++		if (raw !== null) await AsyncStorage.removeItem(RESUME_ROUTE_KEY);
++		return decodeResumeRoute(raw, Date.now());
++	} catch {
++		return null;
++	}
++}
+diff --git a/packages/mobile/lib/updateScreenState.test.ts b/packages/mobile/lib/updateScreenState.test.ts
+new file mode 100644
+index 0000000000..5112f4a3dd
+--- /dev/null
++++ b/packages/mobile/lib/updateScreenState.test.ts
+@@ -0,0 +1,67 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import {
++	applyUpdate,
++	dismissUpdateScreen,
++	getUpdateScreen,
++	RESTART_HOLD_MS,
++	showUpdateReady,
++	subscribeUpdateScreen,
++} from "./updateScreenState";
++
++const reset = () => applyUpdate({ reloadAsync: async () => Promise.reject(new Error("reset")) }, 0, async () => {}).catch(() => {});
++
++afterEach(async () => {
++	await reset();
++});
++
++describe("update screen", () => {
++	it("starts hidden, offers an update, and goes away on Not now", () => {
++		expect(getUpdateScreen()).toEqual({ visible: false });
++		const listener = vi.fn();
++		const unsubscribe = subscribeUpdateScreen(listener);
++		showUpdateReady();
++		expect(getUpdateScreen()).toEqual({ visible: true, phase: "ready" });
++		dismissUpdateScreen();
++		expect(getUpdateScreen()).toEqual({ visible: false });
++		expect(listener).toHaveBeenCalledTimes(2);
++		unsubscribe();
++		showUpdateReady();
++		expect(listener).toHaveBeenCalledTimes(2);
++	});
++
++	it("never reloads on its own: offering an update leaves the app running", () => {
++		const reloadAsync = vi.fn(async () => {});
++		showUpdateReady();
++		dismissUpdateScreen();
++		expect(reloadAsync).not.toHaveBeenCalled();
++	});
++
++	it("shows the restarting screen for the hold before reloading", async () => {
++		const events: string[] = [];
++		const sleep = vi.fn(async (ms: number) => {
++			events.push(`hold ${ms} while ${JSON.stringify(getUpdateScreen())}`);
++		});
++		showUpdateReady();
++		await applyUpdate({ reloadAsync: async () => void events.push("reload") }, RESTART_HOLD_MS, sleep);
++		expect(events).toEqual([`hold ${RESTART_HOLD_MS} while {"visible":true,"phase":"restarting"}`, "reload"]);
++	});
++
++	it("does not let a late offer or Not now interrupt a restart under way", async () => {
++		let release: () => void = () => {};
++		const held = new Promise<void>((resolve) => (release = resolve));
++		const restart = applyUpdate({ reloadAsync: async () => {} }, 0, () => held);
++		showUpdateReady();
++		dismissUpdateScreen();
++		expect(getUpdateScreen()).toEqual({ visible: true, phase: "restarting" });
++		release();
++		await restart;
++	});
++
++	it("takes the screen down and rethrows when the reload fails", async () => {
++		const failure = new Error("reload failed");
++		await expect(
++			applyUpdate({ reloadAsync: async () => Promise.reject(failure) }, 0, async () => {}),
++		).rejects.toBe(failure);
++		expect(getUpdateScreen()).toEqual({ visible: false });
++	});
++});
+diff --git a/packages/mobile/lib/updateScreenState.ts b/packages/mobile/lib/updateScreenState.ts
+new file mode 100644
+index 0000000000..9053319e13
+--- /dev/null
++++ b/packages/mobile/lib/updateScreenState.ts
+@@ -0,0 +1,70 @@
++// State behind the full-screen update screen (UpdateScreen.tsx), kept outside
++// React so any caller — UpdatesManager, the Settings row — can raise it without
++// threading a context through. No React Native imports, so vitest covers the
++// sequencing.
++//
++// Two phases: `ready` offers a downloaded update and waits for the user to tap
++// Restart (or Not now); `restarting` holds the mascot on screen while the app
++// reloads into the update. Nothing here restarts the app without a tap.
++
++export type UpdateScreenPhase = "ready" | "restarting";
++
++export type UpdateScreenState = { visible: false } | { visible: true; phase: UpdateScreenPhase };
++
++const HIDDEN: UpdateScreenState = { visible: false };
++
++let state: UpdateScreenState = HIDDEN;
++const listeners = new Set<() => void>();
++
++function set(next: UpdateScreenState): void {
++	state = next;
++	for (const listener of listeners) listener();
++}
++
++export function subscribeUpdateScreen(listener: () => void): () => void {
++	listeners.add(listener);
++	return () => listeners.delete(listener);
++}
++
++export function getUpdateScreen(): UpdateScreenState {
++	return state;
++}
++
++/**
++ * How long the restarting screen stays up before the reload. The reload itself
++ * cuts to a blank root and back, so without a hold the change of state would be
++ * a one-frame flash.
++ */
++export const RESTART_HOLD_MS = 900;
++
++/** Offer a downloaded update. Never replaces a restart already under way. */
++export function showUpdateReady(): void {
++	if (state.visible && state.phase === "restarting") return;
++	set({ visible: true, phase: "ready" });
++}
++
++/** Not now: back to the app. A restart already under way is not interrupted. */
++export function dismissUpdateScreen(): void {
++	if (state.visible && state.phase === "restarting") return;
++	set(HIDDEN);
++}
++
++export type ReloadApi = { reloadAsync(): Promise<void> };
++
++const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
++
++/**
++ * The user asked to restart: show the restarting screen, hold it, then reload
++ * into the downloaded update. A reload that fails takes the screen down again
++ * so the app stays usable, and rethrows for the caller to log.
++ */
++export async function applyUpdate(api: ReloadApi, hold = RESTART_HOLD_MS, sleep = wait): Promise<void> {
++	set({ visible: true, phase: "restarting" });
++	await sleep(hold);
++	try {
++		await api.reloadAsync();
++	} catch (error) {
++		set(HIDDEN);
++		throw error;
++	}
++}
+diff --git a/packages/mobile/lib/updates.test.ts b/packages/mobile/lib/updates.test.ts
+index 410be11077..20d1788ffa 100644
+--- a/packages/mobile/lib/updates.test.ts
++++ b/packages/mobile/lib/updates.test.ts
+@@ -4,6 +4,7 @@ import {
+ 	describeUpdateRow,
+ 	MIN_BACKGROUND_MS,
+ 	onForeground,
++	shouldOfferUpdate,
+ 	type UpdatesApi,
+ } from "./updates";
+ 
+@@ -25,8 +26,8 @@ describe("onForeground", () => {
+ 		expect(onForeground(true, away, away + MIN_BACKGROUND_MS - 1)).toBe("none");
+ 	});
+ 
+-	it("applies a pending update after a long absence, otherwise checks", () => {
+-		expect(onForeground(true, away, away + MIN_BACKGROUND_MS)).toBe("reload");
++	it("offers a pending update again after a long absence, otherwise checks", () => {
++		expect(onForeground(true, away, away + MIN_BACKGROUND_MS)).toBe("prompt");
+ 		expect(onForeground(false, away, away + MIN_BACKGROUND_MS)).toBe("check");
+ 	});
+ });
+@@ -132,3 +133,24 @@ describe("describeUpdateRow", () => {
+ 		expect(describeUpdateRow(idle)).toEqual({ value: "Check now", tone: "default", busy: false, action: "check" });
+ 	});
+ });
++
++describe("shouldOfferUpdate", () => {
++	it("offers a downloaded update once", () => {
++		expect(shouldOfferUpdate(true, "u1", null)).toBe(true);
++		expect(shouldOfferUpdate(true, "u1", "u1")).toBe(false);
++	});
++
++	it("offers a newer update even after the last one was put off", () => {
++		expect(shouldOfferUpdate(true, "u2", "u1")).toBe(true);
++	});
++
++	it("offers nothing until an update is downloaded", () => {
++		expect(shouldOfferUpdate(false, undefined, null)).toBe(false);
++		expect(shouldOfferUpdate(false, "u1", null)).toBe(false);
++	});
++
++	it("keys a rollback without an id as one update", () => {
++		expect(shouldOfferUpdate(true, undefined, null)).toBe(true);
++		expect(shouldOfferUpdate(true, undefined, "embedded")).toBe(false);
++	});
++});
+diff --git a/packages/mobile/lib/updates.ts b/packages/mobile/lib/updates.ts
+index df4c68e3be..d3d11d1588 100644
+--- a/packages/mobile/lib/updates.ts
++++ b/packages/mobile/lib/updates.ts
+@@ -1,8 +1,10 @@
+ // OTA update policy. No expo-updates/React Native imports so vitest can run it;
+ // callers pass the real `expo-updates` module in. Native already checks and
+ // downloads on cold start (ON_LOAD) and applies on the next one; this adds the
+-// resume path: after the app has been in the background a while, apply a
+-// downloaded update or check for one.
++// resume path: after the app has been in the background a while, offer a
++// downloaded update again or check for one. The app never restarts on its own:
++// a downloaded update raises the update screen (updateScreenState.ts), and the
++// restart waits for the user's tap.
+ 
+ import type { UpdateCheckResult, UpdateFetchResult } from "expo-updates";
+ 
+@@ -19,7 +21,7 @@ export type UpdateOutcome =
+ 	| { kind: "downloaded" }
+ 	| { kind: "error"; error: unknown };
+ 
+-/** Time in the background after which a resume applies a pending update or checks for one. */
++/** Time in the background after which a resume offers a pending update again or checks for one. */
+ export const MIN_BACKGROUND_MS = 15 * 60 * 1000;
+ 
+ export function onForeground(
+@@ -27,9 +29,9 @@ export function onForeground(
+ 	backgroundedAt: number | null,
+ 	now: number,
+ 	minBackground = MIN_BACKGROUND_MS,
+-): "reload" | "check" | "none" {
++): "prompt" | "check" | "none" {
+ 	if (backgroundedAt === null || now - backgroundedAt < minBackground) return "none";
+-	return pending ? "reload" : "check";
++	return pending ? "prompt" : "check";
+ }
+ 
+ let inflight: Promise<UpdateOutcome> | null = null;
+@@ -79,3 +81,13 @@ export function describeUpdateRow(input: UpdateRowInput): UpdateRow {
+ 	if (input.lastManual?.kind === "up-to-date") return { value: "Up to date", tone: "good", busy: false, action: "check" };
+ 	return { value: "Check now", tone: "default", busy: false, action: "check" };
+ }
++
++/**
++ * Whether a downloaded update should raise the update screen: once per update,
++ * so "Not now" holds until a different update lands (or a long absence offers
++ * it again through `onForeground`). An update without an id — a rollback to the
++ * embedded bundle — is keyed as one stand-in update.
++ */
++export function shouldOfferUpdate(pending: boolean, updateId: string | undefined, lastOffered: string | null): boolean {
++	return pending && (updateId ?? "embedded") !== lastOffered;
++}

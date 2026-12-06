@@ -1,0 +1,3 @@
+# v3 design notes
+
+Applied by the orchestrating session (the author hit a usage limit) exactly as written in challenge-v2.md edits 1-4: six calls (one Opus), first wave up to five, safe-believed sites first, no call for a traced break; foreground calls and re-brief only with found evidence; decisive changed lines and removed guard lines verbatim; sites_not_sent in schema and prompt. Frozen before any case run. sha256: prompt eec291bd..., agents 339afad9..., schema 52bfe8f2...

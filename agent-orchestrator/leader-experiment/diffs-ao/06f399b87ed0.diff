@@ -1,0 +1,689 @@
+diff --git a/backend/internal/adapters/workspace/gitworktree/auto_default_test.go b/backend/internal/adapters/workspace/gitworktree/auto_default_test.go
+new file mode 100644
+index 0000000000..21724e2cbc
+--- /dev/null
++++ b/backend/internal/adapters/workspace/gitworktree/auto_default_test.go
+@@ -0,0 +1,173 @@
++package gitworktree
++
++import (
++	"context"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++// fakeOrigin fakes a clone of origin whose remote HEAD is main. cached is
++// whether Git has cached that HEAD (refs/remotes/origin/HEAD) and present
++// whether refs/remotes/origin/main exists; a fetch and a HEAD update set them.
++// A background lookup calls it from another goroutine, so it locks.
++type fakeOrigin struct {
++	mu       sync.Mutex
++	cached   bool
++	present  bool
++	lsRemote int
++	fetches  int
++}
++
++func (o *fakeOrigin) counts() (lsRemote, fetches int) {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	return o.lsRemote, o.fetches
++}
++
++func (o *fakeOrigin) runner(t *testing.T) commandRunner {
++	t.Helper()
++	exitOne := exitStatusOne(t)
++	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
++		o.mu.Lock()
++		defer o.mu.Unlock()
++		joined := strings.Join(args, " ")
++		switch {
++		case strings.HasSuffix(joined, " remote"):
++			return []byte("origin\n"), nil
++		case strings.Contains(joined, "config --get checkout.defaultRemote"):
++			return nil, commandError{args: args, err: exitOne}
++		case strings.Contains(joined, "ls-remote --symref -- origin HEAD"):
++			o.lsRemote++
++			return []byte("ref: refs/heads/main\tHEAD\nabc123\tHEAD\n"), nil
++		case strings.Contains(joined, " fetch "):
++			o.fetches++
++			o.present = true
++			return nil, nil
++		case strings.Contains(joined, "symbolic-ref --quiet refs/remotes/origin/HEAD"):
++			if !o.cached {
++				return nil, commandError{args: args, err: exitOne}
++			}
++			return []byte("refs/remotes/origin/main\n"), nil
++		case strings.Contains(joined, "symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main"):
++			o.cached = true
++			return nil, nil
++		case strings.Contains(joined, "rev-parse --verify --quiet refs/remotes/origin/main"):
++			if !o.present {
++				return nil, commandError{args: args, err: exitOne}
++			}
++			return []byte("abc123\n"), nil
++		default:
++			return nil, nil
++		}
++	}
++}
++
++func newAutoDefaultWorkspace(t *testing.T, origin *fakeOrigin) (*Workspace, string) {
++	t.Helper()
++	repo := t.TempDir()
++	ws, err := New(Options{ManagedRoot: t.TempDir(), RepoResolver: StaticRepoResolver{"proj": repo}})
++	if err != nil {
++		t.Fatalf("new: %v", err)
++	}
++	ws.run = origin.runner(t)
++	t.Cleanup(ws.waitForHeadRefreshes)
++	return ws, repo
++}
++
++func TestResolveDefaultBranchAnswersFromCacheAndLooksUpInBackground(t *testing.T) {
++	origin := &fakeOrigin{cached: true, present: true}
++	ws, repo := newAutoDefaultWorkspace(t, origin)
++	now := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
++	ws.now = func() time.Time { return now }
++
++	first, err := ws.ResolveDefaultBranch(context.Background(), repo, "")
++	if err != nil {
++		t.Fatalf("first resolve: %v", err)
++	}
++	if first.BaseRef != "refs/remotes/origin/main" || first.Fetched {
++		t.Fatalf("first resolve = %#v, want cached origin/main left for the caller to fetch", first)
++	}
++	ws.waitForHeadRefreshes()
++	if lsRemote, fetches := origin.counts(); lsRemote != 1 || fetches != 0 {
++		t.Fatalf("background lookup ran ls-remote %d and fetch %d times, want 1 and 0 for a branch already present", lsRemote, fetches)
++	}
++
++	now = now.Add(automaticDefaultRecheck - time.Minute)
++	if _, err := ws.ResolveDefaultBranch(context.Background(), repo, ""); err != nil {
++		t.Fatalf("second resolve: %v", err)
++	}
++	ws.waitForHeadRefreshes()
++	if lsRemote, _ := origin.counts(); lsRemote != 1 {
++		t.Fatalf("resolve inside the window ran ls-remote %d times, want no new lookup", lsRemote)
++	}
++
++	now = now.Add(2 * time.Minute)
++	third, err := ws.ResolveDefaultBranch(context.Background(), repo, "")
++	if err != nil {
++		t.Fatalf("third resolve: %v", err)
++	}
++	if third.BaseRef != "refs/remotes/origin/main" || third.Fetched {
++		t.Fatalf("resolve after the window = %#v, want the cached answer at once", third)
++	}
++	ws.waitForHeadRefreshes()
++	if lsRemote, fetches := origin.counts(); lsRemote != 2 || fetches != 0 {
++		t.Fatalf("after the window ran ls-remote %d and fetch %d times, want a second background lookup only", lsRemote, fetches)
++	}
++}
++
++func TestResolveDefaultBranchWaitsForLiveLookupWithoutCache(t *testing.T) {
++	origin := &fakeOrigin{}
++	ws, repo := newAutoDefaultWorkspace(t, origin)
++
++	got, err := ws.ResolveDefaultBranch(context.Background(), repo, "")
++	if err != nil {
++		t.Fatalf("resolve: %v", err)
++	}
++	if got.BaseRef != "refs/remotes/origin/main" || !got.Fetched {
++		t.Fatalf("resolve = %#v, want live origin/main that was fetched", got)
++	}
++	if lsRemote, fetches := origin.counts(); lsRemote != 1 || fetches != 1 {
++		t.Fatalf("resolve ran ls-remote %d and fetch %d times, want 1 and 1", lsRemote, fetches)
++	}
++}
++
++func TestWorktreeRefsReuseTheRefreshLookup(t *testing.T) {
++	origin := &fakeOrigin{cached: true, present: true}
++	ws, repo := newAutoDefaultWorkspace(t, origin)
++
++	if _, err := ws.ResolveDefaultBranch(context.Background(), repo, ""); err != nil {
++		t.Fatalf("refresh resolve: %v", err)
++	}
++	refs, err := ws.resolveWorktreeRefsWithBudget(context.Background(), repo, "ao/work", "")
++	if err != nil {
++		t.Fatalf("worktree refs: %v", err)
++	}
++	if refs.baseRef != "refs/remotes/origin/main" {
++		t.Fatalf("worktree base ref = %q, want origin/main", refs.baseRef)
++	}
++	ws.waitForHeadRefreshes()
++	if lsRemote, fetches := origin.counts(); lsRemote != 1 || fetches != 0 {
++		t.Fatalf("refresh then worktree creation ran ls-remote %d and fetch %d times, want one background lookup", lsRemote, fetches)
++	}
++}
++
++func TestBackgroundLookupFetchesARenamedDefault(t *testing.T) {
++	// The remote now names main, which this clone has never fetched.
++	origin := &fakeOrigin{}
++	ws, repo := newAutoDefaultWorkspace(t, origin)
++
++	ws.refreshRemoteHeadInBackground(repo)
++	ws.waitForHeadRefreshes()
++	if lsRemote, fetches := origin.counts(); lsRemote != 1 || fetches != 1 {
++		t.Fatalf("lookup ran ls-remote %d and fetch %d times, want the new branch fetched once", lsRemote, fetches)
++	}
++	got, err := ws.ResolveDefaultBranch(context.Background(), repo, "")
++	if err != nil {
++		t.Fatalf("resolve: %v", err)
++	}
++	if got.BaseRef != "refs/remotes/origin/main" || got.Fetched {
++		t.Fatalf("resolve = %#v, want the cached new default", got)
++	}
++}
+diff --git a/backend/internal/adapters/workspace/gitworktree/workspace.go b/backend/internal/adapters/workspace/gitworktree/workspace.go
+index a69c5c1356..189b75574e 100644
+--- a/backend/internal/adapters/workspace/gitworktree/workspace.go
++++ b/backend/internal/adapters/workspace/gitworktree/workspace.go
+@@ -22,6 +22,13 @@ import (
+ const (
+ 	defaultGitBinary              = "git"
+ 	defaultBranchResolutionBudget = 5 * time.Second
++	// automaticDefaultRecheck is how long one live lookup of a repository's
++	// remote HEAD stays current. Within it, an automatic default branch is read
++	// from the HEAD Git cached from that lookup; the branch's commits are still
++	// refreshed by the caller's fetch. After it, the cached HEAD is still used
++	// at once and the lookup runs again in the background, so a remote that
++	// renames its default branch is picked up by the start after that.
++	automaticDefaultRecheck = 10 * time.Minute
+ )
+ 
+ // ErrUnsafePath is returned when a resolved worktree path escapes the managed
+@@ -123,6 +130,15 @@ type Workspace struct {
+ 	// discards tracks background worktree removals so tests can wait for them.
+ 	// Production never waits: that deferral is the point (see discard.go).
+ 	discards sync.WaitGroup
++	// now is the clock for automaticDefaultRecheck; tests replace it.
++	now func() time.Time
++	// liveDefaultAt records, per repository, when automatic default-branch
++	// resolution last asked the remote for its HEAD.
++	liveDefaultMu sync.Mutex
++	liveDefaultAt map[string]time.Time
++	// headRefreshes tracks background remote HEAD lookups so tests can wait
++	// for them. Production never waits.
++	headRefreshes sync.WaitGroup
+ }
+ 
+ type commandRunner func(ctx context.Context, binary string, args ...string) ([]byte, error)
+@@ -157,6 +173,7 @@ func New(opts Options) (*Workspace, error) {
+ 		repos:       opts.RepoResolver,
+ 		run:         runCommand,
+ 		logger:      opts.Logger,
++		now:         time.Now,
+ 	}
+ 	// A daemon that died mid-removal leaves directories under the discard root
+ 	// that nothing else will ever look at again. Sweeping at construction is
+@@ -165,10 +182,12 @@ func New(opts Options) (*Workspace, error) {
+ 	return w, nil
+ }
+ 
+-// ResolveDefaultBranch selects a canonical remote-tracking ref using only local
+-// repository state. A slash is treated as a remote qualifier only when its
+-// prefix exactly matches a configured remote; otherwise it remains part of an
+-// origin branch name such as release/2026.
++// ResolveDefaultBranch selects a canonical remote-tracking ref. A configured
++// branch is resolved from local repository state only. A slash is treated as
++// a remote qualifier only when its prefix exactly matches a configured remote;
++// otherwise it remains part of an origin branch name such as release/2026. An
++// automatic default goes through resolveAutomaticDefault, whose network work is
++// bounded by defaultBranchResolutionBudget.
+ func (w *Workspace) ResolveDefaultBranch(ctx context.Context, repoPath, configuredBranch string) (ports.WorkspaceDefaultBranch, error) {
+ 	repo, err := physicalAbs(repoPath)
+ 	if err != nil {
+@@ -176,8 +195,9 @@ func (w *Workspace) ResolveDefaultBranch(ctx context.Context, repoPath, configur
+ 	}
+ 	branch := strings.TrimSpace(configuredBranch)
+ 	if branch == "" {
+-		resolver := gitdefault.New(w.binary, gitdefault.Runner(w.run))
+-		resolution, err := resolver.Resolve(ctx, ctx, repo)
++		remoteCtx, cancelRemote := context.WithTimeout(ctx, defaultBranchResolutionBudget)
++		defer cancelRemote()
++		resolution, fetched, err := w.resolveAutomaticDefault(ctx, remoteCtx, repo, true)
+ 		if err != nil {
+ 			return ports.WorkspaceDefaultBranch{}, fmt.Errorf("gitworktree: resolve repository default for %q: %w", repo, err)
+ 		}
+@@ -185,6 +205,7 @@ func (w *Workspace) ResolveDefaultBranch(ctx context.Context, repoPath, configur
+ 			Remote:  resolution.Remote,
+ 			Branch:  resolution.Branch,
+ 			BaseRef: resolution.Ref,
++			Fetched: fetched,
+ 		}, nil
+ 	}
+ 	remote := "origin"
+@@ -1974,7 +1995,7 @@ func (w *Workspace) resolveWorktreeRefs(ctx, remoteCtx context.Context, repo, br
+ 	if requestedErr != nil && !errors.Is(requestedErr, gitdefault.ErrUnresolved) {
+ 		return worktreeRefs{}, fmt.Errorf("gitworktree: inspect requested branch for %q: %w", repo, requestedErr)
+ 	}
+-	resolution, err := resolver.Resolve(ctx, remoteCtx, repo)
++	resolution, _, err := w.resolveAutomaticDefault(ctx, remoteCtx, repo, false)
+ 	if err != nil {
+ 		if errors.Is(err, gitdefault.ErrUnresolved) {
+ 			// A fetched requested branch remains a valid seed when the remote
+@@ -2015,6 +2036,84 @@ func (w *Workspace) resolveWorktreeRefs(ctx, remoteCtx context.Context, repo, br
+ 	return worktreeRefs{}, fmt.Errorf("%w: resolved default branch %q from %q, but ref %q is unavailable", errNoBaseRef, resolution.Branch, resolution.Source, resolution.Ref)
+ }
+ 
++// resolveAutomaticDefault resolves a repository's automatic default branch.
++// Within automaticDefaultRecheck of the last live lookup it answers from the
++// remote HEAD Git cached, with no network. Past it, background (the refresh a
++// spawn runs first) still answers from the cache at once and repeats the
++// lookup in the background for later starts; otherwise (worktree creation
++// with no refresh before it) the caller waits for the lookup as before. A
++// repository with no usable cached HEAD always waits; that lookup also
++// fetches the branch, and fetched reports it.
++//
++// A spawn resolves the same repository twice, once to refresh the base and
++// again while creating the worktree; without this every start asked the remote
++// and fetched more than once before the agent could begin.
++func (w *Workspace) resolveAutomaticDefault(ctx, remoteCtx context.Context, repo string, background bool) (resolution gitdefault.Resolution, fetched bool, err error) {
++	resolver := gitdefault.New(w.binary, gitdefault.Runner(w.run))
++	current := w.liveDefaultCurrent(repo)
++	if current || background {
++		if cached, inspectErr := resolver.Inspect(ctx, repo); inspectErr == nil {
++			if !current {
++				w.refreshRemoteHeadInBackground(repo)
++			}
++			return cached, false, nil
++		}
++	}
++	resolution, err = resolver.Resolve(ctx, remoteCtx, repo)
++	// Record the attempt even when the remote was unreachable, so an offline
++	// machine does not start another lookup for every start in the window.
++	w.recordLiveDefault(repo)
++	if err != nil {
++		return gitdefault.Resolution{}, false, err
++	}
++	return resolution, resolution.Source == gitdefault.SourceLiveRemoteHead, nil
++}
++
++// refreshRemoteHeadInBackground asks the remote for its HEAD off the caller's
++// path. The attempt is recorded first, so concurrent starts launch one lookup.
++func (w *Workspace) refreshRemoteHeadInBackground(repo string) {
++	w.recordLiveDefault(repo)
++	w.headRefreshes.Add(1)
++	go func() {
++		defer w.headRefreshes.Done()
++		ctx, cancel := context.WithTimeout(context.Background(), defaultBranchResolutionBudget)
++		defer cancel()
++		resolver := gitdefault.New(w.binary, gitdefault.Runner(w.run))
++		if err := resolver.RefreshRemoteHead(ctx, ctx, repo); err != nil {
++			w.logf("gitworktree: background remote HEAD lookup for %q failed; keeping the cached default: %v", repo, err)
++		}
++	}()
++}
++
++// waitForHeadRefreshes blocks until every background remote HEAD lookup has
++// finished. Test-only: production callers deliberately do not wait.
++func (w *Workspace) waitForHeadRefreshes() {
++	w.headRefreshes.Wait()
++}
++
++func (w *Workspace) clock() time.Time {
++	if w.now != nil {
++		return w.now()
++	}
++	return time.Now()
++}
++
++func (w *Workspace) liveDefaultCurrent(repo string) bool {
++	w.liveDefaultMu.Lock()
++	defer w.liveDefaultMu.Unlock()
++	at, ok := w.liveDefaultAt[filepath.Clean(repo)]
++	return ok && w.clock().Sub(at) < automaticDefaultRecheck
++}
++
++func (w *Workspace) recordLiveDefault(repo string) {
++	w.liveDefaultMu.Lock()
++	defer w.liveDefaultMu.Unlock()
++	if w.liveDefaultAt == nil {
++		w.liveDefaultAt = make(map[string]time.Time)
++	}
++	w.liveDefaultAt[filepath.Clean(repo)] = w.clock()
++}
++
+ func (w *Workspace) resolveWorktreeRefsWithBudget(ctx context.Context, repo, branch, baseBranch string) (worktreeRefs, error) {
+ 	remoteCtx, cancelRemote := context.WithTimeout(ctx, defaultBranchResolutionBudget)
+ 	defer cancelRemote()
+diff --git a/backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go b/backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go
+index 85032d37f5..0ded13cfe7 100644
+--- a/backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go
++++ b/backend/internal/adapters/workspace/gitworktree/workspace_integration_test.go
+@@ -1568,6 +1568,9 @@ func TestWorkspaceIntegrationRefreshesInferredChildBaseBeforeMaterialization(t *
+ 	if err != nil {
+ 		t.Fatalf("new: %v", err)
+ 	}
++	// Resolving the clone's cached default looks the remote HEAD up again in
++	// the background; let it finish before the temporary repositories go.
++	t.Cleanup(ws.waitForHeadRefreshes)
+ 	childTarget, err := ws.ResolveDefaultBranch(context.Background(), childRepo, "")
+ 	if err != nil {
+ 		t.Fatalf("resolve inferred child default: %v", err)
+diff --git a/backend/internal/gitdefault/resolver.go b/backend/internal/gitdefault/resolver.go
+index 68e0e10b52..23607d97b4 100644
+--- a/backend/internal/gitdefault/resolver.go
++++ b/backend/internal/gitdefault/resolver.go
+@@ -193,6 +193,37 @@ func (r *Resolver) Resolve(ctx, remoteCtx context.Context, repo string) (Resolut
+ 	)
+ }
+ 
++// RefreshRemoteHead asks the selected remote for its HEAD and records it as
++// the cached remote HEAD that Inspect reads. It fetches only when that branch
++// has no remote-tracking ref yet, which happens after the remote changes its
++// default; the caller refreshes an existing branch's commits itself, so the
++// common case never downloads here.
++func (r *Resolver) RefreshRemoteHead(ctx, remoteCtx context.Context, repo string) error {
++	remote, remotes, err := r.selectRemote(ctx, repo)
++	if err != nil {
++		return err
++	}
++	if len(remotes) == 0 {
++		return nil
++	}
++	if remoteCtx == nil {
++		remoteCtx = ctx
++	}
++	branch, err := r.liveRemoteHead(remoteCtx, repo, remote)
++	if err != nil {
++		return err
++	}
++	if err := r.validateBranch(ctx, repo, branch); err != nil {
++		return err
++	}
++	if !r.refExists(ctx, repo, remoteBranchRef(remote, branch)) {
++		if _, err := r.run(remoteCtx, r.binary, fetchBranchArgs(repo, remote, branch)...); err != nil {
++			return fmt.Errorf("fetch remote default %q from %q: %w", branch, remote, err)
++		}
++	}
++	return r.setCachedRemoteHead(ctx, repo, remote, branch)
++}
++
+ // An empty clone can have an AO-created initial commit before its first push.
+ // Keep remote HEAD authoritative once available, and never use this fallback
+ // when the selected remote already has fetched branches.
+diff --git a/backend/internal/ports/outbound.go b/backend/internal/ports/outbound.go
+index 73933611e3..0760864b08 100644
+--- a/backend/internal/ports/outbound.go
++++ b/backend/internal/ports/outbound.go
+@@ -436,8 +436,10 @@ type Workspace interface {
+ }
+ 
+ // WorkspaceDefaultBranchRefresher is an optional capability for Git-backed
+-// workspaces. Resolution is local-only so callers can retain the canonical ref
+-// even when the subsequent best-effort network refresh fails.
++// workspaces. Resolution names the canonical ref even when the subsequent
++// best-effort network refresh fails. An automatic default asks the remote for
++// its HEAD at most once per recheck window, within a bounded time, and
++// otherwise reads the HEAD Git cached locally.
+ type WorkspaceDefaultBranchRefresher interface {
+ 	ResolveDefaultBranch(ctx context.Context, repoPath, configuredBranch string) (WorkspaceDefaultBranch, error)
+ 	FetchDefaultBranch(ctx context.Context, repoPath string, target WorkspaceDefaultBranch) error
+@@ -450,6 +452,9 @@ type WorkspaceDefaultBranch struct {
+ 	Remote  string
+ 	Branch  string
+ 	BaseRef string
++	// Fetched reports that resolving the target already fetched BaseRef from
++	// the remote, so the caller's own refresh would fetch it a second time.
++	Fetched bool
+ }
+ 
+ // WorkspaceObserver is an optional read-only capability implemented by
+diff --git a/backend/internal/session_manager/manager.go b/backend/internal/session_manager/manager.go
+index cdc25267b6..47a48c4a02 100644
+--- a/backend/internal/session_manager/manager.go
++++ b/backend/internal/session_manager/manager.go
+@@ -487,6 +487,7 @@ type Manager struct {
+ 	defaultBranchRefreshTimeout time.Duration
+ 	defaultBranchFetchMu        sync.Mutex
+ 	defaultBranchFetchedAt      map[string]time.Time
++	defaultBranchFreshAt        map[string]time.Time // last successful fetch, per repository and base ref
+ 	taskPreparationsMu          sync.Mutex
+ 	taskPreparations            map[domain.TaskPreparationToken]*taskPreparation
+ 	taskNamingSlots             chan struct{}
+@@ -2228,9 +2229,10 @@ func (m *Manager) refreshDefaultBranchesBestEffort(ctx context.Context, project
+ 		}
+ 	}
+ 
+-	// Resolve every canonical ref before starting network I/O. This preserves
++	// Resolve every canonical ref before the fetches below. This preserves
+ 	// each repository's own inferred origin/HEAD even if an earlier fetch uses
+-	// the entire shared refresh budget.
++	// the entire shared refresh budget. Resolution is local except for an
++	// automatic default's periodic remote HEAD lookup, which the adapter bounds.
+ 	for i := range targets {
+ 		resolved, err := refresher.ResolveDefaultBranch(ctx, targets[i].repoPath, targets[i].configuredBranch)
+ 		if err != nil {
+@@ -2256,29 +2258,71 @@ func (m *Manager) refreshDefaultBranchesBestEffort(ctx context.Context, project
+ 		if target.resolved.BaseRef == "" {
+ 			continue
+ 		}
++		// Resolving an automatic default can itself fetch the branch; fetching
++		// it again straight after would only repeat the download.
++		if target.resolved.Fetched {
++			m.recordDefaultBranchFetch(target.repoPath, target.resolved.BaseRef)
++			continue
++		}
+ 		// A base fetched moments ago for another start of the same project is
+ 		// fresh enough; the refresh is best effort either way.
+ 		if m.defaultBranchFetchedRecently(target.repoPath, target.resolved.BaseRef) {
+ 			continue
+ 		}
++		// A base fetched within the fresh window starts this session as it is;
++		// the download runs in the background for the starts after it.
++		if m.defaultBranchFresh(target.repoPath, target.resolved.BaseRef) {
++			m.fetchDefaultBranchInBackground(project.ID, refresher, target)
++			continue
++		}
+ 		if err := refresher.FetchDefaultBranch(fetchCtx, target.repoPath, target.resolved); err != nil {
+-			m.logger.Warn("spawn: default branch refresh failed; continuing with local refs",
+-				"projectID", project.ID,
+-				"repoPath", target.repoPath,
+-				"remote", target.resolved.Remote,
+-				"branch", target.resolved.Branch,
+-				"baseRef", target.resolved.BaseRef,
+-				"error", err,
+-			)
++			m.logDefaultBranchFetchFailure(project.ID, target, err)
++			continue
+ 		}
++		m.recordDefaultBranchFresh(target.repoPath, target.resolved.BaseRef)
+ 	}
+ 	return baseRefs
+ }
+ 
++// fetchDefaultBranchInBackground refreshes a base off the spawn's path. It has
++// a longer limit than a fetch a spawn waits for, since nobody waits for it.
++func (m *Manager) fetchDefaultBranchInBackground(projectID string, refresher ports.WorkspaceDefaultBranchRefresher, target defaultBranchRefreshTarget) {
++	m.runInBackground(func() {
++		ctx, cancel := context.WithTimeout(m.backgroundContext, defaultBranchBackgroundFetchTimeout)
++		defer cancel()
++		if err := refresher.FetchDefaultBranch(ctx, target.repoPath, target.resolved); err != nil {
++			m.logDefaultBranchFetchFailure(projectID, target, err)
++			return
++		}
++		m.recordDefaultBranchFresh(target.repoPath, target.resolved.BaseRef)
++	})
++}
++
++func (m *Manager) logDefaultBranchFetchFailure(projectID string, target defaultBranchRefreshTarget, err error) {
++	m.logger.Warn("spawn: default branch refresh failed; continuing with local refs",
++		"projectID", projectID,
++		"repoPath", target.repoPath,
++		"remote", target.resolved.Remote,
++		"branch", target.resolved.Branch,
++		"baseRef", target.resolved.BaseRef,
++		"error", err,
++	)
++}
++
+ // defaultBranchFetchWindow is how long a fetched base ref counts as current for
+ // the next start of the same project.
+ const defaultBranchFetchWindow = 30 * time.Second
+ 
++// defaultBranchFreshWindow is how old a base may be, since its last successful
++// fetch, for a start to use it without waiting and refresh it in the
++// background. A start after a longer gap, or after a daemon restart, waits for
++// the fetch as before.
++const defaultBranchFreshWindow = 10 * time.Minute
++
++// defaultBranchBackgroundFetchTimeout bounds a background base refresh. Nobody
++// waits for it, so it can outlast the budget of a fetch a start waits for.
++const defaultBranchBackgroundFetchTimeout = time.Minute
++
+ // defaultBranchFetchedRecently reports whether baseRef of repoPath was fetched
+ // within defaultBranchFetchWindow, and otherwise records this fetch.
+ func (m *Manager) defaultBranchFetchedRecently(repoPath, baseRef string) bool {
+@@ -2296,6 +2340,46 @@ func (m *Manager) defaultBranchFetchedRecently(repoPath, baseRef string) bool {
+ 	return false
+ }
+ 
++// recordDefaultBranchFetch notes a successful fetch of baseRef that happened
++// elsewhere, so starts within defaultBranchFetchWindow skip their own.
++func (m *Manager) recordDefaultBranchFetch(repoPath, baseRef string) {
++	key := filepath.Clean(repoPath) + "\x00" + baseRef
++	now := m.clock()
++	m.defaultBranchFetchMu.Lock()
++	defer m.defaultBranchFetchMu.Unlock()
++	if m.defaultBranchFetchedAt == nil {
++		m.defaultBranchFetchedAt = make(map[string]time.Time)
++	}
++	m.defaultBranchFetchedAt[key] = now
++	if m.defaultBranchFreshAt == nil {
++		m.defaultBranchFreshAt = make(map[string]time.Time)
++	}
++	m.defaultBranchFreshAt[key] = now
++}
++
++// recordDefaultBranchFresh notes that a fetch of baseRef succeeded.
++func (m *Manager) recordDefaultBranchFresh(repoPath, baseRef string) {
++	key := filepath.Clean(repoPath) + "\x00" + baseRef
++	now := m.clock()
++	m.defaultBranchFetchMu.Lock()
++	defer m.defaultBranchFetchMu.Unlock()
++	if m.defaultBranchFreshAt == nil {
++		m.defaultBranchFreshAt = make(map[string]time.Time)
++	}
++	m.defaultBranchFreshAt[key] = now
++}
++
++// defaultBranchFresh reports whether a fetch of baseRef succeeded within
++// defaultBranchFreshWindow.
++func (m *Manager) defaultBranchFresh(repoPath, baseRef string) bool {
++	key := filepath.Clean(repoPath) + "\x00" + baseRef
++	now := m.clock()
++	m.defaultBranchFetchMu.Lock()
++	defer m.defaultBranchFetchMu.Unlock()
++	at, ok := m.defaultBranchFreshAt[key]
++	return ok && now.Sub(at) < defaultBranchFreshWindow
++}
++
+ func (m *Manager) createSessionWorkspace(ctx context.Context, project domain.ProjectRecord, cfg ports.SpawnConfig, id domain.SessionID, branch string, baseRefs map[string]string) (ports.WorkspaceInfo, *ports.WorkspaceProjectInfo, error) {
+ 	return m.createSessionWorkspaceAt(ctx, project, cfg, id, branch, baseRefs, "")
+ }
+diff --git a/backend/internal/session_manager/manager_test.go b/backend/internal/session_manager/manager_test.go
+index 39cf6ce4e0..5caadae155 100644
+--- a/backend/internal/session_manager/manager_test.go
++++ b/backend/internal/session_manager/manager_test.go
+@@ -15,6 +15,7 @@ import (
+ 	"slices"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"syscall"
+ 	"testing"
+ 	"time"
+@@ -6062,6 +6063,89 @@ func TestSpawn_FetchesQualifiedDefaultBranchRemote(t *testing.T) {
+ 	}
+ }
+ 
++func TestSpawn_SkipsFetchWhenResolutionAlreadyFetched(t *testing.T) {
++	m, st, _, ws := newManager()
++	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", Config: testRoleAgents()}
++	ws.resolved = map[string]ports.WorkspaceDefaultBranch{
++		"/repo/mer": {Remote: "origin", Branch: "main", BaseRef: "refs/remotes/origin/main", Fetched: true},
++	}
++
++	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); err != nil {
++		t.Fatal(err)
++	}
++	if len(ws.fetches) != 0 {
++		t.Fatalf("fetches = %#v, want none after a resolution that fetched", ws.fetches)
++	}
++
++	// The resolution's fetch also counts for the next start in the window.
++	ws.resolved["/repo/mer"] = ports.WorkspaceDefaultBranch{Remote: "origin", Branch: "main", BaseRef: "refs/remotes/origin/main"}
++	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); err != nil {
++		t.Fatal(err)
++	}
++	if len(ws.fetches) != 0 {
++		t.Fatalf("fetches = %#v, want none within the fetch window", ws.fetches)
++	}
++	if got, want := ws.lastCfg.BaseRef, "refs/remotes/origin/main"; got != want {
++		t.Fatalf("create base ref = %q, want %q", got, want)
++	}
++}
++
++func TestSpawn_FreshBaseIsRefreshedInBackground(t *testing.T) {
++	m, st, _, ws := newManager()
++	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", Config: testRoleAgents()}
++	now := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
++	m.clock = func() time.Time { return now }
++
++	// No fetch has succeeded yet, so the first start waits for one.
++	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); err != nil {
++		t.Fatal(err)
++	}
++	if len(ws.fetches) != 1 {
++		t.Fatalf("fetches = %d, want the first start to fetch", len(ws.fetches))
++	}
++
++	// Past the skip window but inside the fresh window: the start goes ahead
++	// with the local base while the fetch is still running.
++	now = now.Add(time.Minute)
++	release := make(chan struct{})
++	var finished atomic.Bool
++	ws.fetchFunc = func(fetchCtx context.Context, _ string, _ ports.WorkspaceDefaultBranch) error {
++		defer finished.Store(true)
++		select {
++		case <-release:
++			return nil
++		case <-fetchCtx.Done():
++			return fetchCtx.Err()
++		}
++	}
++	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); err != nil {
++		t.Fatal(err)
++	}
++	if finished.Load() {
++		t.Fatal("the start waited for a fetch of a base fetched a minute ago")
++	}
++	if got, want := ws.lastCfg.BaseRef, "refs/remotes/origin/main"; got != want {
++		t.Fatalf("create base ref = %q, want %q", got, want)
++	}
++	close(release)
++	if err := m.WaitBackgroundWorkers(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if len(ws.fetches) != 2 {
++		t.Fatalf("fetches = %d, want the background refresh too", len(ws.fetches))
++	}
++
++	// A base last fetched longer ago than the fresh window is waited for again.
++	ws.fetchFunc = nil
++	now = now.Add(defaultBranchFreshWindow + time.Second)
++	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); err != nil {
++		t.Fatal(err)
++	}
++	if len(ws.fetches) != 3 {
++		t.Fatalf("fetches = %d, want a start after the fresh window to fetch", len(ws.fetches))
++	}
++}
++
+ func TestSpawn_SlashDefaultBranchWithoutKnownRemoteFetchesFromOrigin(t *testing.T) {
+ 	m, st, _, ws := newManager()
+ 	cfg := testRoleAgents()

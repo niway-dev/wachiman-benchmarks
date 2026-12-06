@@ -1,0 +1,918 @@
+diff --git a/backend/internal/httpd/api.go b/backend/internal/httpd/api.go
+index 3d09c9ef66..a34aea1ad5 100644
+--- a/backend/internal/httpd/api.go
++++ b/backend/internal/httpd/api.go
+@@ -217,7 +217,8 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
+ 		cfg:  cfg,
+ 		deps: deps,
+ 		agents: &controllers.AgentsController{
+-			Catalog: deps.Agents,
++			Catalog:  deps.Agents,
++			Projects: deps.Projects,
+ 		},
+ 		codexAccounts: &controllers.CodexAccountsController{Svc: deps.CodexAccounts},
+ 		agentAccounts: newAgentAccountsController(deps),
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index d9270c8af5..59769da866 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -834,6 +834,48 @@ paths:
+       summary: Ensure launch-fresh readiness for one agent adapter
+       tags:
+       - agents
++  /api/v1/agents/{agent}/skills:
++    get:
++      operationId: listAgentSkills
++      parameters:
++      - description: Agent adapter identifier.
++        in: path
++        name: agent
++        required: true
++        schema:
++          description: Agent adapter identifier.
++          type: string
++      - description: Project whose skill folders are read before the user's. Omitted
++          scans only the user's own skills.
++        in: query
++        name: projectId
++        schema:
++          description: Project whose skill folders are read before the user's. Omitted
++            scans only the user's own skills.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ConversationSkillsResponse'
++          description: OK
++        "400":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Bad Request
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++      summary: List the skills an agent offers in a project, read from its skill folders
++        without a session
++      tags:
++      - agents
+   /api/v1/agents/{agent}/update-advisory:
+     get:
+       operationId: getAgentUpdateAdvisory
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index cd3a8cd050..063f781ead 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -2893,6 +2893,16 @@ func agentOperations() []operation {
+ 				{http.StatusNotImplemented, envelope.APIError{}},
+ 			},
+ 		},
++		{
++			method: http.MethodGet, path: "/api/v1/agents/{agent}/skills", id: "listAgentSkills", tag: "agents",
++			summary:    "List the skills an agent offers in a project, read from its skill folders without a session",
++			pathParams: []any{controllers.AgentIDParam{}, controllers.AgentSkillsQuery{}},
++			resps: []respUnit{
++				{http.StatusOK, controllers.ConversationSkillsResponse{}},
++				{http.StatusBadRequest, envelope.APIError{}},
++				{http.StatusInternalServerError, envelope.APIError{}},
++			},
++		},
+ 		{
+ 			method: http.MethodPost, path: "/api/v1/agents/{agent}/models/refresh", id: "refreshAgentModels", tag: "agents",
+ 			summary:    "Refresh and cache the model picker for one agent",
+diff --git a/backend/internal/httpd/controllers/agents.go b/backend/internal/httpd/controllers/agents.go
+index 16c12c739b..d6bcaa11e5 100644
+--- a/backend/internal/httpd/controllers/agents.go
++++ b/backend/internal/httpd/controllers/agents.go
+@@ -3,6 +3,7 @@ package controllers
+ import (
+ 	"context"
+ 	"net/http"
++	"os"
+ 	"strings"
+ 
+ 	"github.com/go-chi/chi/v5"
+@@ -12,6 +13,8 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
++	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
++	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
+ )
+ 
+ // AgentCatalog is the controller-facing contract for local agent inventory.
+@@ -29,6 +32,9 @@ type AgentCatalog interface {
+ // AgentsController owns the /agents routes.
+ type AgentsController struct {
+ 	Catalog AgentCatalog
++	// Projects resolves the project a skills read scans. Nil scans only the
++	// user's own folders.
++	Projects projectsvc.Manager
+ }
+ 
+ // Register mounts the agent inventory routes on the supplied router.
+@@ -40,6 +46,28 @@ func (c *AgentsController) Register(r chi.Router) {
+ 	r.Post("/agents/{agent}/probe", c.probe)
+ 	r.Get("/agents/{agent}/models", c.models)
+ 	r.Post("/agents/{agent}/models/refresh", c.refreshModels)
++	r.Get("/agents/{agent}/skills", c.skills)
++}
++
++// skills lists the skills an agent would offer in a project before any session
++// of it runs, read from the folders the agent loads them from. The new chat
++// page's "/" menu uses it; a running session asks its agent instead.
++func (c *AgentsController) skills(w http.ResponseWriter, r *http.Request) {
++	agentID := strings.TrimSpace(chi.URLParam(r, "agent"))
++	if agentID == "" {
++		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "AGENT_REQUIRED", "agent is required", nil)
++		return
++	}
++	// A project this host cannot resolve (Scratchpad, a standalone agent, one just
++	// removed) still has the user's own skills, so it scans those rather than failing.
++	workspace := ""
++	if projectID := strings.TrimSpace(r.URL.Query().Get("projectId")); projectID != "" && c.Projects != nil {
++		if result, err := c.Projects.Get(r.Context(), domain.ProjectID(projectID)); err == nil && result.Project != nil && !result.Project.FolderMissing {
++			workspace = result.Project.Path
++		}
++	}
++	home, _ := os.UserHomeDir()
++	envelope.WriteJSON(w, http.StatusOK, conversationSkillsResponse(chatsvc.ScanSkills(agentID, workspace, home)))
+ }
+ 
+ func (c *AgentsController) readiness(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/controllers/agents_skills_test.go b/backend/internal/httpd/controllers/agents_skills_test.go
+new file mode 100644
+index 0000000000..25644638ed
+--- /dev/null
++++ b/backend/internal/httpd/controllers/agents_skills_test.go
+@@ -0,0 +1,90 @@
++package controllers_test
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/config"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
++	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
++)
++
++type skillsProjects struct {
++	projectsvc.Manager
++	paths map[domain.ProjectID]string
++}
++
++func (p skillsProjects) Get(_ context.Context, id domain.ProjectID) (projectsvc.GetResult, error) {
++	path, ok := p.paths[id]
++	if !ok {
++		return projectsvc.GetResult{}, os.ErrNotExist
++	}
++	return projectsvc.GetResult{Status: "ok", Project: &projectsvc.Project{ID: id, Path: path}}, nil
++}
++
++func writeSkill(t *testing.T, root, name string) {
++	t.Helper()
++	dir := filepath.Join(root, name)
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\ndescription: "+name+"\n---\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestListAgentSkillsReadsTheProjectAndUserFoldersWithoutASession(t *testing.T) {
++	home, project := t.TempDir(), t.TempDir()
++	t.Setenv("HOME", home)
++	t.Setenv("CLAUDE_CONFIG_DIR", "")
++	writeSkill(t, filepath.Join(home, ".claude", "skills"), "user-skill")
++	writeSkill(t, filepath.Join(project, ".claude", "skills"), "project-skill")
++
++	log := slog.New(slog.NewTextHandler(io.Discard, nil))
++	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{
++		Projects: skillsProjects{paths: map[domain.ProjectID]string{"proj-1": project}},
++	}, httpd.ControlDeps{}))
++	defer srv.Close()
++
++	for _, tc := range []struct {
++		name, query string
++		want        []string
++	}{
++		{name: "project", query: "?projectId=proj-1", want: []string{"project-skill", "user-skill"}},
++		// A project this host cannot resolve still lists the user's own skills.
++		{name: "unknown project", query: "?projectId=gone", want: []string{"user-skill"}},
++		{name: "no project", want: []string{"user-skill"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			resp, err := http.Get(srv.URL + "/api/v1/agents/claude-code/skills" + tc.query)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer func() { _ = resp.Body.Close() }()
++			if resp.StatusCode != http.StatusOK {
++				t.Fatalf("status = %d", resp.StatusCode)
++			}
++			var body controllers.ConversationSkillsResponse
++			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
++				t.Fatal(err)
++			}
++			if len(body.Skills) != len(tc.want) {
++				t.Fatalf("skills = %+v, want %v", body.Skills, tc.want)
++			}
++			for i, name := range tc.want {
++				if body.Skills[i].Name != name {
++					t.Fatalf("skills = %+v, want %v", body.Skills, tc.want)
++				}
++			}
++		})
++	}
++}
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 60d7af1555..e49857b8e5 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -2350,6 +2350,12 @@ type AgentModelsQuery struct {
+ 	ProjectID   string `query:"projectId,omitempty" description:"Optional cloud credential scope. Any other value, including a project identifier, is ignored: model catalogs are cached per device, not per project."`
+ }
+ 
++// AgentSkillsQuery names the project whose own skill folders are scanned
++// alongside the user's.
++type AgentSkillsQuery struct {
++	ProjectID string `query:"projectId,omitempty" description:"Project whose skill folders are read before the user's. Omitted scans only the user's own skills."`
++}
++
+ // AgentModelsRefreshQuery controls forced refresh versus cheap background
+ // revalidation for a device-wide model catalog.
+ type AgentModelsRefreshQuery struct {
+diff --git a/backend/internal/service/chat/skill_scan.go b/backend/internal/service/chat/skill_scan.go
+new file mode 100644
+index 0000000000..dc77db553b
+--- /dev/null
++++ b/backend/internal/service/chat/skill_scan.go
+@@ -0,0 +1,294 @@
++package chat
++
++import (
++	"encoding/json"
++	"io"
++	"os"
++	"path/filepath"
++	"regexp"
++	"sort"
++	"strings"
++
++	"gopkg.in/yaml.v3"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// skillFileLimit caps how much of a SKILL.md or command file is read. Only the
++// frontmatter at its top matters.
++const skillFileLimit = 64 << 10
++
++// skillFrontmatter is the part of a SKILL.md (or a command's .md) a menu needs.
++type skillFrontmatter struct {
++	Name          string `yaml:"name"`
++	Description   string `yaml:"description"`
++	ArgumentHint  string `yaml:"argument-hint"`
++	UserInvocable *bool  `yaml:"user-invocable"`
++}
++
++var frontmatterPattern = regexp.MustCompile(`(?s)\A---\r?\n(.*?)\r?\n---(?:\r?\n|\z)`)
++
++// skillRoot is one folder of skills or commands, in the order the agent resolves them.
++type skillRoot struct {
++	dir string
++	// prefix namespaces a plugin's entries the way the agent lists them: `plugin:name`.
++	prefix string
++	// commands marks a folder of `<name>.md` commands rather than `<name>/SKILL.md` skills.
++	commands bool
++	// source is what the agent itself reports, so the menu's badge does not change
++	// when a session takes over the list.
++	source string
++}
++
++// ScanSkills lists the skills an agent would offer in a workspace, read from the
++// folders the agent itself loads them from, so a chat can show its `/` menu before
++// the agent has started. A running session still asks the agent (Skills): the agent
++// also lists its built-in commands, which no folder holds.
++//
++// Only agents whose skill folders AO knows are scanned; any other agent gets nil,
++// and the client keeps whatever list a live session of that agent last reported.
++func ScanSkills(agentID, workspace, home string) []ports.ChatSkill {
++	workspace = strings.TrimSpace(workspace)
++	var roots []skillRoot
++	switch domain.AgentHarness(agentID) {
++	case domain.HarnessClaudeCode:
++		roots = claudeSkillRoots(workspace, home)
++	case domain.HarnessCodex:
++		roots = codexSkillRoots(workspace, home)
++	default:
++		return nil
++	}
++	skills := scanSkillRoots(roots)
++	return withSkillMetadata(skills, skillRoots(workspace, home))
++}
++
++func claudeConfigDir(home string) string {
++	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
++		return dir
++	}
++	if home == "" {
++		return ""
++	}
++	return filepath.Join(home, ".claude")
++}
++
++// claudeSkillRoots mirrors Claude Code's own order: the project's skills and
++// commands, then the user's, then each enabled plugin's under its own name.
++func claudeSkillRoots(workspace, home string) []skillRoot {
++	config := claudeConfigDir(home)
++	var roots []skillRoot
++	// A live Claude session reports every entry as "agent" (ACP carries no
++	// provenance), so these do too: the menu's badge stays put when the chat starts.
++	const source = "agent"
++	if workspace != "" {
++		roots = append(roots,
++			skillRoot{dir: filepath.Join(workspace, ".claude", "skills"), source: source},
++			skillRoot{dir: filepath.Join(workspace, ".claude", "commands"), commands: true, source: source},
++		)
++	}
++	if config != "" {
++		roots = append(roots,
++			skillRoot{dir: filepath.Join(config, "skills"), source: source},
++			skillRoot{dir: filepath.Join(config, "commands"), commands: true, source: source},
++		)
++		for _, plugin := range enabledClaudePlugins(config, workspace) {
++			roots = append(roots,
++				skillRoot{dir: filepath.Join(plugin.path, "skills"), prefix: plugin.name, source: source},
++				skillRoot{dir: filepath.Join(plugin.path, "commands"), prefix: plugin.name, commands: true, source: source},
++			)
++		}
++	}
++	return roots
++}
++
++// codexSkillRoots are the folders Codex scans: the repo's, then the user's,
++// then the skills Codex ships with.
++func codexSkillRoots(workspace, home string) []skillRoot {
++	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
++	if codexHome == "" && home != "" {
++		codexHome = filepath.Join(home, ".codex")
++	}
++	var roots []skillRoot
++	if workspace != "" {
++		roots = append(roots,
++			skillRoot{dir: filepath.Join(workspace, ".agents", "skills"), source: "repo"},
++			skillRoot{dir: filepath.Join(workspace, ".codex", "skills"), source: "repo"},
++		)
++	}
++	if home != "" {
++		roots = append(roots, skillRoot{dir: filepath.Join(home, ".agents", "skills"), source: "user"})
++	}
++	if codexHome != "" {
++		roots = append(roots,
++			skillRoot{dir: filepath.Join(codexHome, "skills"), source: "user"},
++			skillRoot{dir: filepath.Join(codexHome, "skills", ".system"), source: "system"},
++		)
++	}
++	return roots
++}
++
++type claudePlugin struct {
++	name string
++	path string
++}
++
++// enabledClaudePlugins lists installed plugins that the user's or project's
++// settings switch on. A plugin installed for one project only counts in that project.
++func enabledClaudePlugins(config, workspace string) []claudePlugin {
++	enabled := map[string]bool{}
++	settings := []string{filepath.Join(config, "settings.json")}
++	if workspace != "" {
++		settings = append(settings,
++			filepath.Join(workspace, ".claude", "settings.json"),
++			filepath.Join(workspace, ".claude", "settings.local.json"),
++		)
++	}
++	for _, path := range settings {
++		var file struct {
++			EnabledPlugins map[string]bool `json:"enabledPlugins"`
++		}
++		if readJSONFile(path, &file) {
++			for key, on := range file.EnabledPlugins {
++				enabled[key] = on
++			}
++		}
++	}
++	var installed struct {
++		Plugins map[string][]struct {
++			Scope       string `json:"scope"`
++			InstallPath string `json:"installPath"`
++			ProjectPath string `json:"projectPath"`
++		} `json:"plugins"`
++	}
++	if !readJSONFile(filepath.Join(config, "plugins", "installed_plugins.json"), &installed) {
++		return nil
++	}
++	keys := make([]string, 0, len(installed.Plugins))
++	for key := range installed.Plugins {
++		keys = append(keys, key)
++	}
++	sort.Strings(keys)
++	var plugins []claudePlugin
++	seen := map[string]bool{}
++	for _, key := range keys {
++		if !enabled[key] {
++			continue
++		}
++		name, _, _ := strings.Cut(key, "@")
++		if name == "" || seen[name] {
++			continue
++		}
++		for _, install := range installed.Plugins[key] {
++			if install.InstallPath == "" {
++				continue
++			}
++			// A plugin installed for one project loads only there; a chat with no
++			// project gets none of them.
++			if install.Scope != "" && install.Scope != "user" &&
++				(workspace == "" || install.ProjectPath == "" || filepath.Clean(install.ProjectPath) != filepath.Clean(workspace)) {
++				continue
++			}
++			// Claude namespaces a plugin's skills by its manifest name, which is
++			// almost always the install key's.
++			var manifest struct {
++				Name string `json:"name"`
++			}
++			if readJSONFile(filepath.Join(install.InstallPath, ".claude-plugin", "plugin.json"), &manifest) && strings.TrimSpace(manifest.Name) != "" {
++				name = strings.TrimSpace(manifest.Name)
++			}
++			if seen[name] {
++				break
++			}
++			seen[name] = true
++			plugins = append(plugins, claudePlugin{name: name, path: install.InstallPath})
++			break
++		}
++	}
++	return plugins
++}
++
++// scanSkillRoots reads every root in order; the first entry of a name wins, as
++// it does in the agent.
++func scanSkillRoots(roots []skillRoot) []ports.ChatSkill {
++	var skills []ports.ChatSkill
++	seen := map[string]bool{}
++	for _, root := range roots {
++		entries, err := os.ReadDir(root.dir)
++		if err != nil {
++			continue
++		}
++		for _, entry := range entries {
++			var file, folder string
++			if root.commands {
++				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
++					continue
++				}
++				file = filepath.Join(root.dir, entry.Name())
++				folder = strings.TrimSuffix(entry.Name(), ".md")
++			} else {
++				if strings.HasPrefix(entry.Name(), ".") {
++					continue
++				}
++				dir := filepath.Join(root.dir, entry.Name())
++				if info, err := os.Stat(dir); err != nil || !info.IsDir() {
++					continue
++				}
++				file = filepath.Join(dir, "SKILL.md")
++				folder = entry.Name()
++			}
++			meta, ok := readSkillFrontmatter(file, !root.commands)
++			if !ok || (meta.UserInvocable != nil && !*meta.UserInvocable) {
++				continue
++			}
++			name := folder
++			if root.prefix != "" {
++				name = root.prefix + ":" + folder
++			}
++			if seen[name] {
++				continue
++			}
++			seen[name] = true
++			skills = append(skills, ports.ChatSkill{
++				Name:        name,
++				DisplayName: name,
++				Description: strings.TrimSpace(meta.Description),
++				InputHint:   strings.TrimSpace(meta.ArgumentHint),
++				Source:      root.source,
++			})
++		}
++	}
++	return skills
++}
++
++// readSkillFrontmatter reads a skill's frontmatter. A skill must have a file;
++// a command may carry no frontmatter at all and still runs.
++func readSkillFrontmatter(path string, required bool) (skillFrontmatter, bool) {
++	file, err := os.Open(path)
++	if err != nil {
++		return skillFrontmatter{}, false
++	}
++	defer func() { _ = file.Close() }()
++	data, err := io.ReadAll(io.LimitReader(file, skillFileLimit))
++	if err != nil {
++		return skillFrontmatter{}, false
++	}
++	match := frontmatterPattern.FindSubmatch(data)
++	if match == nil {
++		return skillFrontmatter{}, !required || len(data) > 0
++	}
++	var meta skillFrontmatter
++	if yaml.Unmarshal(match[1], &meta) != nil {
++		// Malformed YAML: the agent would still list the skill by its folder.
++		return skillFrontmatter{}, true
++	}
++	return meta, true
++}
++
++func readJSONFile(path string, out any) bool {
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return false
++	}
++	return json.Unmarshal(data, out) == nil
++}
+diff --git a/backend/internal/service/chat/skill_scan_test.go b/backend/internal/service/chat/skill_scan_test.go
+new file mode 100644
+index 0000000000..25627c692a
+--- /dev/null
++++ b/backend/internal/service/chat/skill_scan_test.go
+@@ -0,0 +1,127 @@
++package chat
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++func writeFile(t *testing.T, path, body string) {
++	t.Helper()
++	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func skillNames(skills []ports.ChatSkill) []string {
++	names := make([]string, len(skills))
++	for i, skill := range skills {
++		names[i] = skill.Name
++	}
++	return names
++}
++
++func TestScanSkillsListsClaudeSkillsWithoutASession(t *testing.T) {
++	workspace, home := t.TempDir(), t.TempDir()
++	t.Setenv("CLAUDE_CONFIG_DIR", "")
++	config := filepath.Join(home, ".claude")
++
++	writeFile(t, filepath.Join(workspace, ".claude", "skills", "review", "SKILL.md"), "---\nname: review\ndescription: Project review\n---\nbody")
++	writeFile(t, filepath.Join(config, "skills", "review", "SKILL.md"), "---\ndescription: User review\n---\n")
++	writeFile(t, filepath.Join(config, "skills", "ship", "SKILL.md"), "---\ndescription: Ship it\nargument-hint: <branch>\n---\n")
++	writeFile(t, filepath.Join(config, "skills", "hidden", "SKILL.md"), "---\nuser-invocable: false\n---\n")
++	writeFile(t, filepath.Join(config, "skills", "empty-folder", "README.md"), "no skill here")
++	writeFile(t, filepath.Join(config, "commands", "standup.md"), "Summarize yesterday.")
++
++	on := filepath.Join(config, "plugins", "cache", "m", "figma", "1.0.0")
++	off := filepath.Join(config, "plugins", "cache", "m", "warp", "1.0.0")
++	writeFile(t, filepath.Join(on, "skills", "figma-use", "SKILL.md"), "---\ndescription: Use Figma\n---\n")
++	writeFile(t, filepath.Join(off, "skills", "warp-thing", "SKILL.md"), "---\ndescription: Off\n---\n")
++	writeFile(t, filepath.Join(config, "plugins", "installed_plugins.json"), `{"version":2,"plugins":{
++		"figma@m":[{"scope":"user","installPath":"`+on+`"}],
++		"warp@m":[{"scope":"user","installPath":"`+off+`"}]}}`)
++	writeFile(t, filepath.Join(config, "settings.json"), `{"enabledPlugins":{"figma@m":true,"warp@m":false}}`)
++
++	got := ScanSkills("claude-code", workspace, home)
++	want := []string{"review", "ship", "standup", "figma:figma-use"}
++	if names := skillNames(got); len(names) != len(want) {
++		t.Fatalf("names = %v, want %v", names, want)
++	} else {
++		for i := range want {
++			if names[i] != want[i] {
++				t.Fatalf("names = %v, want %v", names, want)
++			}
++		}
++	}
++	if got[0].Description != "Project review" || got[0].Source != "agent" {
++		t.Errorf("project skill should win over the user's: %+v", got[0])
++	}
++	if got[1].InputHint != "<branch>" {
++		t.Errorf("argument hint = %q", got[1].InputHint)
++	}
++	if got[3].Source != "agent" {
++		t.Errorf("plugin source = %q, want the live session's", got[3].Source)
++	}
++}
++
++func TestScanSkillsNamesPluginSkillsByTheirManifest(t *testing.T) {
++	workspace, home := t.TempDir(), t.TempDir()
++	t.Setenv("CLAUDE_CONFIG_DIR", "")
++	config := filepath.Join(home, ".claude")
++	install := filepath.Join(config, "plugins", "cache", "m", "ce", "1.0.0")
++	writeFile(t, filepath.Join(install, ".claude-plugin", "plugin.json"), `{"name":"compound-engineering"}`)
++	writeFile(t, filepath.Join(install, "skills", "ce-plan", "SKILL.md"), "---\ndescription: Plan\n---\n")
++	writeFile(t, filepath.Join(config, "plugins", "installed_plugins.json"), `{"plugins":{"ce@m":[{"scope":"user","installPath":"`+install+`"}]}}`)
++	writeFile(t, filepath.Join(config, "settings.json"), `{"enabledPlugins":{"ce@m":true}}`)
++
++	if names := skillNames(ScanSkills("claude-code", workspace, home)); len(names) != 1 || names[0] != "compound-engineering:ce-plan" {
++		t.Fatalf("names = %v", names)
++	}
++}
++
++func TestScanSkillsListsCodexSkills(t *testing.T) {
++	workspace, home := t.TempDir(), t.TempDir()
++	t.Setenv("CODEX_HOME", "")
++	writeFile(t, filepath.Join(workspace, ".agents", "skills", "lint", "SKILL.md"), "---\ndescription: Lint\n---\n")
++	writeFile(t, filepath.Join(home, ".codex", "skills", ".system", "imagegen", "SKILL.md"), "---\ndescription: Images\n---\n")
++	writeSkillMetadata(t, filepath.Join(workspace, ".agents", "skills"), "lint",
++		"interface:\n  display_name: \"Lint\"\n  short_description: \"Run the linters\"\n")
++
++	got := ScanSkills("codex", workspace, home)
++	if names := skillNames(got); len(names) != 2 || names[0] != "lint" || names[1] != "imagegen" {
++		t.Fatalf("names = %v", names)
++	}
++	if got[0].DisplayName != "Lint" || got[0].Description != "Run the linters" {
++		t.Errorf("metadata not applied: %+v", got[0])
++	}
++}
++
++func TestScanSkillsIgnoresAgentsWithUnknownFolders(t *testing.T) {
++	if got := ScanSkills("some-agent", t.TempDir(), t.TempDir()); got != nil {
++		t.Fatalf("got %v, want nil", got)
++	}
++}
++
++func TestScanSkillsLeavesProjectPluginsOutOfOtherChats(t *testing.T) {
++	project, home := t.TempDir(), t.TempDir()
++	t.Setenv("CLAUDE_CONFIG_DIR", "")
++	config := filepath.Join(home, ".claude")
++	install := filepath.Join(config, "plugins", "cache", "m", "local", "1.0.0")
++	writeFile(t, filepath.Join(install, "skills", "only-here", "SKILL.md"), "---\ndescription: Local\n---\n")
++	writeFile(t, filepath.Join(config, "plugins", "installed_plugins.json"),
++		`{"plugins":{"local@m":[{"scope":"project","installPath":"`+install+`","projectPath":"`+project+`"}],
++		"blank@m":[{"scope":"local","installPath":"`+install+`"}]}}`)
++	writeFile(t, filepath.Join(config, "settings.json"), `{"enabledPlugins":{"local@m":true,"blank@m":true}}`)
++
++	if names := skillNames(ScanSkills("claude-code", project, home)); len(names) != 1 || names[0] != "local:only-here" {
++		t.Fatalf("in its project: %v", names)
++	}
++	if names := skillNames(ScanSkills("claude-code", "", home)); len(names) != 0 {
++		t.Fatalf("with no project: %v", names)
++	}
++}
+diff --git a/docs/telemetry.md b/docs/telemetry.md
+index 2fdf87ed6b..c222580506 100644
+--- a/docs/telemetry.md
++++ b/docs/telemetry.md
+@@ -1349,8 +1349,10 @@ that waitlist as described in the [privacy policy](https://orchestrator.inc/priv
+   while the daemon is still starting. HTTP 409 responses are dropped only for
+   `POST /api/v1/sessions/:id/workspace/diffs`,
+   `GET /api/v1/sessions/:id/conversation/config-options`,
+-  `GET /api/v1/sessions/:id/conversation/models`, and
+-  `GET /api/v1/sessions/:id/conversation/skills`. Codex
++  `GET /api/v1/sessions/:id/conversation/models`,
++  `GET /api/v1/sessions/:id/conversation/skills`, and
++  `GET /api/v1/agents/:id/skills`; none of these 4xx responses go to Sentry,
++  so a remote host too old to scan skills for the new chat page stays quiet. Codex
+   account management being unwired, and an already-closed shell terminal, are
+   not analytics events. A GitHub token rejected after refresh still reports
+   `GITHUB_AUTH_INVALID` (with that `error_code`). A temporary refresh outage reports
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 86bde2f54f..381d8f0773 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -278,6 +278,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/agents/{agent}/skills": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** List the skills an agent offers in a project, read from its skill folders without a session */
++        get: operations["listAgentSkills"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/agents/{agent}/update-advisory": {
+         parameters: {
+             query?: never;
+@@ -11484,6 +11501,50 @@ export interface operations {
+             };
+         };
+     };
++    listAgentSkills: {
++        parameters: {
++            query?: {
++                /** @description Project whose skill folders are read before the user's. Omitted scans only the user's own skills. */
++                projectId?: string;
++            };
++            header?: never;
++            path: {
++                /** @description Agent adapter identifier. */
++                agent: string;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ConversationSkillsResponse"];
++                };
++            };
++            /** @description Bad Request */
++            400: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     getAgentUpdateAdvisory: {
+         parameters: {
+             query?: {
+diff --git a/frontend/src/renderer/components/NewChatPage.tsx b/frontend/src/renderer/components/NewChatPage.tsx
+index bb796b2757..389a8beeff 100644
+--- a/frontend/src/renderer/components/NewChatPage.tsx
++++ b/frontend/src/renderer/components/NewChatPage.tsx
+@@ -22,6 +22,7 @@ import { STANDALONE_AGENTS_FEATURE } from "../lib/cloud-offering";
+ import { standaloneAgentProjectId } from "../lib/cloud-standalone-agents";
+ import type { ApprovalMode, ChatConfigOption, ChatConfigOptionValue, ChatModel, ConversationSnapshot, TurnSettings } from "../types/conversation";
+ import { readChatSettingsTemplate, readChatSkills } from "../lib/chat-settings-template";
++import { mergeChatSkills, useAgentSkillsQuery } from "../hooks/useAgentSkillsQuery";
+ import { agentModelDisplayLabel } from "../lib/agent-model-choices";
+ import { ChatWorkspace } from "./chat/ChatWorkspace";
+ import type { ChatComposerHandle } from "./chat/ChatComposer";
+@@ -168,7 +169,13 @@ export function NewChatPage({ projectId, hostId, report }: { projectId: string;
+ 		writeChatAttachments(draftScope, []);
+ 	}
+ 	// "/" skills come from this computer's agent; a Cloud task's agent runs in its sandbox without them.
+-	const skills = useMemo(() => task.isCloudProject ? [] : readChatSkills(task.agent.value, hostId, projectId), [hostId, projectId, task.agent.value, task.isCloudProject]);
++	// The host reads the agent's skill folders, so a first chat with an agent lists
++	// them too; the list a session of this agent last reported comes first.
++	const scannedSkills = useAgentSkillsQuery(task.agent.value, projectId, hostId, !task.isCloudProject);
++	const skills = useMemo(
++		() => task.isCloudProject ? [] : mergeChatSkills(readChatSkills(task.agent.value, hostId, projectId), scannedSkills),
++		[hostId, projectId, scannedSkills, task.agent.value, task.isCloudProject],
++	);
+ 	const snapshot = useMemo<ConversationSnapshot>(
+ 		() => ({ ...startingConversationSnapshot(draftId, task.agent.value || "claude-code"), controller: { state: "ready" } }),
+ 		[draftId, task.agent.value],
+diff --git a/frontend/src/renderer/hooks/useAgentSkillsQuery.test.ts b/frontend/src/renderer/hooks/useAgentSkillsQuery.test.ts
+new file mode 100644
+index 0000000000..16a06ba9e7
+--- /dev/null
++++ b/frontend/src/renderer/hooks/useAgentSkillsQuery.test.ts
+@@ -0,0 +1,22 @@
++import { describe, expect, it } from "vitest";
++import { mergeChatSkills } from "./useAgentSkillsQuery";
++
++const skill = (name: string, source = "agent") => ({ name, displayName: name, source });
++
++describe("mergeChatSkills", () => {
++	it("uses the scanned list when no session has reported one", () => {
++		const scanned = [skill("review"), skill("ship")];
++		expect(mergeChatSkills([], scanned)).toBe(scanned);
++	});
++
++	it("keeps the reported list first and appends skills found on disk since", () => {
++		const reported = [skill("compact"), skill("review")];
++		expect(mergeChatSkills(reported, [skill("review"), skill("ship")]).map((entry) => entry.name)).toEqual(["compact", "review", "ship"]);
++	});
++
++	it("returns the reported list itself when the scan adds nothing", () => {
++		const reported = [skill("review")];
++		expect(mergeChatSkills(reported, [skill("review")])).toBe(reported);
++		expect(mergeChatSkills(reported, [])).toBe(reported);
++	});
++});
+diff --git a/frontend/src/renderer/hooks/useAgentSkillsQuery.ts b/frontend/src/renderer/hooks/useAgentSkillsQuery.ts
+new file mode 100644
+index 0000000000..28d7beed8e
+--- /dev/null
++++ b/frontend/src/renderer/hooks/useAgentSkillsQuery.ts
+@@ -0,0 +1,45 @@
++import { useQuery } from "@tanstack/react-query";
++import { apiClient } from "../lib/api-client";
++import { clientForHost } from "../lib/host-clients";
++import type { ChatSkill } from "../types/conversation";
++
++const NO_SKILLS: ChatSkill[] = [];
++
++/**
++ * The skills an agent offers in a project before any session of it runs, read by
++ * the host from the agent's own skill folders. The new chat page's "/" menu uses
++ * it so a first chat with an agent can pick a skill; a running session asks its
++ * agent instead.
++ */
++export function useAgentSkillsQuery(agent: string, projectId: string | undefined, hostId: string | undefined, enabled: boolean): ChatSkill[] {
++	const query = useQuery({
++		queryKey: ["agent-skills", hostId ?? "", agent, projectId ?? ""],
++		enabled: enabled && Boolean(agent),
++		retry: false,
++		// Skill folders change only when the user edits them; a revisit rereads.
++		staleTime: 30_000,
++		queryFn: async ({ signal }) => {
++			const client = hostId ? clientForHost(hostId) : apiClient;
++			const { data, error } = await client.GET("/api/v1/agents/{agent}/skills", {
++				params: { path: { agent }, query: { projectId: projectId || undefined } },
++				signal,
++			});
++			if (error) throw error;
++			return (data?.skills ?? []) as ChatSkill[];
++		},
++	});
++	return query.data ?? NO_SKILLS;
++}
++
++/**
++ * The list a live session of this agent last reported keeps its order, so the
++ * menu does not reshuffle when the chat starts; skills found on disk since, or
++ * never reported because no session has run, follow it.
++ */
++export function mergeChatSkills(reported: ChatSkill[], scanned: ChatSkill[]): ChatSkill[] {
++	if (scanned.length === 0) return reported;
++	if (reported.length === 0) return scanned;
++	const names = new Set(reported.map((skill) => skill.name));
++	const added = scanned.filter((skill) => !names.has(skill.name));
++	return added.length === 0 ? reported : [...reported, ...added];
++}
+diff --git a/frontend/src/renderer/lib/api-client.ts b/frontend/src/renderer/lib/api-client.ts
+index 7768b10591..d2c97eb667 100644
+--- a/frontend/src/renderer/lib/api-client.ts
++++ b/frontend/src/renderer/lib/api-client.ts
+@@ -136,6 +136,7 @@ const ROUTE_TEMPLATES = [
+ 	"/api/v1/agents/{agent}/models",
+ 	"/api/v1/agents/{agent}/models/refresh",
+ 	"/api/v1/agents/{agent}/probe",
++	"/api/v1/agents/{agent}/skills",
+ 	"/api/v1/agents/{agent}/verify",
+ 	"/api/v1/desktop/sessions/{sessionId}/workspace",
+ 	"/api/v1/events",
+@@ -284,6 +285,9 @@ const EXPECTED_PROBE_CONFLICTS = new Set([
+ 	"GET /api/v1/sessions/:id/conversation/config-options",
+ 	"GET /api/v1/sessions/:id/conversation/models",
+ 	"GET /api/v1/sessions/:id/conversation/skills",
++	// A remote host older than the new chat page's skill scan answers 404; the
++	// page keeps the list a session last reported.
++	"GET /api/v1/agents/:id/skills",
+ ]);
+ 
+ function expectedProbeConflict(operation: string, status?: number): boolean {

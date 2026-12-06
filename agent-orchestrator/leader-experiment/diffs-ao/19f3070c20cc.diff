@@ -1,0 +1,760 @@
+diff --git a/frontend/e2e/support/fake-bridge.ts b/frontend/e2e/support/fake-bridge.ts
+index 453a87df65..c71267a60d 100644
+--- a/frontend/e2e/support/fake-bridge.ts
++++ b/frontend/e2e/support/fake-bridge.ts
+@@ -93,6 +93,8 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
+ 						checkAncestorRepo: async () => undefined,
+ 						getRepositoryBranch: async () => undefined,
+ 						getGitHubLogin: async () => "",
++						findArtifactIssues: async () => [],
++						publishIssueArtifact: async () => { throw new Error("GitHub is unavailable in this test."); },
+ 						listGitHubRepos: async () => [],
+ 		getCachedGitHubOwners: async () => [],
+ 						refreshGitHubOwners: async () => [],
+@@ -1108,6 +1110,8 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
+ 						checkAncestorRepo: async () => undefined,
+ 						getRepositoryBranch: async () => undefined,
+ 						getGitHubLogin: async () => "",
++						findArtifactIssues: async () => [],
++						publishIssueArtifact: async () => { throw new Error("GitHub is unavailable in this test."); },
+ 						listGitHubRepos: async () => [],
+ 		getCachedGitHubOwners: async () => [],
+ 						refreshGitHubOwners: async () => [],
+diff --git a/frontend/src/main.ts b/frontend/src/main.ts
+index e7e695f446..62ad71a8ef 100644
+--- a/frontend/src/main.ts
++++ b/frontend/src/main.ts
+@@ -87,6 +87,8 @@ import {
+ 	writeUiSettings,
+ 	type UiSettings,
+ } from "./main/ui-settings";
++import { findArtifactIssues, publishIssueArtifact } from "./main/github-issue-artifact";
++import type { GitHubIssueArtifact } from "./shared/github-issue-artifact";
+ import { execFile, spawn, type ChildProcess } from "node:child_process";
+ import { randomBytes, randomUUID } from "node:crypto";
+ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+@@ -3884,6 +3886,14 @@ async function listGitHubRepos(query: string): Promise<GitHubRepoSummary[]> {
+ 	}
+ }
+ 
++ipcMain.handle("app:findArtifactIssues", async (_event, repo: string, query: string) => {
++	await ensureShellEnv();
++	return findArtifactIssues(repo, query, daemonEnv());
++});
++ipcMain.handle("app:publishIssueArtifact", async (_event, input: GitHubIssueArtifact) => {
++	await ensureShellEnv();
++	return publishIssueArtifact(input, daemonEnv());
++});
+ ipcMain.handle("app:listGitHubRepos", (_event, query: unknown) => listGitHubRepos(typeof query === "string" ? query : ""));
+ ipcMain.handle("app:getCachedGitHubOwners", () => cachedGitHubOwners);
+ ipcMain.handle("app:refreshGitHubOwners", () => refreshGitHubOwners());
+diff --git a/frontend/src/main/github-issue-artifact.test.ts b/frontend/src/main/github-issue-artifact.test.ts
+new file mode 100644
+index 0000000000..53852e5d0f
+--- /dev/null
++++ b/frontend/src/main/github-issue-artifact.test.ts
+@@ -0,0 +1,41 @@
++// @vitest-environment node
++import { EventEmitter } from "node:events";
++import { expect, it, vi } from "vitest";
++import { findArtifactIssues, publishIssueArtifact } from "./github-issue-artifact";
++
++const exec = vi.hoisted(() => vi.fn());
++vi.mock("node:child_process", () => ({ execFile: exec }));
++
++function reply(stdout: string) {
++	const stdin = Object.assign(new EventEmitter(), { end: vi.fn() });
++	exec.mockImplementationOnce((_file, _args, _opts, callback) => {
++		queueMicrotask(() => callback(null, stdout, ""));
++		return { stdin };
++	});
++	return stdin;
++}
++
++const destination = { repository: "acme/web", issue: 12, body: "## Demo\n" };
++
++it.each([["report.html", "embedded_html"], ["demo.HTM", "embedded_html"], ["design.md", "generic"], ["notes.Markdown", "generic"]])("posts %s as %s using gh credentials", async (name, type) => {
++	const stdin = reply("https://github.com/acme/web/issues/12/artifacts/1\n");
++	await expect(publishIssueArtifact({ ...destination, name }, {})).resolves.toBe("https://github.com/acme/web/issues/12/artifacts/1");
++	const [file, args] = exec.mock.lastCall!;
++	expect(file).toBe("gh");
++	expect(args).toContain("repos/acme/web/issues/12/artifacts");
++	expect(args).toContain("--input");
++	expect(stdin.end).toHaveBeenCalledWith(JSON.stringify({ type, name, body: destination.body }));
++});
++
++it("rejects other files and invalid destinations before invoking gh", async () => {
++	exec.mockClear();
++	for (const change of [{ name: "demo.png" }, { repository: "acme/.." }, { issue: 0 }]) {
++		await expect(publishIssueArtifact({ ...destination, name: "demo.html", ...change }, {})).rejects.toThrow();
++	}
++	expect(exec).not.toHaveBeenCalled();
++});
++
++it("excludes a pull request entered by number", async () => {
++	reply(JSON.stringify({ number: 12, title: "PR", pull_request: {} }));
++	await expect(findArtifactIssues("acme/web", "#12", {})).resolves.toEqual([]);
++});
+diff --git a/frontend/src/main/github-issue-artifact.ts b/frontend/src/main/github-issue-artifact.ts
+new file mode 100644
+index 0000000000..7ce0ed60c2
+--- /dev/null
++++ b/frontend/src/main/github-issue-artifact.ts
+@@ -0,0 +1,49 @@
++import { execFile } from "node:child_process";
++import { issueArtifactType, type GitHubIssueArtifact, type GitHubIssueChoice } from "../shared/github-issue-artifact";
++
++function issuePath(repo: string) {
++	if (typeof repo !== "string" || !/^[a-z\d-]+\/[\w.-]+$/i.test(repo) || /\/\.{1,2}$/.test(repo)) {
++		throw new Error("Select a GitHub repository.");
++	}
++	return `repos/${repo}/issues`;
++}
++
++function ghApi(endpoint: string, env: NodeJS.ProcessEnv, body?: object): Promise<string> {
++	const args = ["api", "--hostname", "github.com", "-H", "X-GitHub-Api-Version: 2026-03-10", endpoint];
++	if (body) args.push("--method", "POST", "--input", "-", "--jq", ".html_url");
++	return new Promise((resolve, reject) => {
++		const child = execFile("gh", args, { env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
++			if (error) reject(new Error(stderr.trim() || "GitHub request failed. Check your GitHub CLI sign-in and repository access."));
++			else resolve(stdout);
++		});
++		child.stdin?.on("error", (error: NodeJS.ErrnoException) => {
++			if (error.code !== "EPIPE") reject(error);
++		});
++		child.stdin?.end(body ? JSON.stringify(body) : undefined);
++	});
++}
++
++export async function findArtifactIssues(repo: string, query: string, env: NodeJS.ProcessEnv): Promise<GitHubIssueChoice[]> {
++	const path = issuePath(repo);
++	const term = query.trim();
++	if (/^#?\d+$/.test(term)) {
++		const row = JSON.parse(await ghApi(`${path}/${term.replace(/^#/, "")}`, env));
++		return row.pull_request ? [] : [{ number: row.number, title: row.title }];
++	}
++	const params = new URLSearchParams({ q: `repo:${repo} is:issue ${term}`, sort: "updated", per_page: "20" });
++	const data = JSON.parse(await ghApi(`search/issues?${params}`, env));
++	// Search qualifiers in a user's query can broaden the result set.
++	return data.items.filter((row: { repository_url: string; pull_request?: unknown }) =>
++		!row.pull_request && row.repository_url.toLowerCase() === `https://api.github.com/repos/${repo.toLowerCase()}`,
++	).map(({ number, title }: GitHubIssueChoice) => ({ number, title }));
++}
++
++export async function publishIssueArtifact(input: GitHubIssueArtifact, env: NodeJS.ProcessEnv): Promise<string> {
++	const path = issuePath(input.repository);
++	const type = issueArtifactType(input.name);
++	if (!type || !Number.isSafeInteger(input.issue) || input.issue < 1 || typeof input.body !== "string") {
++		throw new Error("Select an issue and an HTML or Markdown file.");
++	}
++	const result = await ghApi(`${path}/${input.issue}/artifacts`, env, { type, name: input.name, body: input.body });
++	return result.trim();
++}
+diff --git a/frontend/src/preload.ts b/frontend/src/preload.ts
+index 396dc2da94..df5db2a750 100644
+--- a/frontend/src/preload.ts
++++ b/frontend/src/preload.ts
+@@ -1,3 +1,4 @@
++import type { GitHubIssueArtifact, GitHubIssueChoice } from "./shared/github-issue-artifact";
+ import type { TriageResult } from "./main/triage-launch";
+ import { contextBridge, ipcRenderer, webUtils } from "electron";
+ import { installRendererErrorHandlers } from "./shared/renderer-error-handlers";
+@@ -301,6 +302,8 @@ const api = {
+ 		getRepositoryBranch: (path: string) =>
+ 			ipcRenderer.invoke("app:getRepositoryBranch", path) as Promise<string | undefined>,
+ 		getGitHubLogin: (repoPath?: string) => ipcRenderer.invoke("app:getGitHubLogin", repoPath) as Promise<string>,
++		findArtifactIssues: (repo: string, query: string) => ipcRenderer.invoke("app:findArtifactIssues", repo, query) as Promise<GitHubIssueChoice[]>,
++		publishIssueArtifact: (input: GitHubIssueArtifact) => ipcRenderer.invoke("app:publishIssueArtifact", input) as Promise<string>,
+ 		listGitHubRepos: (query: string) =>
+ 			ipcRenderer.invoke("app:listGitHubRepos", query) as Promise<Array<{ fullName: string; description: string; isPrivate: boolean; url: string; avatarUrl: string }>>,
+ 		getCachedGitHubOwners: () => ipcRenderer.invoke("app:getCachedGitHubOwners") as Promise<Array<{ login: string; avatarUrl: string }>>,
+diff --git a/frontend/src/renderer/components/ArtifactActionsMenu.tsx b/frontend/src/renderer/components/ArtifactActionsMenu.tsx
+index 846fcf75b5..93951df44b 100644
+--- a/frontend/src/renderer/components/ArtifactActionsMenu.tsx
++++ b/frontend/src/renderer/components/ArtifactActionsMenu.tsx
+@@ -1,3 +1,7 @@
++import { issueArtifactType } from "../../shared/github-issue-artifact";
++import { GitHubIssueArtifactDialog } from "./GitHubIssueArtifactDialog";
++import { artifactContentUrl } from "../lib/artifact-content-url";
++import { cloudCpFetch } from "../lib/cloud-cp/renderer-client";
+ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+ import { useMutation, useQueryClient } from "@tanstack/react-query";
+ import { useTranslation } from "react-i18next";
+@@ -127,6 +131,7 @@ export function ArtifactActionsMenu({
+ 	const [copyError, setCopyError] = useState("");
+ 	const [confirmingDelete, setConfirmingDelete] = useState(false);
+ 	const [menuOpen, setMenuOpen] = useState(false);
++	const [issueOpen, setIssueOpen] = useState(false);
+ 	const [shareOpen, setShareOpen] = useState(false);
+ 	const [shareIntent, setShareIntent] = useState<"publish" | "unpublish">("publish");
+ 	const published = Boolean(artifact.shareUrl);
+@@ -243,6 +248,14 @@ export function ArtifactActionsMenu({
+ 			setCopyError(error instanceof Error ? error.message : String(error));
+ 		}
+ 	};
++	const canAddToIssue = !iconOnly && owner && !session.cloud?.shared && Boolean(issueArtifactType(artifact.path));
++	const readIssueContent = async () => {
++		const url = session.cloud ? cloudFileUrl : artifactContentUrl(session.id, artifact.path, artifact.rawUrl);
++		if (!url) throw new Error(t("files.error.loadArtifact"));
++		const response = session.cloud ? await cloudCpFetch(url) : await fetch(url);
++		if (!response.ok) throw new Error(t("files.error.loadArtifact"));
++		return new TextDecoder("utf-8", { fatal: true }).decode(await response.arrayBuffer());
++	};
+ 	const copyable = owner && !fileMediaKind(artifact.path);
+ 	/** Copies the artifact's public link, showing why below the menu if the clipboard refuses. */
+ 	const copyPublicLink = async (url: string) => {
+@@ -358,7 +371,7 @@ export function ArtifactActionsMenu({
+ 				>
+ 					{/* The caller's rows come first and end with their own separator, if any render. */}
+ 					{children}
+-					{onTogglePin || onOpenInSession || canShare || published ? (
++					{onTogglePin || onOpenInSession || canShare || published || canAddToIssue ? (
+ 						<>
+ 							{canShare && !published ? (
+ 								<DropdownMenuItem onSelect={() => { sharing.current = true; setShareIntent("publish"); setShareOpen(true); }}>
+@@ -372,6 +385,12 @@ export function ArtifactActionsMenu({
+ 									{t("artifacts.share.copyPublicLink")}
+ 								</DropdownMenuItem>
+ 							) : null}
++							{canAddToIssue ? (
++								<DropdownMenuItem onSelect={() => { sharing.current = true; setIssueOpen(true); }}>
++									<ArrowUpRight aria-hidden="true" />
++									{t("issueArtifact.add")}
++								</DropdownMenuItem>
++							) : null}
+ 							{canShare && published ? (
+ 								<DropdownMenuItem onSelect={() => { sharing.current = true; setShareIntent("unpublish"); setShareOpen(true); }}>
+ 									<EyeOff aria-hidden="true" />
+@@ -460,6 +479,7 @@ export function ArtifactActionsMenu({
+ 					)}
+ 				</DropdownMenuContent>
+ 			</DropdownMenu> : null}
++			{issueOpen && <GitHubIssueArtifactDialog name={artifact.path.split("/").pop() || artifact.name} readContent={readIssueContent} onClose={() => setIssueOpen(false)} />}
+ 			<ConfirmDialog
+ 				busy={remove.isPending}
+ 				confirmLabel={t("artifacts.delete")}
+diff --git a/frontend/src/renderer/components/GitHubIssueArtifactDialog.test.tsx b/frontend/src/renderer/components/GitHubIssueArtifactDialog.test.tsx
+new file mode 100644
+index 0000000000..82555af775
+--- /dev/null
++++ b/frontend/src/renderer/components/GitHubIssueArtifactDialog.test.tsx
+@@ -0,0 +1,63 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { render, screen } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { expect, it, vi } from "vitest";
++import { aoBridge } from "../lib/bridge";
++import { GitHubIssueArtifactDialog } from "./GitHubIssueArtifactDialog";
++
++vi.mock("./GitHubRepoPicker", () => ({
++	GitHubRepoPicker: ({ onChange }: { onChange: (url: string) => void }) =>
++		<>{["first", "second"].map(repo => <button key={repo} onClick={() => onChange(`https://github.com/team/${repo}`)}>{repo}</button>)}</>,
++}));
++
++it("clears the old destination and posts the full saved file only after confirmation", async () => {
++	const user = userEvent.setup();
++	const find = vi.spyOn(aoBridge.app, "findArtifactIssues").mockImplementation(async repo => [{ number: 42, title: repo }]);
++	const publish = vi.spyOn(aoBridge.app, "publishIssueArtifact").mockResolvedValue("https://github.com/team/second/issues/42/artifacts/1");
++	const content = "# Notes\n" + "x".repeat(300_000);
++	const read = vi.fn(async () => content);
++	render(<QueryClientProvider client={new QueryClient()}><GitHubIssueArtifactDialog name="notes.md" readContent={read} onClose={() => {}} /></QueryClientProvider>);
++	await user.click(screen.getByRole("button", { name: "first" }));
++	await user.click(await screen.findByRole("button", { name: /#42.*first/ }));
++	await user.click(screen.getByRole("button", { name: "second" }));
++	expect(screen.getByRole("button", { name: "Add to issue" })).toBeDisabled();
++	expect(read).not.toHaveBeenCalled();
++	await user.click(await screen.findByRole("button", { name: /#42.*second/ }));
++	await user.click(screen.getByRole("button", { name: "Add to issue #42" }));
++	expect(await screen.findByRole("button", { name: "View on GitHub" })).toBeVisible();
++	expect(publish).toHaveBeenCalledWith({ repository: "team/second", issue: 42, name: "notes.md", body: content });
++	find.mockRestore();
++	publish.mockRestore();
++});
++
++it("resolves a pasted issue URL before choosing a repository and keeps the link visible", async () => {
++	const user = userEvent.setup();
++	const url = "https://github.com/OrchestratorInc/agent-orchestrator/issues/8630#issuecomment-1";
++	const find = vi.spyOn(aoBridge.app, "findArtifactIssues").mockResolvedValue([{ number: 8630, title: "HTML artifact preview" }]);
++	const read = vi.fn(async () => "# Demo");
++	render(<QueryClientProvider client={new QueryClient()}><GitHubIssueArtifactDialog name="demo.md" readContent={read} onClose={() => {}} /></QueryClientProvider>);
++	const field = screen.getByLabelText("Issue");
++	await user.click(field);
++	await user.paste(url);
++	expect(await screen.findByRole("link", { name: /#8630.*HTML artifact preview/ })).toHaveAttribute("href", url.split("#")[0]);
++	expect(field).toHaveValue(url);
++	expect(find).toHaveBeenCalledWith("OrchestratorInc/agent-orchestrator", "8630");
++	expect(screen.getByRole("button", { name: "Add to issue #8630" })).toBeEnabled();
++	await user.clear(field);
++	await user.paste("https://github.com/team/second/pull/42");
++	expect(screen.getByRole("status")).toHaveTextContent("Use a GitHub issue link");
++	expect(screen.getByRole("button", { name: "Add to issue" })).toBeDisabled();
++	expect(read).not.toHaveBeenCalled();
++	find.mockRestore();
++});
++
++it("offers another search or a direct link when there are no matches", async () => {
++	const user = userEvent.setup();
++	const find = vi.spyOn(aoBridge.app, "findArtifactIssues").mockResolvedValue([]);
++	render(<QueryClientProvider client={new QueryClient()}><GitHubIssueArtifactDialog name="demo.md" readContent={vi.fn()} onClose={() => {}} /></QueryClientProvider>);
++	await user.click(screen.getByRole("button", { name: "first" }));
++	await user.type(screen.getByLabelText("Issue"), "missing");
++	expect(await screen.findByText("Try another title, enter an issue number, or paste its GitHub link.")).toBeVisible();
++	expect(screen.getByRole("button", { name: "Add to issue" })).toBeDisabled();
++	find.mockRestore();
++});
+diff --git a/frontend/src/renderer/components/GitHubIssueArtifactDialog.tsx b/frontend/src/renderer/components/GitHubIssueArtifactDialog.tsx
+new file mode 100644
+index 0000000000..19d301ae12
+--- /dev/null
++++ b/frontend/src/renderer/components/GitHubIssueArtifactDialog.tsx
+@@ -0,0 +1,110 @@
++import { useEffect, useState } from "react";
++import { useMutation, useQuery } from "@tanstack/react-query";
++import { useTranslation } from "react-i18next";
++import type { GitHubIssueChoice } from "../../shared/github-issue-artifact";
++import { aoBridge } from "../lib/bridge";
++import { gitHubFullName } from "../lib/cloud-project-repos";
++import { GitHubRepoPicker } from "./GitHubRepoPicker";
++import { Button } from "./ui/button";
++import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
++import { Input } from "./ui/input";
++
++function parseIssueLink(value: string) {
++	const match = /^https:\/\/(?:www\.)?github\.com\/([a-z\d-]+\/[\w.-]+)\/issues\/([1-9]\d*)\/?(?:[?#]\S*)?$/i.exec(value.trim());
++	return match && { repository: match[1], number: match[2] };
++}
++
++export function GitHubIssueArtifactDialog({ name, readContent, onClose }: {
++	name: string;
++	readContent: () => Promise<string>;
++	onClose: () => void;
++}) {
++	const { t } = useTranslation();
++	const [remote, setRemote] = useState("");
++	const [query, setQuery] = useState("");
++	const [term, setTerm] = useState("");
++	const [picked, setSelected] = useState<GitHubIssueChoice>();
++	const repo = gitHubFullName(remote);
++	const link = parseIssueLink(query);
++	const invalidLink = /^https?:\/\//i.test(query.trim()) && !link;
++	const search = link?.number ?? term;
++	useEffect(() => {
++		const timer = setTimeout(() => setTerm(query.trim()), 250);
++		return () => clearTimeout(timer);
++	}, [query]);
++	const issues = useQuery({
++		queryKey: ["github-artifact-issues", repo, search],
++		queryFn: () => aoBridge.app.findArtifactIssues(repo!, search),
++		enabled: Boolean(repo) && !picked && !invalidLink && (Boolean(link) || term === query.trim()),
++		retry: false,
++	});
++	const selected = link ? issues.data?.find(issue => String(issue.number) === link.number) : picked;
++	const editIssue = (value: string) => {
++		const pasted = parseIssueLink(value);
++		if (pasted) setRemote(`https://github.com/${pasted.repository}`);
++		setSelected(undefined);
++		setQuery(value);
++		add.reset();
++	};
++	const add = useMutation({
++		mutationFn: async () => {
++			if (!repo || !selected) throw new Error(t("issueArtifact.selectIssue"));
++			return aoBridge.app.publishIssueArtifact({ repository: repo, issue: selected.number, name, body: await readContent() });
++		},
++		retry: false,
++	});
++	const chooseRepo = (value: string) => {
++		if (parseIssueLink(value)) {
++			editIssue(value);
++			return;
++		}
++		setRemote(value);
++		setQuery("");
++		setTerm("");
++		setSelected(undefined);
++		add.reset();
++	};
++	const loading = issues.isFetching || (!link && term !== query.trim());
++	return (
++		<Dialog open onOpenChange={(open) => { if (!open && !add.isPending) onClose(); }}>
++			<DialogContent data-browser-native-overlay="true" showCloseButton={!add.isPending}>
++				<DialogTitle>{t(add.isSuccess ? "issueArtifact.added" : "issueArtifact.add")}</DialogTitle>
++				<DialogDescription>{add.isSuccess ? `${repo}#${selected?.number} · ${selected?.title}` : t("issueArtifact.copy", { name })}</DialogDescription>
++				{add.isSuccess ? (
++					<Button onClick={() => void aoBridge.app.openExternal(add.data)}>{t("issueArtifact.view")}</Button>
++				) : <>
++					<div className="space-y-1">
++						<label htmlFor="cloneRepositoryUrl">{t("issueArtifact.repo")}</label>
++						<GitHubRepoPicker disabled={add.isPending} value={remote} onChange={chooseRepo} />
++						{remote && !repo && <p role="alert">{t("issueArtifact.invalidRepo")}</p>}
++					</div>
++					<div className="space-y-1">
++						<label htmlFor="issue-artifact-number">{t("issueArtifact.issue")}</label>
++						<Input id="issue-artifact-number" disabled={add.isPending} placeholder={t("issueArtifact.search")} value={picked ? `#${picked.number} · ${picked.title}` : query}
++							onChange={(event) => editIssue(event.target.value)}
++							onFocus={(event) => { if (selected) event.target.select(); }} />
++						{link && selected && <a className="inline-flex max-w-full items-center gap-1.5 rounded px-2 py-1 text-sm text-link hover:underline"
++							href={`https://github.com/${repo}/issues/${selected.number}`} onClick={event => {
++								event.preventDefault();
++								void aoBridge.app.openExternal(event.currentTarget.href);
++							}}>
++							<span>#{selected.number}</span><span className="truncate">{selected.title}</span>
++						</a>}
++						{invalidLink && <p className="px-2 py-1 text-xs text-muted-foreground" role="status">{t("issueArtifact.linkHint")}</p>}
++						{!repo && !invalidLink && query.trim() && <p role="status" className="text-xs text-muted-foreground">{t("issueArtifact.pickRepo")}</p>}
++						{repo && !selected && !invalidLink && <div className="max-h-44 overflow-y-auto">
++							{loading ? <p role="status" className="px-2 py-2 text-xs text-muted-foreground">{t("common.loading")}</p> : issues.error ? <p role="alert" className="px-2 py-2 text-xs text-destructive">{/HTTP 404/i.test(issues.error.message) ? t("issueArtifact.unavailable") : issues.error.message}</p> : issues.data?.length ? issues.data.map((issue) =>
++								<Button key={issue.number} className="w-full justify-start" variant="ghost" size="sm" onClick={() => setSelected(issue)}>
++									<span className="text-muted-foreground">#{issue.number}</span><span className="truncate">{issue.title}</span>
++								</Button>) : <p role="status" className="rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground">{t(link ? "issueArtifact.linkHint" : "issueArtifact.empty")}</p>}
++						</div>}
++					</div>
++					{add.error && <p role="alert" className="text-destructive">{add.error.message}</p>}
++					<Button className="self-end" disabled={!selected || add.isPending} onClick={() => add.mutate()}>
++						{add.isPending ? t("issueArtifact.adding") : selected ? t("issueArtifact.confirmNumber", { number: selected.number }) : t("issueArtifact.confirm")}
++					</Button>
++				</>}
++			</DialogContent>
++		</Dialog>
++	);
++}
+diff --git a/frontend/src/renderer/components/SessionArtifactsView.test.tsx b/frontend/src/renderer/components/SessionArtifactsView.test.tsx
+index 2eaf8bb19b..79de732d12 100644
+--- a/frontend/src/renderer/components/SessionArtifactsView.test.tsx
++++ b/frontend/src/renderer/components/SessionArtifactsView.test.tsx
+@@ -968,7 +968,7 @@ describe("SessionArtifactsView", () => {
+ 		expect(screen.getAllByText("plan.md")).toHaveLength(1);
+ 		await userEvent.click(screen.getByRole("button", { name: "plan.md" }));
+ 		const items = screen.getAllByRole("menuitem").map((item) => item.textContent);
+-		expect(items).toEqual(["Version history", expect.stringMatching(/^Show in /), expect.stringMatching(/^Show in /), "Copy as Markdown", "Delete artifact"]);
++		expect(items).toEqual(["Version history", "Add to GitHub issue", expect.stringMatching(/^Show in /), expect.stringMatching(/^Show in /), "Copy as Markdown", "Delete artifact"]);
+ 		await userEvent.click(screen.getByRole("menuitem", { name: /^Show in (?!Terminal)/ }));
+ 		await userEvent.click(screen.getByRole("button", { name: "plan.md" }));
+ 		await userEvent.click(screen.getByRole("menuitem", { name: "Show in Terminal" }));
+@@ -1035,9 +1035,9 @@ describe("SessionArtifactsView", () => {
+ 		{ location: "local", hostId: undefined, cloud: false, path: "chart.png", separators: 1, actions: [expect.stringMatching(/^Show in /), expect.stringMatching(/^Show in /), "Open in browser", "Delete artifact"] },
+ 		{ location: "remote", hostId: "remote-1", cloud: false, path: "chart.png", separators: 0, actions: ["Delete artifact"] },
+ 		{ location: "cloud", hostId: undefined, cloud: true, path: "chart.png", separators: 2, actions: [expect.stringMatching(/^Show in /), "Open in browser", "Download", "Delete artifact"] },
+-		{ location: "local", hostId: undefined, cloud: false, path: "notes.md", separators: 2, actions: [expect.stringMatching(/^Show in /), expect.stringMatching(/^Show in /), "Copy as Markdown", "Delete artifact"] },
+-		{ location: "remote", hostId: "remote-1", cloud: false, path: "notes.md", separators: 1, actions: ["Copy as Markdown", "Delete artifact"] },
+-		{ location: "cloud", hostId: undefined, cloud: true, path: "notes.md", separators: 2, actions: [expect.stringMatching(/^Show in /), "Copy as Markdown", "Download", "Delete artifact"] },
++		{ location: "local", hostId: undefined, cloud: false, path: "notes.md", separators: 3, actions: ["Add to GitHub issue", expect.stringMatching(/^Show in /), expect.stringMatching(/^Show in /), "Copy as Markdown", "Delete artifact"] },
++		{ location: "remote", hostId: "remote-1", cloud: false, path: "notes.md", separators: 2, actions: ["Add to GitHub issue", "Copy as Markdown", "Delete artifact"] },
++		{ location: "cloud", hostId: undefined, cloud: true, path: "notes.md", separators: 3, actions: ["Add to GitHub issue", expect.stringMatching(/^Show in /), "Copy as Markdown", "Download", "Delete artifact"] },
+ 	])("separates only populated action groups for $location $path", async ({ hostId, cloud, path, separators, actions }) => {
+ 		const artifact: SessionArtifact = { kind: "file", name: path, path, size: 2, updatedAt: "2026-09-24T00:00:00Z" };
+ 		const currentSession = { ...session([artifact]), ...(cloud ? { cloud: { orgId: "org-1" } } : {}) } as WorkspaceSession;
+@@ -1128,7 +1128,7 @@ describe("SessionArtifactsView", () => {
+ 		expect(viewer).toHaveAttribute("data-read-only", "false");
+ 		expect(viewer).toHaveAttribute("data-saves", "true");
+ 		await userEvent.click(screen.getByRole("button", { name: "notes.md" }));
+-		expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Version history", expect.stringMatching(/^Show in /), "Copy as Markdown", "Download", "Delete artifact"]);
++		expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Version history", "Add to GitHub issue", expect.stringMatching(/^Show in /), "Copy as Markdown", "Download", "Delete artifact"]);
+ 		expect(screen.queryByText(/^View only\./)).toBeNull();
+ 	});
+ 
+@@ -1159,7 +1159,7 @@ describe("SessionArtifactsView", () => {
+ 		renderView(<SessionArtifactsView request={{ key: 1, path: "notes.md" }} session={{ ...session(), cloud: { orgId: "org-1" } } as WorkspaceSession} />);
+ 
+ 		await userEvent.click(screen.getByRole("button", { name: "notes.md" }));
+-		expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Version history", expect.stringMatching(/^Show in /), "Copy as Markdown", "Download", "Delete artifact"]);
++		expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Version history", "Add to GitHub issue", expect.stringMatching(/^Show in /), "Copy as Markdown", "Download", "Delete artifact"]);
+ 	});
+ 
+ 	it("opens a requested artifact and passes its feedback request through", () => {
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 1c709c57da..6eed0ce26d 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "Zu GitHub-Issue hinzufügen",
++	"issueArtifact.added": "Zum GitHub-Issue hinzugefügt",
++	"issueArtifact.view": "Auf GitHub ansehen",
++	"issueArtifact.copy": "Eine Kopie von {{name}} zum ausgewählten Issue hinzufügen.",
++	"issueArtifact.repo": "Repository",
++	"issueArtifact.invalidRepo": "Wähle ein Repository auf GitHub.com.",
++	"issueArtifact.issue": "Issue",
++	"issueArtifact.search": "Issue-Link einfügen oder nach Nummer oder Titel suchen",
++	"issueArtifact.empty": "Anderen Titel oder eine Issue-Nummer eingeben oder den GitHub-Link einfügen.",
++	"issueArtifact.linkHint": "Verwende einen Issue-Link wie https://github.com/owner/repo/issues/123.",
++	"issueArtifact.pickRepo": "Wähle ein Repository für die Issue-Suche.",
++	"issueArtifact.unavailable": "Prüfe die Issue-Nummer und die Zugriffsrechte deines GitHub-Kontos.",
++	"issueArtifact.selectIssue": "Wähle ein GitHub-Issue.",
++	"issueArtifact.confirm": "Zum Issue hinzufügen",
++	"issueArtifact.confirmNumber": "Zu Issue #{{number}} hinzufügen",
++	"issueArtifact.adding": "Wird hinzugefügt…",
+ 	"chat.draft.excerptTextLimit": "Der ausgewählte Text überschreitet 24 KiB. Wähle einen kürzeren Auszug.",
+ 	"chat.draft.excerptSourceLimit": "Der erfasste Rohtext überschreitet 24 KiB. Wähle einen kürzeren Auszug.",
+ 	"chat.draft.excerptMessageLimit": "Nachricht und Auszüge überschreiten die maximale Nachrichtengröße. Kürze die Nachricht oder entferne einen Auszug.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index d756dade00..b294ee443a 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "Add to GitHub issue",
++	"issueArtifact.added": "Added to GitHub issue",
++	"issueArtifact.view": "View on GitHub",
++	"issueArtifact.copy": "Add a copy of {{name}} to the selected issue.",
++	"issueArtifact.repo": "Repository",
++	"issueArtifact.invalidRepo": "Choose a GitHub.com repository.",
++	"issueArtifact.issue": "Issue",
++	"issueArtifact.search": "Paste an issue link, or search by number or title",
++	"issueArtifact.empty": "Try another title, enter an issue number, or paste its GitHub link.",
++	"issueArtifact.linkHint": "Use a GitHub issue link such as https://github.com/owner/repo/issues/123.",
++	"issueArtifact.pickRepo": "Choose a repository to search its issues.",
++	"issueArtifact.unavailable": "Check the issue number and whether your GitHub account has access.",
++	"issueArtifact.selectIssue": "Select a GitHub issue.",
++	"issueArtifact.confirm": "Add to issue",
++	"issueArtifact.confirmNumber": "Add to issue #{{number}}",
++	"issueArtifact.adding": "Adding…",
+ 	"chat.draft.excerptTextLimit": "Selected text exceeds 24 KiB. Select a smaller excerpt.",
+ 	"chat.draft.excerptSourceLimit": "Captured raw source exceeds 24 KiB. Select a smaller excerpt.",
+ 	"chat.draft.excerptMessageLimit": "Message and captured excerpts exceed the message size limit. Shorten the message or remove an excerpt.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index de227d3138..6de88af281 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "Añadir a una incidencia de GitHub",
++	"issueArtifact.added": "Añadido a la incidencia de GitHub",
++	"issueArtifact.view": "Ver en GitHub",
++	"issueArtifact.copy": "Añade una copia de {{name}} a la incidencia seleccionada.",
++	"issueArtifact.repo": "Repositorio",
++	"issueArtifact.invalidRepo": "Selecciona un repositorio de GitHub.com.",
++	"issueArtifact.issue": "Incidencia",
++	"issueArtifact.search": "Pega un enlace o busca por número o título",
++	"issueArtifact.empty": "Prueba con otro título, introduce el número o pega el enlace de GitHub.",
++	"issueArtifact.linkHint": "Usa un enlace como https://github.com/owner/repo/issues/123.",
++	"issueArtifact.pickRepo": "Selecciona un repositorio para buscar incidencias.",
++	"issueArtifact.unavailable": "Comprueba el número y el acceso de tu cuenta de GitHub.",
++	"issueArtifact.selectIssue": "Selecciona una incidencia de GitHub.",
++	"issueArtifact.confirm": "Añadir a la incidencia",
++	"issueArtifact.confirmNumber": "Añadir a la incidencia #{{number}}",
++	"issueArtifact.adding": "Añadiendo…",
+ 	"chat.draft.excerptTextLimit": "El texto seleccionado supera los 24 KiB. Selecciona un fragmento más corto.",
+ 	"chat.draft.excerptSourceLimit": "El texto fuente capturado supera los 24 KiB. Selecciona un fragmento más corto.",
+ 	"chat.draft.excerptMessageLimit": "El mensaje y los fragmentos superan el tamaño máximo. Acorta el mensaje o elimina un fragmento.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 3c806a3353..2554957ae9 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "Ajouter à un ticket GitHub",
++	"issueArtifact.added": "Ajouté au ticket GitHub",
++	"issueArtifact.view": "Voir sur GitHub",
++	"issueArtifact.copy": "Ajoutez une copie de {{name}} au ticket sélectionné.",
++	"issueArtifact.repo": "Dépôt",
++	"issueArtifact.invalidRepo": "Choisissez un dépôt sur GitHub.com.",
++	"issueArtifact.issue": "Ticket",
++	"issueArtifact.search": "Collez un lien ou cherchez par numéro ou titre",
++	"issueArtifact.empty": "Essayez un autre titre, saisissez un numéro ou collez le lien GitHub.",
++	"issueArtifact.linkHint": "Utilisez un lien de ticket comme https://github.com/owner/repo/issues/123.",
++	"issueArtifact.pickRepo": "Choisissez un dépôt pour rechercher ses tickets.",
++	"issueArtifact.unavailable": "Vérifiez le numéro du ticket et les droits de votre compte GitHub.",
++	"issueArtifact.selectIssue": "Sélectionnez un ticket GitHub.",
++	"issueArtifact.confirm": "Ajouter au ticket",
++	"issueArtifact.confirmNumber": "Ajouter au ticket nº {{number}}",
++	"issueArtifact.adding": "Ajout en cours…",
+ 	"chat.draft.excerptTextLimit": "Le texte sélectionné dépasse 24 Kio. Sélectionnez un extrait plus court.",
+ 	"chat.draft.excerptSourceLimit": "La source brute capturée dépasse 24 Kio. Sélectionnez un extrait plus court.",
+ 	"chat.draft.excerptMessageLimit": "Le message et les extraits dépassent la taille maximale. Raccourcissez le message ou retirez un extrait.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 49033c0fb1..c40469d6a8 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "GitHub Issue に追加",
++	"issueArtifact.added": "GitHub Issue に追加しました",
++	"issueArtifact.view": "GitHub で表示",
++	"issueArtifact.copy": "選択した Issue に {{name}} のコピーを追加します。",
++	"issueArtifact.repo": "リポジトリ",
++	"issueArtifact.invalidRepo": "GitHub.com のリポジトリを選択してください。",
++	"issueArtifact.issue": "Issue",
++	"issueArtifact.search": "Issue のリンクを貼り付けるか、番号・タイトルで検索",
++	"issueArtifact.empty": "別のタイトルや Issue 番号を入力するか、GitHub のリンクを貼り付けてください。",
++	"issueArtifact.linkHint": "https://github.com/owner/repo/issues/123 のような Issue リンクを使用してください。",
++	"issueArtifact.pickRepo": "Issue を検索するリポジトリを選択してください。",
++	"issueArtifact.unavailable": "Issue 番号と GitHub アカウントのアクセス権を確認してください。",
++	"issueArtifact.selectIssue": "GitHub Issue を選択してください。",
++	"issueArtifact.confirm": "Issue に追加",
++	"issueArtifact.confirmNumber": "Issue #{{number}} に追加",
++	"issueArtifact.adding": "追加中…",
+ 	"chat.draft.excerptTextLimit": "選択したテキストが24 KiBを超えています。短い範囲を選択してください。",
+ 	"chat.draft.excerptSourceLimit": "取得したソースが24 KiBを超えています。短い範囲を選択してください。",
+ 	"chat.draft.excerptMessageLimit": "メッセージと抜粋がサイズ上限を超えています。メッセージを短くするか、抜粋を削除してください。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index e468e1ef76..ad4996a0f6 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "GitHub 이슈에 추가",
++	"issueArtifact.added": "GitHub 이슈에 추가됨",
++	"issueArtifact.view": "GitHub에서 보기",
++	"issueArtifact.copy": "선택한 이슈에 {{name}}의 사본을 추가합니다.",
++	"issueArtifact.repo": "저장소",
++	"issueArtifact.invalidRepo": "GitHub.com 저장소를 선택하세요.",
++	"issueArtifact.issue": "이슈",
++	"issueArtifact.search": "이슈 링크를 붙여넣거나 번호 또는 제목으로 검색",
++	"issueArtifact.empty": "다른 제목이나 이슈 번호를 입력하거나 GitHub 링크를 붙여넣으세요.",
++	"issueArtifact.linkHint": "https://github.com/owner/repo/issues/123 형식의 이슈 링크를 사용하세요.",
++	"issueArtifact.pickRepo": "이슈를 검색할 저장소를 선택하세요.",
++	"issueArtifact.unavailable": "이슈 번호와 GitHub 계정의 접근 권한을 확인하세요.",
++	"issueArtifact.selectIssue": "GitHub 이슈를 선택하세요.",
++	"issueArtifact.confirm": "이슈에 추가",
++	"issueArtifact.confirmNumber": "이슈 #{{number}}에 추가",
++	"issueArtifact.adding": "추가 중…",
+ 	"chat.draft.excerptTextLimit": "선택한 텍스트가 24 KiB를 초과합니다. 더 짧은 부분을 선택하세요.",
+ 	"chat.draft.excerptSourceLimit": "캡처한 원문이 24 KiB를 초과합니다. 더 짧은 부분을 선택하세요.",
+ 	"chat.draft.excerptMessageLimit": "메시지와 발췌문이 크기 제한을 초과합니다. 메시지를 줄이거나 발췌문을 삭제하세요.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 7d8fb3d34c..1125552251 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "Adicionar a uma issue do GitHub",
++	"issueArtifact.added": "Adicionado à issue do GitHub",
++	"issueArtifact.view": "Ver no GitHub",
++	"issueArtifact.copy": "Adicione uma cópia de {{name}} à issue selecionada.",
++	"issueArtifact.repo": "Repositório",
++	"issueArtifact.invalidRepo": "Selecione um repositório do GitHub.com.",
++	"issueArtifact.issue": "Issue",
++	"issueArtifact.search": "Cole o link da issue ou busque por número ou título",
++	"issueArtifact.empty": "Tente outro título, digite o número ou cole o link do GitHub.",
++	"issueArtifact.linkHint": "Use um link de issue como https://github.com/owner/repo/issues/123.",
++	"issueArtifact.pickRepo": "Escolha um repositório para buscar issues.",
++	"issueArtifact.unavailable": "Confira o número da issue e as permissões da sua conta no GitHub.",
++	"issueArtifact.selectIssue": "Selecione uma issue do GitHub.",
++	"issueArtifact.confirm": "Adicionar à issue",
++	"issueArtifact.confirmNumber": "Adicionar à issue #{{number}}",
++	"issueArtifact.adding": "Adicionando…",
+ 	"chat.draft.excerptTextLimit": "O texto selecionado excede 24 KiB. Selecione um trecho menor.",
+ 	"chat.draft.excerptSourceLimit": "O texto-fonte capturado excede 24 KiB. Selecione um trecho menor.",
+ 	"chat.draft.excerptMessageLimit": "A mensagem e os trechos excedem o tamanho máximo. Encurte a mensagem ou remova um trecho.",
+diff --git a/frontend/src/renderer/i18n/ru.json b/frontend/src/renderer/i18n/ru.json
+index c1a29980cd..f80460b5c4 100644
+--- a/frontend/src/renderer/i18n/ru.json
++++ b/frontend/src/renderer/i18n/ru.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "Добавить в задачу GitHub",
++	"issueArtifact.added": "Добавлено в задачу GitHub",
++	"issueArtifact.view": "Открыть на GitHub",
++	"issueArtifact.copy": "Добавьте копию {{name}} в выбранную задачу.",
++	"issueArtifact.repo": "Репозиторий",
++	"issueArtifact.invalidRepo": "Выберите репозиторий на GitHub.com.",
++	"issueArtifact.issue": "Задача",
++	"issueArtifact.search": "Вставьте ссылку или найдите задачу по номеру или названию",
++	"issueArtifact.empty": "Попробуйте другое название, введите номер задачи или вставьте ссылку с GitHub.",
++	"issueArtifact.linkHint": "Используйте ссылку вида https://github.com/owner/repo/issues/123.",
++	"issueArtifact.pickRepo": "Выберите репозиторий для поиска задач.",
++	"issueArtifact.unavailable": "Проверьте номер задачи и права доступа вашей учётной записи GitHub.",
++	"issueArtifact.selectIssue": "Выберите задачу GitHub.",
++	"issueArtifact.confirm": "Добавить в задачу",
++	"issueArtifact.confirmNumber": "Добавить в задачу № {{number}}",
++	"issueArtifact.adding": "Добавление…",
+ 	"chat.draft.excerptTextLimit": "Выбранный текст превышает 24 КиБ. Выберите более короткий фрагмент.",
+ 	"chat.draft.excerptSourceLimit": "Сохранённый исходный текст превышает 24 КиБ. Выберите более короткий фрагмент.",
+ 	"chat.draft.excerptMessageLimit": "Сообщение и фрагменты превышают допустимый размер. Сократите сообщение или удалите фрагмент.",
+diff --git a/frontend/src/renderer/i18n/tr.json b/frontend/src/renderer/i18n/tr.json
+index d94604f601..d7319342f9 100644
+--- a/frontend/src/renderer/i18n/tr.json
++++ b/frontend/src/renderer/i18n/tr.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "GitHub kaydına ekle",
++	"issueArtifact.added": "GitHub kaydına eklendi",
++	"issueArtifact.view": "GitHub’da görüntüle",
++	"issueArtifact.copy": "{{name}} dosyasının bir kopyasını seçilen kayda ekleyin.",
++	"issueArtifact.repo": "Depo",
++	"issueArtifact.invalidRepo": "GitHub.com üzerinde bir depo seçin.",
++	"issueArtifact.issue": "Kayıt",
++	"issueArtifact.search": "Kayıt bağlantısını yapıştırın veya numara ya da başlığa göre arayın",
++	"issueArtifact.empty": "Başka bir başlık deneyin, kayıt numarası girin veya GitHub bağlantısını yapıştırın.",
++	"issueArtifact.linkHint": "https://github.com/owner/repo/issues/123 biçiminde bir kayıt bağlantısı kullanın.",
++	"issueArtifact.pickRepo": "Kayıtlarında arama yapmak için bir depo seçin.",
++	"issueArtifact.unavailable": "Kayıt numarasını ve GitHub hesabınızın erişimini kontrol edin.",
++	"issueArtifact.selectIssue": "Bir GitHub kaydı seçin.",
++	"issueArtifact.confirm": "Kayda ekle",
++	"issueArtifact.confirmNumber": "#{{number}} numaralı kayda ekle",
++	"issueArtifact.adding": "Ekleniyor…",
+ 	"chat.draft.excerptTextLimit": "Seçilen metin 24 KiB sınırını aşıyor. Daha kısa bir alıntı seçin.",
+ 	"chat.draft.excerptSourceLimit": "Yakalanan ham kaynak 24 KiB sınırını aşıyor. Daha kısa bir alıntı seçin.",
+ 	"chat.draft.excerptMessageLimit": "Mesaj ve yakalanan alıntılar mesaj boyutu sınırını aşıyor. Mesajı kısaltın veya bir alıntıyı kaldırın.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 1579a5dad0..c80a0f2804 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -1,4 +1,20 @@
+ {
++	"issueArtifact.add": "添加到 GitHub 议题",
++	"issueArtifact.added": "已添加到 GitHub 议题",
++	"issueArtifact.view": "在 GitHub 上查看",
++	"issueArtifact.copy": "将 {{name}} 的副本添加到所选议题。",
++	"issueArtifact.repo": "仓库",
++	"issueArtifact.invalidRepo": "请选择 GitHub.com 上的仓库。",
++	"issueArtifact.issue": "议题",
++	"issueArtifact.search": "粘贴议题链接，或按编号或标题搜索",
++	"issueArtifact.empty": "试试其他标题，输入议题编号，或粘贴 GitHub 链接。",
++	"issueArtifact.linkHint": "请使用类似 https://github.com/owner/repo/issues/123 的议题链接。",
++	"issueArtifact.pickRepo": "请选择要搜索议题的仓库。",
++	"issueArtifact.unavailable": "请检查议题编号及 GitHub 账户的访问权限。",
++	"issueArtifact.selectIssue": "请选择 GitHub 议题。",
++	"issueArtifact.confirm": "添加到议题",
++	"issueArtifact.confirmNumber": "添加到议题 #{{number}}",
++	"issueArtifact.adding": "正在添加…",
+ 	"chat.draft.excerptTextLimit": "所选文本超过 24 KiB。请选择更短的片段。",
+ 	"chat.draft.excerptSourceLimit": "捕获的原始内容超过 24 KiB。请选择更短的片段。",
+ 	"chat.draft.excerptMessageLimit": "消息和摘录超过大小限制。请缩短消息或移除摘录。",
+diff --git a/frontend/src/renderer/lib/bridge.ts b/frontend/src/renderer/lib/bridge.ts
+index d04d2f9383..433761e090 100644
+--- a/frontend/src/renderer/lib/bridge.ts
++++ b/frontend/src/renderer/lib/bridge.ts
+@@ -34,6 +34,8 @@ export const aoBridge: AoBridge =
+ 			checkAncestorRepo: async () => undefined,
+ 		getRepositoryBranch: async () => undefined,
+ 		getGitHubLogin: async (_repoPath?: string) => "",
++		findArtifactIssues: async () => [],
++		publishIssueArtifact: async () => { throw new Error("Open the desktop app to add an issue artifact."); },
+ 		listGitHubRepos: async () => [],
+ 		getCachedGitHubOwners: async () => [],
+ 		refreshGitHubOwners: async () => [],
+diff --git a/frontend/src/renderer/test/setup.ts b/frontend/src/renderer/test/setup.ts
+index 2f34cc6192..81c2891aad 100644
+--- a/frontend/src/renderer/test/setup.ts
++++ b/frontend/src/renderer/test/setup.ts
+@@ -163,6 +163,8 @@ if (typeof window !== "undefined") {
+ 			checkAncestorRepo: async () => undefined,
+ 			getRepositoryBranch: async () => undefined,
+ 			getGitHubLogin: async (_repoPath?: string) => "",
++			findArtifactIssues: async () => [],
++			publishIssueArtifact: async () => { throw new Error("GitHub is unavailable in this test."); },
+ 			listGitHubRepos: async () => [],
+ 		getCachedGitHubOwners: async () => [],
+ 			refreshGitHubOwners: async () => [],
+diff --git a/frontend/src/shared/github-issue-artifact.ts b/frontend/src/shared/github-issue-artifact.ts
+new file mode 100644
+index 0000000000..d91101e1fa
+--- /dev/null
++++ b/frontend/src/shared/github-issue-artifact.ts
+@@ -0,0 +1,14 @@
++export type GitHubIssueChoice = { number: number; title: string };
++
++export type GitHubIssueArtifact = {
++	repository: string;
++	issue: number;
++	name: string;
++	body: string;
++};
++
++export function issueArtifactType(filename: string) {
++	if (/\.html?$/i.test(filename)) return "embedded_html";
++	if (/\.(md|markdown)$/i.test(filename)) return "generic";
++	return undefined;
++}
