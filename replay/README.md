@@ -22,6 +22,76 @@ Prerequisites: `gh` logged in as `csdev19` (checked, never switched), the SSH al
 `github-csdev`, and a kaipu-record clone that contains every SHA of the manifest
 (`KAIPU_CLONE`, default `/tmp/kaipu-mine/repo`). Bash 3.2 compatible.
 
+## Screening set and the benchmark funnel
+
+`bench.sh` above replays kaipu-record in CI. The **screening set** is the cheaper, scripted way to
+check a change to the engine, on your own machine: local Wachiman on the signed-in Claude
+subscription, no API key, no GitHub repository. The same steps run every time, so two runs are
+comparable and the agent that reads the results only scores them.
+
+### The six cases ([`screening-set.tsv`](screening-set.tsv))
+
+| Case | Repository | Role | Why this one |
+| --- | --- | --- | --- |
+| `kaipu-269` | kaipu-record #269 | clean control | No catalogued bug (the row moved to #286): every finding on it is noise |
+| `kaipu-255` | kaipu-record #255 | serious bug | Catalogued high-severity bug in 5 files (activation-policy cache diverges from the OS); cheap, and not visible from the diff alone |
+| `kaipu-467` | kaipu-record #467 | noisy | The largest replayed PR (47 files, 6 batches): 30 extra findings in the v1.22.0 baseline against 10 known issues |
+| `ao-9086-r1` | agent-orchestrator #9086, first review | Go | Device leases (5 files); 5 real defects, all in `service.go`: crash windows and a stale listing |
+| `ao-8720-r1` | agent-orchestrator #8720, first review | Go | Spawn and default-branch caching (8 files); 4 real defects, all in `.go` files: check-then-act and a stale ref |
+| `ao-9076-r1` | agent-orchestrator #9076, first review | Go | Simulator boot tracking (5 files); 3 real defects in `provider.go`, one medium |
+
+The answer key is [`screening-key.tsv`](screening-key.tsv): file and line range per known defect.
+For kaipu-record it comes from the [catalogue](../kaipu-record-bug-catalogue.md) and the
+[v1.22.0 baseline](../2026-11-26-v1.22.0-sonnet/README.md) (only the issues with a known location);
+for agent-orchestrator it is the real-defect key of
+[`../agent-orchestrator/replays/judging-2026-11-29-scoring/key.tsv`](../agent-orchestrator/replays/judging-2026-11-29-scoring/key.tsv).
+Three Go cases are a screening sample, not a Go benchmark: a Go track comparable to CodeRabbit's
+needs its own case mining.
+
+### Scripts
+
+```sh
+E=<checkout of the pinned release>      # e.g. git worktree add --detach <dir> v1.22.2, then bun install
+./screening-run.sh [--runs 3] [--pin v1.22.2] [--out DIR] $E <kaipu-record clone> <agent-orchestrator clone>
+./screening-verify.sh DIR <checkout with scripts/replay-verifier.ts> <kaipu-record clone> <agent-orchestrator clone>
+python3 -I screening-score.py DIR [--verified]
+python3 -I screening-summary.py DIR
+```
+
+- `screening-run.sh` refuses any engine that is not the pinned release, then runs
+  `wachiman local --no-verify --format json --result-version 2 --output ...` on each case, N times
+  (default 3). Per run and case it saves `run-<k>/<id>.json` (a `wachiman.review-result/2`), `.log` and
+  `.cost` (the `wachiman-cost` lines). A stopped run resumes: an existing result is kept. Run
+  `../agent-orchestrator/scripts/fetch-heads.sh <clone>` first so the Go heads exist; the kaipu-record
+  clone must hold every SHA of the set (a bare clone is fine).
+- `screening-verify.sh` replays the verifier on those frozen results through Wachiman's internal
+  `scripts/replay-verifier.ts` and writes `verify-summary.tsv`. It stops with a message naming that
+  script when the checkout lacks it.
+- `screening-score.py` pre-matches each finding to the key by file and line range (default ±10 lines)
+  and writes `score.tsv` and `unmatched.md`. It never decides by wording: a judge reads both the
+  candidates and the unmatched findings.
+- `screening-summary.py` totals cost and findings per run, and the verifier's verdicts when present.
+
+### Measured cost of a screening run
+
+**$3.58 per run** (API-price estimate, subscription) on v1.22.2, Sonnet 5.5, verifier off: 6 cases,
+12 review calls, about 10 minutes of wall time. The verifier replay on the same results added **$1.50**
+(Opus 5.5, 6 calls). The kaipu-467 case is 54% of the review cost, so a screening run that leaves it out is
+about $1.64. N=3 therefore costs about $10.70; the first baseline ran once
+([`2026-12-02-screening-baseline`](../2026-12-02-screening-baseline/README.md)).
+
+### Which measurement for which change
+
+| The change | Run | Why |
+| --- | --- | --- |
+| Only the verifier: its prompt, model or rules for refuting a finding | `screening-verify.sh` on frozen results of a verifier-off run | One verifier call per case instead of a whole review; the findings stay identical, so any difference is the verifier |
+| A prompt, rule or engine change that alters what is found | The screening set, N=3 | Sees recall on 6 cases, the noise on the control and the noisy PR, and Go, for one review per case |
+| A release, a model change, or a claim to publish | The full set: five kaipu-record PRs, Sonnet 5.5, 3 rounds ([`bench.sh`](bench.sh)) | One screening run cannot support a published number; 3 rounds of 5 PRs is the bar of every report |
+
+Rule of thumb: a verifier change never needs a new review; a screening result that moves a number
+(found, noise or cost) by more than its own run-to-run spread earns a full run before anything is
+published. Haiku is not a screening model ([PR 60](https://github.com/niway-dev/wachiman-benchmarks/pull/60)).
+
 ## Subcommands
 
 | Command | What it does |
