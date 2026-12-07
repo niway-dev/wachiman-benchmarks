@@ -5,7 +5,10 @@ import argparse, collections, json, os, random, re, statistics
 DEMO_CASES = ["s-001", "s-008", "s-027", "s-009", "s-012"]
 HARD_CASES = ["ao-9055", "t3-git-timeout", "t3-detach-session"]
 ALL_CASES = DEMO_CASES + HARD_CASES
-ARMS = ["A", "B-dev", "B-std", "D", "D-dev", "C-dev-isolated", "C-std-isolated", "E0", "E1", "E2", "E3"]
+W_ARMS = ["W-own-instead", "W-own-instead-vsonnet", "W-own-beside", "W-default-graph", "W-default-v2"]
+ARMS = ["A", "B-dev", "B-std", "D", "D-dev", "C-dev-isolated", "C-std-isolated", "E0", "E1", "E2", "E3"] + W_ARMS
+# The pitch matrix: the baseline Claude Code arm and the five Wachiman arms (run-arm.sh documents each one).
+PITCH_ARMS = ["C-dev-isolated"] + W_ARMS
 VERDICTS = ["real", "real-minor", "style", "false", "unverifiable"]
 FOUND = ("real", "real-minor")
 COLUMNS = ["item_id", "verdict", "severity_judged", "cluster", "matches_known", "reason"]

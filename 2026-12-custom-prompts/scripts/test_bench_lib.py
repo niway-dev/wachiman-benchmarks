@@ -1,11 +1,13 @@
 """Unit tests for the pure parts of the one-command rerun. They spend nothing and need no network.
-run: python3 -m unittest discover -s scripts -p 'test_bench_lib.py'
+run: python3 -m unittest discover -s scripts -p 'test_*.py'   (this file and test_run_arm.py)
 """
-import os, sys, unittest
+import argparse, os, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import balance
 import bench_lib as L
+import pool
+import rerun
 
 
 class Args(unittest.TestCase):
@@ -190,6 +192,83 @@ class Report(unittest.TestCase):
                                    {("hard", "A"): {"one_pass": 4.5, "all_passes": 11, "passes": 3}}, "v9")
         self.assertIn("| hard | A | 0.40 | 0.40 |", md)   # cost per run: 3.6/9 and 1.2/3
         self.assertIn("v9", md)
+
+
+class PitchArms(unittest.TestCase):
+    """The five Wachiman pitch arms and their result parsing. run-arm.sh builds their command: test_run_arm.py."""
+
+    def test_w_arms_are_allowed_and_the_pitch_matrix_parses(self):
+        for arm in L.W_ARMS:
+            self.assertEqual(L.parse_args(["--label", "x", "--arms", arm]).arms, [arm])
+        matrix = ",".join(L.PITCH_ARMS)
+        self.assertEqual(L.PITCH_ARMS, ["C-dev-isolated", "W-own-instead", "W-own-instead-vsonnet",
+                                        "W-own-beside", "W-default-graph", "W-default-v2"])
+        self.assertEqual(L.parse_args(["--label", "x", "--arms", matrix]).arms, L.PITCH_ARMS)
+
+    def test_unknown_w_arm_is_refused(self):
+        for bad in ("W-own", "W-own-instead-vsonnet2", "W-default-v3"):
+            with self.assertRaises(SystemExit):
+                L.parse_args(["--label", "x", "--arms", bad])
+
+    def test_plan_tags_w_arm_repeats(self):
+        p = L.plan_runs(["s-001"], ["W-own-instead-vsonnet"], 2)
+        self.assertEqual(p, [("s-001", "W-own-instead-vsonnet", ""), ("s-001", "W-own-instead-vsonnet", "r2")])
+
+    def test_w_arm_cost_estimate_has_no_baseline_and_is_reported_missing(self):
+        rows = [["s-001", "A", "0.04"]]
+        runs = L.plan_runs(["s-001"], ["W-own-instead"], 1)
+        total, per, missing = L.estimate_cost(runs, rows)
+        self.assertEqual(total, 0.0)
+        self.assertEqual(missing, [("demo", "W-own-instead")])
+
+    def test_w_arm_costs_and_findings_join_by_arm_name(self):
+        key = {"f-1": {"item_id": "f-1", "set": "hard", "case": "h", "arm": "W-own-instead-vsonnet", "repeat": "r1"},
+               "f-2": {"item_id": "f-2", "set": "hard", "case": "h", "arm": "W-own-instead-vsonnet", "repeat": "r2"}}
+        ver = {"f-1": {"verdict": "real", "cluster": "x", "matches_known": "-"},
+               "f-2": {"verdict": "false", "cluster": "y", "matches_known": "-"}}
+        costs = [["h", "W-own-instead-vsonnet", "0.30"], ["h", "W-own-instead-vsonnet.r2", "0.50"]]
+        r = balance.balance_rows(key, ver, costs)[("hard", "W-own-instead-vsonnet")]
+        self.assertEqual((r["runs"], round(r["cost"], 2), r["false"], r["distinct_real"]), (2, 0.8, 1, 1))
+
+    def test_comparison_row_without_baseline(self):
+        new = {("hard", "W-default-v2"): dict(runs=3, cost=1.2, items=5, real=2, minor=1, style=1, false=0, unver=0,
+                                              distinct_real=2, distinct_minor=1, key_hits=1)}
+        md = L.comparison_markdown({}, new, {}, {("hard", "W-default-v2"): {"one_pass": 2.0, "all_passes": 2, "passes": 3}}, "v9")
+        self.assertIn("| hard | W-default-v2 | - | 0.40 | 0 / 3 | 0 / 2 | 0 / 1 | 0 / 0 | 0 / 1 | - / 2.0 | - / 2 |", md)
+
+    def test_parse_name_of_w_arm_file(self):
+        self.assertEqual(pool.parse_name("/x/s-001/W-own-instead-vsonnet.r2.json"), ("s-001", "W-own-instead-vsonnet", "r2"))
+        self.assertEqual(pool.parse_name("/x/ao-9055/W-default-v2.json"), ("ao-9055", "W-default-v2", "r1"))
+
+    def test_v2_result_findings_parse_with_extra_fields(self):
+        doc = {"format": "wachiman.review-result/2", "execution": {"costUsdEstimate": 0.31},
+               "hunkLedger": {"covered": 3, "total": 3},
+               "findings": [{"path": "src/a.ts", "line": 12, "severity": "blocker", "title": "Race", "body": "Lock is released early.",
+                             "sources": ["own-prompt"], "origin": "introduced", "verification": {"verdict": "inconclusive"},
+                             "tier": "high"}]}
+        self.assertEqual(list(pool.wachiman_findings(doc)), [("src/a.ts", 12, "high", "Race. Lock is released early.")])
+        self.assertEqual(list(pool.wachiman_findings({"findings": []})), [])
+
+
+class PitchReport(unittest.TestCase):
+    """rerun.make_report on a run that has only W arms: no baseline rows, the report still builds."""
+
+    def test_report_lists_w_arms_against_an_empty_baseline_side(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "judging"))
+            with open(os.path.join(d, "costs.tsv"), "w") as f:
+                f.write("ao-9055\tW-own-instead\t0.40\t100\tclaude-sonnet-5-5\trc=0\n")
+            with open(os.path.join(d, "judging", "pool-key.tsv"), "w") as f:
+                f.write("item_id\tset\tcase\tarm\trepeat\nn-0001\thard\tao-9055\tW-own-instead\tr1\n")
+            with open(os.path.join(d, "judging", "verdicts.tsv"), "w") as f:
+                f.write("\t".join(L.COLUMNS) + "\n")
+                f.write("n-0001\treal\tmedium\tpitch-cluster\t-\tfound\n")
+            args = argparse.Namespace(label="pitch", arms=["W-own-instead"], cases=["ao-9055"], repeats=1, budget=15.0)
+            meta = {"wachiman": {"command": "wachiman", "version": "1.27.0", "commit": None, "dirty": False},
+                    "model": "claude-sonnet-5-5", "effort": "high", "spend_usd": 0.4}
+            text = rerun.make_report(args, d, meta, [])
+            self.assertIn("| hard | W-own-instead | - | 0.40 | 0 / 1 | 0 / 1 |", text)
+            self.assertTrue(os.path.exists(os.path.join(d, "report.md")))
 
 
 if __name__ == "__main__":
