@@ -13,16 +13,22 @@
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { runBlindJudge } from "./judge.ts";
+import { runBlindJudge, runCrossFamilyJudge } from "./judge.ts";
 import { formatManifestTsv, mineRepresentativeRepo, mineTargetPr } from "./mine.ts";
-import { buildAllPackets, parseManifestTsv } from "./packets.ts";
+import { buildAllPackets, parseManifestTsv, type WachimanArmSpec } from "./packets.ts";
 import { generateReport } from "./report.ts";
 import { runWachimanBenchmark } from "./run.ts";
 import type { BenchmarkMode, ManifestRow, TargetKind } from "./types.ts";
 
-function parseArgs(argv: string[]): { cmd: string; flags: Map<string, string>; bools: Set<string> } {
+function parseArgs(argv: string[]): {
+  cmd: string;
+  flags: Map<string, string>;
+  multi: Map<string, string[]>;
+  bools: Set<string>;
+} {
   const cmd = argv[0] ?? "help";
   const flags = new Map<string, string>();
+  const multi = new Map<string, string[]>();
   const bools = new Set<string>();
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i]!;
@@ -31,12 +37,28 @@ function parseArgs(argv: string[]): { cmd: string; flags: Map<string, string>; b
     const next = argv[i + 1];
     if (next && !next.startsWith("--")) {
       flags.set(key, next);
+      const list = multi.get(key) ?? [];
+      list.push(next);
+      multi.set(key, list);
       i++;
     } else {
       bools.add(key);
     }
   }
-  return { cmd, flags, bools };
+  return { cmd, flags, multi, bools };
+}
+
+function parseWachimanArms(rawSpecs: string[] | undefined, outDir: string): WachimanArmSpec[] | undefined {
+  if (!rawSpecs || rawSpecs.length === 0) return undefined;
+  return rawSpecs.map((spec) => {
+    const parts = spec.split("=");
+    const tool = parts[0]?.trim();
+    const dir = parts[1]?.trim();
+    const label = parts[2]?.trim();
+    if (!tool || !dir) throw new Error(`Invalid --wachiman-arm "${spec}". Expected tool=runsDir[=label]`);
+    const runsDir = dir.startsWith("/") ? dir : join(outDir, dir);
+    return { tool, runsDir, ...(label ? { label } : {}) };
+  });
 }
 
 function need(flags: Map<string, string>, key: string): string {
@@ -50,15 +72,16 @@ const HELP = `OSS Benchmark Harness (2026-12-oss-benchmark)
 Commands:
   mine         Mine consecutive eligible PRs (--repos owner/repo:lang,... --per-repo 5 --out <dir>)
   mine-target  Append one target PR (--repo owner/repo --pr <n> --lang <l> --kind escaped|rival-challenge [--fix-sha <sha>] --out <dir>)
-  run          Run Wachiman locally in zero-leak fixtures (--manifest <tsv> --out <dir> --wachiman-bin <bin> [--max-spend-usd 20] [--verifier-model claude-sonnet-5-5] [--dry-run])
-  packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--seed 2026-12-12])
+  run          Run Wachiman locally in zero-leak fixtures (--manifest <tsv> --out <dir> --wachiman-bin <bin> [--runs-subdir wachiman-runs] [--max-spend-usd 20] [--verifier-model claude-sonnet-5-5] [--dry-run])
+  packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--wachiman-arm tool=dir[=label]]... [--seed 2026-12-12])
   judge        Run automated structured blind judge (--manifest <tsv> --out <dir> [--model claude-sonnet-5-5] [--max-spend-usd 15] [--dry-run])
-  report       Unblind and generate report.md + analytics.json (--out <dir>)
+  judge-cross  Run cross-family blind second judge via Codex (--manifest <tsv> --out <dir> [--model gpt-6.2-sol] [--effort high] [--filter high-and-disagreements|all] [--dry-run])
+  report       Unblind and generate report.md + analytics.json (--out <dir> [--wachiman-arm tool=dir]... [--primary-arm <tool>])
   all          Run -> Packets -> Judge -> Report in one command
 `;
 
 async function main() {
-  const { cmd, flags, bools } = parseArgs(process.argv.slice(2));
+  const { cmd, flags, multi, bools } = parseArgs(process.argv.slice(2));
   if (cmd === "help" || cmd === "--help" || cmd === "-h" || bools.has("help")) {
     console.log(HELP);
     return;
@@ -128,6 +151,7 @@ async function main() {
       manifestPath,
       outDir,
       wachimanBin,
+      runsSubdir: flags.get("runs-subdir"),
       modeFilter: flags.get("mode") as BenchmarkMode | undefined,
       profile: flags.get("profile") ?? "isolated:personal",
       perPrBudgetUsd: Number(flags.get("per-pr-budget-usd") ?? 3.0),
@@ -145,9 +169,11 @@ async function main() {
     const outDir = need(flags, "out");
     const manifestPath = flags.get("manifest") ?? join(outDir, "manifest.tsv");
     const seed = flags.get("seed") ?? "2026-12-12";
+    const wachimanArms = parseWachimanArms(multi.get("wachiman-arm"), outDir);
     const res = buildAllPackets({
       manifestPath,
       wachimanRunsDir: join(outDir, "wachiman-runs"),
+      wachimanArms,
       botReviewsDir: join(outDir, "bot-reviews"),
       outDir,
       seed,
@@ -174,9 +200,30 @@ async function main() {
     return;
   }
 
+  if (cmd === "judge-cross") {
+    const outDir = need(flags, "out");
+    const manifestPath = flags.get("manifest") ?? join(outDir, "manifest.tsv");
+    const res = await runCrossFamilyJudge({
+      manifestPath,
+      outDir,
+      model: flags.get("model") ?? "gpt-6.2-sol",
+      effort: flags.get("effort") ?? "high",
+      caseFilter: (flags.get("filter") as "high-and-disagreements" | "all") ?? "high-and-disagreements",
+      dryRun: bools.has("dry-run"),
+      keepExisting: !bools.has("rerun"),
+    });
+    console.log(`Cross-judged ${res.judged} packet(s), skipped=${res.skipped}`);
+    return;
+  }
+
   if (cmd === "report") {
     const outDir = need(flags, "out");
-    const res = generateReport({ outDir });
+    const wachimanArms = parseWachimanArms(multi.get("wachiman-arm"), outDir);
+    const res = generateReport({
+      outDir,
+      wachimanArms,
+      primaryWachimanArm: flags.get("primary-arm"),
+    });
     console.log(`Report generated:\n  Markdown: ${res.markdownPath}\n  JSON:     ${res.jsonPath}`);
     return;
   }

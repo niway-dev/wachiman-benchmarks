@@ -14,7 +14,11 @@ export type TargetKind = "escaped" | "rival-challenge";
 
 export type RivalBot = "coderabbit" | "pullfrog" | "greptile" | "cubic";
 
-export type ArmTool = "wachiman" | RivalBot;
+export type ArmTool = "wachiman" | RivalBot | (string & {});
+
+export function isWachimanTool(tool: ArmTool): boolean {
+  return tool === "wachiman" || tool.startsWith("wachiman-") || tool.startsWith("wachiman@");
+}
 
 export interface RepoEntry {
   repo: string;
@@ -188,4 +192,31 @@ export interface JudgePacketResult {
   cost_usd: number;
   duration_ms: number;
   findings: JudgedFinding[];
+}
+
+export interface CrossJudgeFindingComparison {
+  case_id: string;
+  mode: BenchmarkMode;
+  target_kind: TargetKind | "";
+  repo: string;
+  pr: number;
+  finding_id: string;
+  arm_label: string;
+  tool: ArmTool;
+  primary_verdict: JudgeVerdict;
+  cross_verdict: JudgeVerdict;
+  agreement: "exact" | "both-high" | "both-real-diff-tier" | "both-noise" | "disagree-high-vs-other" | "disagree-real-vs-noise";
+  primary_rationale: string;
+  cross_rationale: string;
+}
+
+export interface CrossJudgeSummary {
+  primary_model: string;
+  cross_model: string;
+  cases_compared: number;
+  findings_compared: number;
+  exact_verdict_agreement: number;
+  high_binary_agreement: number;
+  real_vs_noise_agreement: number;
+  high_or_disagreement_rows: CrossJudgeFindingComparison[];
 }

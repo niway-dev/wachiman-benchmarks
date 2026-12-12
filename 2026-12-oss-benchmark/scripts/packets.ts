@@ -152,9 +152,16 @@ export function parseManifestTsv(tsvPath: string): ManifestRow[] {
   });
 }
 
+export interface WachimanArmSpec {
+  tool: ArmTool;
+  runsDir: string;
+  label?: string;
+}
+
 export function buildAllPackets(opts: {
   manifestPath: string;
-  wachimanRunsDir: string;
+  wachimanRunsDir?: string;
+  wachimanArms?: WachimanArmSpec[];
   botReviewsDir: string;
   outDir: string;
   seed: string;
@@ -165,26 +172,37 @@ export function buildAllPackets(opts: {
   mkdirSync(packetsDir, { recursive: true });
   mkdirSync(keyDir, { recursive: true });
 
+  const wSpecs: WachimanArmSpec[] =
+    opts.wachimanArms && opts.wachimanArms.length > 0
+      ? opts.wachimanArms
+      : [{ tool: "wachiman", runsDir: opts.wachimanRunsDir ?? join(opts.outDir, "wachiman-runs") }];
+
   const keys: Record<string, BlindKeyEntry> = {};
   let written = 0;
 
   for (const row of rows) {
-    const wJsonPath = join(opts.wachimanRunsDir, `${row.id}.json`);
-    if (!existsSync(wJsonPath)) continue;
+    const arms: ArmInput[] = [];
+    let hasAnyWachiman = false;
 
-    const wRaw = JSON.parse(readFileSync(wJsonPath, "utf8")) as {
-      findings?: Record<string, unknown>[];
-      engine?: { version?: string };
-      execution?: { model?: string };
-    };
-    const wFindings = (wRaw.findings ?? []).map((f, i) => normalizeWachimanFinding(f, i));
-    const arms: ArmInput[] = [
-      {
-        tool: "wachiman",
-        model_disclosed: `wachiman@${wRaw.engine?.version ?? "local"}(${wRaw.execution?.model ?? "sonnet"})`,
+    for (const spec of wSpecs) {
+      const wJsonPath = join(spec.runsDir, `${row.id}.json`);
+      if (!existsSync(wJsonPath)) continue;
+      hasAnyWachiman = true;
+      const wRaw = JSON.parse(readFileSync(wJsonPath, "utf8")) as {
+        findings?: Record<string, unknown>[];
+        engine?: { version?: string };
+        execution?: { model?: string };
+      };
+      const wFindings = (wRaw.findings ?? []).map((f, i) => normalizeWachimanFinding(f, i));
+      const modelLabel =
+        spec.label ?? `${spec.tool}@${wRaw.engine?.version ?? "local"}(${wRaw.execution?.model ?? "sonnet"})`;
+      arms.push({
+        tool: spec.tool,
+        model_disclosed: modelLabel,
         findings: wFindings,
-      },
-    ];
+      });
+    }
+    if (!hasAnyWachiman) continue;
 
     const botReviewPath = join(opts.botReviewsDir, `${row.id}.json`);
     if (existsSync(botReviewPath)) {
