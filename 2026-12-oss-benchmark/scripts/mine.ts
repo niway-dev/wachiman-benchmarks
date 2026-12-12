@@ -216,6 +216,24 @@ export async function captureRivalReviews(
   return { headSha: chosenHead, reviews: captured };
 }
 
+/**
+ * Resolves the exact merge-base commit between `prBaseSha` (which GitHub advances to the target branch tip
+ * when a PR merges) and `headSha` (which may be an earlier bot-reviewed commit).
+ *
+ * Without this, `git diff prBaseSha..headSha` includes unrelated commits from `main` in reverse as
+ * phantom deletions whenever `main` advanced after `headSha` branched.
+ */
+export async function resolveMergeBaseSha(repo: string, prBaseSha: string, headSha: string): Promise<string> {
+  if (!prBaseSha || !headSha || prBaseSha === headSha) return prBaseSha;
+  const cmp = await ghJson<{ merge_base_commit?: { sha?: string } }>(
+    `repos/${repo}/compare/${prBaseSha}...${headSha}`,
+  );
+  if (cmp.ok && cmp.value.merge_base_commit?.sha) {
+    return cmp.value.merge_base_commit.sha;
+  }
+  return prBaseSha;
+}
+
 export function formatManifestTsv(rows: ManifestRow[]): string {
   const cols: (keyof ManifestRow)[] = [
     "id",
@@ -275,9 +293,10 @@ export async function mineRepresentativeRepo(opts: {
     const check = isEligibleRepresentativePr(prRes.value, filesRes.items, filter);
     if (!check.ok) continue;
 
-    // STEP 2: Capture rival bot reviews on the eligible PR.
+    // STEP 2: Capture rival bot reviews on the eligible PR and resolve exact merge-base for `headSha`.
     const { headSha, reviews } = await captureRivalReviews(opts.repo, num, prRes.value.head.sha);
     if (opts.requireRival !== false && reviews.length === 0) continue;
+    const baseSha = await resolveMergeBaseSha(opts.repo, prRes.value.base.sha, headSha);
 
     const id = `${shortRepo}-${num}`;
     writeFileSync(join(botReviewsDir, `${id}.json`), JSON.stringify(reviews, null, 2) + "\n", "utf8");
@@ -289,7 +308,7 @@ export async function mineRepresentativeRepo(opts: {
       repo: opts.repo,
       pr: num,
       language: opts.language,
-      base_sha: prRes.value.base.sha,
+      base_sha: baseSha,
       head_sha: headSha,
       additions: prRes.value.additions,
       deletions: prRes.value.deletions,
@@ -321,6 +340,7 @@ export async function mineTargetPr(opts: {
   if (!prRes.ok) throw new Error(`Failed reading ${opts.repo}#${opts.pr}: ${prRes.error}`);
 
   const { headSha, reviews } = await captureRivalReviews(opts.repo, opts.pr, prRes.value.head.sha);
+  const baseSha = await resolveMergeBaseSha(opts.repo, prRes.value.base.sha, headSha);
   const shortRepo = opts.repo.split("/")[1] ?? opts.repo;
   const id = `${shortRepo}-${opts.pr}`;
   writeFileSync(join(botReviewsDir, `${id}.json`), JSON.stringify(reviews, null, 2) + "\n", "utf8");
@@ -332,7 +352,7 @@ export async function mineTargetPr(opts: {
     repo: opts.repo,
     pr: opts.pr,
     language: opts.language,
-    base_sha: prRes.value.base.sha,
+    base_sha: baseSha,
     head_sha: headSha,
     additions: prRes.value.additions,
     deletions: prRes.value.deletions,

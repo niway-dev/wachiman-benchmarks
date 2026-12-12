@@ -273,3 +273,177 @@ export async function runBlindJudge(opts: {
 
   return { judged, totalCostUsd, stoppedByCap };
 }
+
+/**
+ * Decides whether a case warrants a cross-family second judge pass (`gpt-6.2-sol`):
+ * - Any High-severity (`real-critical` or `real-important`) finding in the primary judge output
+ * - Any Mode 2 (`target`) case with >=1 finding
+ * - Any finding disagreement across arms (e.g. a real finding only caught by a subset of arms, or a false-positive)
+ */
+export function shouldRunCrossJudge(primary: JudgePacketResult, mode: string, armCount: number): boolean {
+  if (primary.findings.length === 0) return false;
+  if (primary.findings.some((f) => f.verdict === "real-critical" || f.verdict === "real-important")) return true;
+  if (mode === "target") return true;
+  if (primary.findings.some((f) => f.verdict === "false-positive")) return true;
+  // Arm disagreement: a real finding cluster not shared by all arms
+  const clusterArms = new Map<string, Set<string>>();
+  for (const f of primary.findings) {
+    if (!f.cluster_id) continue;
+    const s = clusterArms.get(f.cluster_id) ?? new Set<string>();
+    s.add(f.arm_label);
+    clusterArms.set(f.cluster_id, s);
+  }
+  for (const arms of clusterArms.values()) {
+    if (arms.size < armCount) return true;
+  }
+  return false;
+}
+
+/**
+ * Cross-family blind second judge using OpenAI Codex (`gpt-6.2-sol`) in read-only sandbox mode.
+ * Reads the exact same anonymized blind packet (`packets/<id>.md`) and zero-leak fixture at `head`
+ * with zero access to the primary judge's verdicts (no anchoring bias).
+ */
+export async function runCrossFamilyJudge(opts: {
+  manifestPath: string;
+  outDir: string;
+  judgePromptPath?: string;
+  model?: string;
+  effort?: string;
+  caseFilter?: "high-and-disagreements" | "all";
+  cacheRoot?: string;
+  dryRun?: boolean;
+  keepExisting?: boolean;
+}): Promise<{ judged: number; skipped: number }> {
+  const rows = parseManifestTsv(opts.manifestPath);
+  const packetsDir = join(opts.outDir, "packets");
+  const primaryDir = join(opts.outDir, "judged");
+  const crossDir = join(opts.outDir, "judged-cross");
+  const keyPath = join(opts.outDir, "key", "key.json");
+  mkdirSync(crossDir, { recursive: true });
+
+  const keyMap = existsSync(keyPath)
+    ? (JSON.parse(readFileSync(keyPath, "utf8")) as Record<string, { arms: Record<string, unknown> }>)
+    : {};
+
+  const promptPath = opts.judgePromptPath ?? join(dirname(import.meta.dir), "prompts", "judge.md");
+  const rubricText = readFileSync(promptPath, "utf8");
+  const model = opts.model ?? "gpt-6.2-sol";
+  const effort = opts.effort ?? "high";
+  const filter = opts.caseFilter ?? "high-and-disagreements";
+  const cacheRoot = opts.cacheRoot ?? join(tmpdir(), "wachiman-oss-bench-cache");
+
+  let judged = 0;
+  let skipped = 0;
+
+  for (const row of rows) {
+    const packetPath = join(packetsDir, `${row.id}.md`);
+    if (!existsSync(packetPath)) continue;
+
+    const primaryPath = join(primaryDir, `${row.id}.json`);
+    if (filter === "high-and-disagreements" && existsSync(primaryPath)) {
+      const primary = JSON.parse(readFileSync(primaryPath, "utf8")) as JudgePacketResult;
+      const armCount = Object.keys(keyMap[row.id]?.arms ?? {}).length || 2;
+      if (!shouldRunCrossJudge(primary, row.mode, armCount)) {
+        skipped++;
+        continue;
+      }
+    }
+
+    const outPath = join(crossDir, `${row.id}.json`);
+    if (opts.keepExisting !== false && existsSync(outPath)) {
+      judged++;
+      console.log(`[kept-cross-judge] ${row.id}`);
+      continue;
+    }
+
+    if (opts.dryRun) {
+      console.log(`[dry-run-cross-judge] ${row.id} model=${model} effort=${effort}`);
+      continue;
+    }
+
+    const bareDir = ensureRepoCommits(cacheRoot, row.repo, row.base_sha, row.head_sha);
+    const fixtureDir = join(tmpdir(), `wachiman-oss-xjudge-${row.id}-${Date.now()}`);
+    const outMsgFile = join(tmpdir(), `wachiman-oss-xjudge-msg-${row.id}-${Date.now()}.txt`);
+    try {
+      buildZeroLeakFixture(bareDir, row.base_sha, row.head_sha, fixtureDir);
+      const diffProc = Bun.spawnSync(["git", "-C", fixtureDir, "diff", "HEAD~1", "HEAD"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const diffText = diffProc.stdout.toString("utf8").slice(0, 80_000);
+      const packetText = readFileSync(packetPath, "utf8");
+
+      const fullPrompt = [
+        rubricText,
+        "",
+        "---",
+        "",
+        packetText,
+        "",
+        "## PR Diff (`HEAD~1..HEAD`)",
+        "```diff",
+        diffText,
+        "```",
+        "",
+        "You have read-only access to the repository at `HEAD` in the current working directory.",
+        "Inspect any cited or related files needed to verify each claim, then return ONLY the JSON object.",
+      ].join("\n");
+
+      const t0 = Date.now();
+      const proc = Bun.spawnSync(
+        [
+          "codex",
+          "exec",
+          "-m",
+          model,
+          "-c",
+          `model_reasoning_effort="${effort}"`,
+          "--sandbox",
+          "read-only",
+          "--ephemeral",
+          "--skip-git-repo-check",
+          "-C",
+          fixtureDir,
+          "-o",
+          outMsgFile,
+          "-",
+        ],
+        {
+          env: process.env,
+          stdin: new TextEncoder().encode(fullPrompt),
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const durationMs = Date.now() - t0;
+
+      if (proc.exitCode !== 0 || !existsSync(outMsgFile)) {
+        console.error(
+          `[fail-cross-judge] ${row.id} exit=${proc.exitCode}: ${proc.stderr.toString("utf8").slice(0, 400)}`,
+        );
+        continue;
+      }
+
+      const rawOut = readFileSync(outMsgFile, "utf8");
+      const findings = parseJudgeJsonResponse(rawOut, row.id);
+      const result: JudgePacketResult = {
+        case_id: row.id,
+        judge_model: `${model}(${effort})`,
+        cost_usd: 0,
+        duration_ms: durationMs,
+        findings,
+      };
+      writeFileSync(outPath, JSON.stringify(result, null, 2) + "\n", "utf8");
+      judged++;
+      console.log(
+        `[ok-cross-judge] ${row.id} ${model}(${effort}) (${Math.round(durationMs / 1000)}s, ${findings.length} judged)`,
+      );
+    } finally {
+      rmSync(fixtureDir, { recursive: true, force: true });
+      rmSync(outMsgFile, { force: true });
+    }
+  }
+
+  return { judged, skipped };
+}

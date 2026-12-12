@@ -51,13 +51,20 @@ active bot reviews, exact GitHub bot logins, and disclosed model/plan metadata:
    from repository memory (`Learnings`) or custom repo rules, while Wachiman runs cold on isolated
    two-commit snapshots. That asymmetry is always stated explicitly — matching or beating a live bot
    from cold state is a stronger result.
-3. **Zero leak:** `scripts/run.ts` and `scripts/judge.ts` both build fresh two-commit repositories
-   from `git archive base` -> `git archive head` so neither Wachiman nor the judge can see later fix
-   commits, PR threads, or git history after `head`.
+3. **Zero leak & zero base-drift:** `scripts/mine.ts` resolves each PR's exact `merge_base_commit.sha`
+   against the bot-reviewed `head_sha` (via GitHub's compare API) so `base..head` never includes
+   unrelated commits from `main` in reverse, and `scripts/run.ts` / `scripts/judge.ts` both build
+   fresh two-commit repositories from `git archive base` -> `git archive head` so neither Wachiman
+   nor the judge can see later fix commits, PR threads, or git history after `head`.
 4. **Strict blinding:** `scripts/packets.ts` shuffles arms deterministically (`Arm A`, `Arm B`, ...),
-   strips all tool names, HTML badges (`pullfrog.com/badges`, `greptile-static-assets`), severity
-   tags (`P1`, `Major`, `Fix`, `Custom agent:`), AI-fix `<details>` blocks, `"Addressed in commit"`
-   markers, cost footers, and tier names, and **throws an error** if any leak pattern survives.
+   supports multiple Wachiman arms in the same blind packet (`--wachiman-arm name=dir`), strips all
+   tool names, HTML badges (`pullfrog.com/badges`, `greptile-static-assets`), severity tags (`P1`,
+   `Major`, `Fix`, `Custom agent:`), AI-fix `<details>` blocks, `"Addressed in commit"` markers,
+   cost footers, and tier names, and **throws an error** if any leak pattern survives.
+5. **Cross-family judge verification:** `scripts/cli.ts judge-cross` runs an independent blind
+   second judge (`gpt-6.2-sol` via `codex exec --sandbox read-only`) on all High-severity findings
+   and arm disagreements, reporting Real-vs-Noise and High-severity agreement alongside the primary
+   Claude Sonnet 5.5 judge.
 
 ---
 
@@ -158,10 +165,15 @@ bun 2026-12-oss-benchmark/scripts/cli.ts all \
   --seed 2026-12-12
 ```
 
-Or execute each stage individually (`run`, `packets`, `judge`, `report`). Existing PR outputs are
-kept by default so interrupted runs resume cleanly without re-spending. Outputs:
-- `$OUT/report.md` — full Markdown analytics report (mode-separated tables + missed-bug backlog)
+Or execute each stage individually (`run`, `packets`, `judge`, `judge-cross`, `report`). Existing PR
+outputs are kept by default so interrupted runs resume cleanly without re-spending. Outputs:
+- `$OUT/report.md` — full Markdown analytics report (mode-separated tables + `escaped` vs `rival-challenge` split + cross-family judge verification + missed-bug backlog)
 - `$OUT/analytics.json` — machine-readable JSON for dashboards or trend charts
+
+## Published Baselines & Reports
+
+- [`baseline-2026-12-12.md`](baseline-2026-12-12.md) — Early 8-PR Mode 1 pilot (`v2.0.0-beta.3`) + [`workstreams.md`](workstreams.md)
+- [`report-mode2-2026-12-12.md`](report-mode2-2026-12-12.md) — 21-PR Go/Rust + Mode 2 (`escaped` + `rival-challenge`) High-severity benchmark (`v2.0.0-beta.3` vs Wave 1 `61c657e1`, dual-judged by `claude-sonnet-5-5` + `gpt-6.2-sol`)
 
 ## Tests
 
