@@ -174,6 +174,7 @@ outputs are kept by default so interrupted runs resume cleanly without re-spendi
 
 - [`baseline-2026-12-12.md`](baseline-2026-12-12.md) — Early 8-PR Mode 1 pilot (`v2.0.0-beta.3`) + [`workstreams.md`](workstreams.md)
 - [`report-mode2-2026-12-12.md`](report-mode2-2026-12-12.md) — 21-PR Go/Rust + Mode 2 (`escaped` + `rival-challenge`) High-severity benchmark (`v2.0.0-beta.3` vs Wave 1 `61c657e1`, dual-judged by `claude-sonnet-5-5` + `gpt-6.2-sol`)
+- [`report-beta4-2026-12-12.md`](report-beta4-2026-12-12.md) — Combined 21-PR validation of `main` (`f96568d1` / `v2.0.0-beta.4` RC: Wave 1 + WS1–WS3, out-of-the-box defaults) vs `v2.0.0-beta.3`, dual-judged (`0 FP` across all 21 PRs on both judges)
 
 ## Tests
 
