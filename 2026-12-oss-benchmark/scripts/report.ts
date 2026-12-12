@@ -11,15 +11,19 @@
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type {
-  ArmTool,
-  BenchmarkMode,
-  BlindKeyEntry,
-  DefectClass,
-  EvidenceLocation,
-  JudgePacketResult,
-  JudgedFinding,
-  WachimanRunSummary,
+import {
+  isWachimanTool,
+  type ArmTool,
+  type BenchmarkMode,
+  type BlindKeyEntry,
+  type CrossJudgeFindingComparison,
+  type CrossJudgeSummary,
+  type DefectClass,
+  type EvidenceLocation,
+  type JudgePacketResult,
+  type JudgedFinding,
+  type TargetKind,
+  type WachimanRunSummary,
 } from "./types.ts";
 
 export interface UnblindedFinding extends JudgedFinding {
@@ -55,14 +59,32 @@ export interface ToolStats {
   clean_pr_zero_fp_rate: number | null;
 }
 
+export interface WachimanEconomics {
+  prs: number;
+  mean_cost_usd: number;
+  median_cost_usd: number;
+  cost_per_important_bug_usd: number | null;
+  mean_patrol_usd: number;
+  mean_squad_usd: number;
+  mean_verifier_usd: number;
+  mean_turns: number;
+  mean_wall_seconds: number;
+  tiers: Record<string, number>;
+  verifier_dropped_total: number;
+  partial_runs: number;
+}
+
 export interface ModeAnalytics {
   mode: BenchmarkMode;
+  target_kind?: TargetKind | "all";
+  primary_wachiman_arm?: ArmTool;
   pr_count: number;
   clean_pr_count: number;
   total_important_clusters: number;
   tools: Record<string, ToolStats>;
-    /** Wachiman vs each rival on shared PRs (only PRs where BOTH ran), split by High vs Mid-Low vs Noise. */
+  /** Wachiman (each Wachiman arm) vs each rival on shared PRs, split by High vs Mid-Low vs Noise. */
   head_to_head: Array<{
+    wachiman_arm?: ArmTool;
     rival: ArmTool;
     rival_models: string[];
     shared_prs: number;
@@ -84,6 +106,7 @@ export interface ModeAnalytics {
     case_id: string;
     repo: string;
     pr: number;
+    target_kind?: TargetKind | "";
     by_tool: Record<
       string,
       {
@@ -96,7 +119,7 @@ export interface ModeAnalytics {
       }
     >;
   }>;
-  /** Diagnostic breakdown of all important clusters: caught by Wachiman vs missed by Wachiman. */
+  /** Diagnostic breakdown of all important clusters: caught by primary Wachiman arm vs missed. */
   by_defect_class: Record<string, { total: number; wachiman_caught: number; wachiman_missed: number }>;
   by_evidence_location: Record<string, { total: number; wachiman_caught: number; wachiman_missed: number }>;
   by_difficulty: Record<string, { total: number; wachiman_caught: number; wachiman_missed: number }>;
@@ -113,20 +136,8 @@ export interface ModeAnalytics {
     caught_by: ArmTool[];
     rationale: string;
   }>;
-  wachiman_economics: {
-    prs: number;
-    mean_cost_usd: number;
-    median_cost_usd: number;
-    cost_per_important_bug_usd: number | null;
-    mean_patrol_usd: number;
-    mean_squad_usd: number;
-    mean_verifier_usd: number;
-    mean_turns: number;
-    mean_wall_seconds: number;
-    tiers: Record<string, number>;
-    verifier_dropped_total: number;
-    partial_runs: number;
-  } | null;
+  wachiman_economics: WachimanEconomics | null;
+  wachiman_economics_by_arm?: Record<string, WachimanEconomics>;
   judge_cost_usd: number;
 }
 
@@ -141,13 +152,52 @@ function median(xs: number[]): number {
   return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
 }
 
+function computeEconomicsForRuns(
+  wRuns: WachimanRunSummary[],
+  importantClustersCount: number,
+): WachimanEconomics | null {
+  if (wRuns.length === 0) return null;
+  const n = wRuns.length;
+  const sumCost = wRuns.reduce((a, r) => a + r.cost_usd, 0);
+  const tiers: Record<string, number> = {};
+  for (const r of wRuns) tiers[r.tier] = (tiers[r.tier] ?? 0) + 1;
+
+  return {
+    prs: n,
+    mean_cost_usd: Number((sumCost / n).toFixed(3)),
+    median_cost_usd: Number(median(wRuns.map((r) => r.cost_usd)).toFixed(3)),
+    cost_per_important_bug_usd:
+      importantClustersCount > 0 ? Number((sumCost / importantClustersCount).toFixed(3)) : null,
+    mean_patrol_usd: Number((wRuns.reduce((a, r) => a + r.stage_costs.patrol_usd, 0) / n).toFixed(3)),
+    mean_squad_usd: Number(
+      (wRuns.reduce((a, r) => a + r.stage_costs.lead_usd + r.stage_costs.specialists_usd, 0) / n).toFixed(3),
+    ),
+    mean_verifier_usd: Number((wRuns.reduce((a, r) => a + r.stage_costs.verifier_usd, 0) / n).toFixed(3)),
+    mean_turns: Number((wRuns.reduce((a, r) => a + r.turns, 0) / n).toFixed(1)),
+    mean_wall_seconds: Math.round(wRuns.reduce((a, r) => a + r.wall_seconds, 0) / n),
+    tiers,
+    verifier_dropped_total: wRuns.reduce((a, r) => a + r.verifier_dropped, 0),
+    partial_runs: wRuns.filter((r) => r.partial).length,
+  };
+}
+
 export function computeModeAnalytics(
   mode: BenchmarkMode,
   keys: BlindKeyEntry[],
   judgedByCase: Map<string, JudgePacketResult>,
   wachimanSummaries: WachimanRunSummary[],
+  opts?: {
+    targetKindFilter?: TargetKind;
+    wachimanSummariesByArm?: Record<string, WachimanRunSummary[]>;
+    primaryWachimanArm?: ArmTool;
+  },
 ): ModeAnalytics {
-  const modeKeys = keys.filter((k) => k.mode === mode && judgedByCase.has(k.id));
+  const modeKeys = keys.filter(
+    (k) =>
+      k.mode === mode &&
+      judgedByCase.has(k.id) &&
+      (!opts?.targetKindFilter || k.target_kind === opts.targetKindFilter),
+  );
   const unblinded: UnblindedFinding[] = [];
   let judgeCostUsd = 0;
 
@@ -225,6 +275,12 @@ export function computeModeAnalytics(
   const allTools = new Set<ArmTool>();
   for (const m of toolsPerCase.values()) for (const t of m.keys()) allTools.add(t);
 
+  const wachimanArms = [...allTools].filter((t) => isWachimanTool(t));
+  const rivalTools = [...allTools].filter((t) => !isWachimanTool(t));
+  const primaryWachimanArm: ArmTool =
+    opts?.primaryWachimanArm ??
+    (allTools.has("wachiman") ? "wachiman" : wachimanArms[wachimanArms.length - 1] ?? "wachiman");
+
   const tools: Record<string, ToolStats> = {};
   for (const tool of allTools) {
     const tf = unblinded.filter((f) => f.tool === tool);
@@ -238,7 +294,13 @@ export function computeModeAnalytics(
     const unverifiable = tf.filter((f) => f.verdict === "unverifiable").length;
 
     const toolImportantClusters = [...importantClusters.values()].filter((c) => c.tools.has(tool));
-    const exclusive = toolImportantClusters.filter((c) => c.tools.size === 1).length;
+    // Exclusive relative to non-Wachiman peers if this is a Wachiman arm (so two Wachiman arms don't erase each other's exclusivity vs rivals)
+    const exclusive = toolImportantClusters.filter((c) => {
+      if (isWachimanTool(tool)) {
+        return [...c.tools].every((other) => isWachimanTool(other));
+      }
+      return c.tools.size === 1;
+    }).length;
 
     const denom = Math.max(0, tf.length - unverifiable);
     const cleanToolCases = toolCases.map(([id]) => id).filter((id) => cleanCaseIds.has(id));
@@ -281,23 +343,22 @@ export function computeModeAnalytics(
     else existing.tools.add(f.tool);
   }
 
-  // Head-to-head: Wachiman vs each rival on PRs where BOTH ran
+  // Head-to-head: each Wachiman arm vs each rival (and if 2+ Wachiman arms, latest vs baseline too)
   const head_to_head: ModeAnalytics["head_to_head"] = [];
-  for (const rival of allTools) {
-    if (rival === "wachiman") continue;
+  const comparePair = (wArm: ArmTool, rival: ArmTool) => {
     const sharedCaseIds = new Set(
       [...toolsPerCase.entries()]
-        .filter(([, m]) => m.has("wachiman") && m.has(rival))
+        .filter(([, m]) => m.has(wArm) && m.has(rival))
         .map(([id]) => id),
     );
-    if (sharedCaseIds.size === 0) continue;
+    if (sharedCaseIds.size === 0) return;
 
     let sharedImp = 0;
     let wOnly = 0;
     let rOnly = 0;
     for (const c of importantClusters.values()) {
       if (!sharedCaseIds.has(c.case_id)) continue;
-      const hasW = c.tools.has("wachiman");
+      const hasW = c.tools.has(wArm);
       const hasR = c.tools.has(rival);
       if (hasW && hasR) sharedImp++;
       else if (hasW) wOnly++;
@@ -309,18 +370,19 @@ export function computeModeAnalytics(
     let rOnlyMin = 0;
     for (const c of minorClusters.values()) {
       if (!sharedCaseIds.has(c.case_id)) continue;
-      const hasW = c.tools.has("wachiman");
+      const hasW = c.tools.has(wArm);
       const hasR = c.tools.has(rival);
       if (hasW && hasR) sharedMin++;
       else if (hasW) wOnlyMin++;
       else if (hasR) rOnlyMin++;
     }
 
-    const wShared = unblinded.filter((f) => sharedCaseIds.has(f.case_id) && f.tool === "wachiman");
+    const wShared = unblinded.filter((f) => sharedCaseIds.has(f.case_id) && f.tool === wArm);
     const rShared = unblinded.filter((f) => sharedCaseIds.has(f.case_id) && f.tool === rival);
     const isNoise = (v: JudgedFinding["verdict"]) => v === "style-nit" || v === "false-positive";
 
     head_to_head.push({
+      wachiman_arm: wArm,
       rival,
       rival_models: tools[rival]?.models ?? [],
       shared_prs: sharedCaseIds.size,
@@ -337,6 +399,19 @@ export function computeModeAnalytics(
       wachiman_fp: wShared.filter((f) => f.verdict === "false-positive").length,
       rival_fp: rShared.filter((f) => f.verdict === "false-positive").length,
     });
+  };
+
+  for (const wArm of wachimanArms) {
+    for (const rival of rivalTools) {
+      comparePair(wArm, rival);
+    }
+  }
+  if (wachimanArms.length >= 2) {
+    // Compare latest Wachiman arm against each earlier Wachiman arm directly
+    const latestArm = primaryWachimanArm;
+    for (const otherArm of wachimanArms) {
+      if (otherArm !== latestArm) comparePair(latestArm, otherArm);
+    }
   }
 
   // Per-PR transparent ledger
@@ -354,10 +429,10 @@ export function computeModeAnalytics(
       );
       by_tool[tool] = { total: fs.length, high, minor, noise, fp, highlights };
     }
-    return { case_id: k.id, repo: k.repo, pr: k.pr, by_tool };
+    return { case_id: k.id, repo: k.repo, pr: k.pr, target_kind: k.target_kind, by_tool };
   });
 
-  // Diagnostic breakdowns across all important clusters
+  // Diagnostic breakdowns across all important clusters (measured for primaryWachimanArm)
   const by_defect_class: ModeAnalytics["by_defect_class"] = {};
   const by_evidence_location: ModeAnalytics["by_evidence_location"] = {};
   const by_difficulty: ModeAnalytics["by_difficulty"] = {};
@@ -375,7 +450,7 @@ export function computeModeAnalytics(
 
   const missed_important: ModeAnalytics["missed_important"] = [];
   for (const c of importantClusters.values()) {
-    const caught = c.tools.has("wachiman");
+    const caught = c.tools.has(primaryWachimanArm);
     bump(by_defect_class, c.defect_class, caught);
     bump(by_evidence_location, c.evidence_location, caught);
     bump(by_difficulty, `d${c.difficulty}`, caught);
@@ -396,37 +471,26 @@ export function computeModeAnalytics(
   }
   missed_important.sort((a, b) => b.difficulty - a.difficulty || a.case_id.localeCompare(b.case_id));
 
-  // Wachiman economics for this mode
+  // Wachiman economics for this mode (and per Wachiman arm when multi-arm)
   const modeCaseSet = new Set(modeKeys.map((k) => k.id));
-  const wRuns = wachimanSummaries.filter((s) => s.mode === mode && modeCaseSet.has(s.id));
-  let wachiman_economics: ModeAnalytics["wachiman_economics"] = null;
-  if (wRuns.length > 0) {
-    const n = wRuns.length;
-    const sumCost = wRuns.reduce((a, r) => a + r.cost_usd, 0);
-    const wImp = tools.wachiman?.important_clusters ?? 0;
-    const tiers: Record<string, number> = {};
-    for (const r of wRuns) tiers[r.tier] = (tiers[r.tier] ?? 0) + 1;
-
-    wachiman_economics = {
-      prs: n,
-      mean_cost_usd: Number((sumCost / n).toFixed(3)),
-      median_cost_usd: Number(median(wRuns.map((r) => r.cost_usd)).toFixed(3)),
-      cost_per_important_bug_usd: wImp > 0 ? Number((sumCost / wImp).toFixed(3)) : null,
-      mean_patrol_usd: Number((wRuns.reduce((a, r) => a + r.stage_costs.patrol_usd, 0) / n).toFixed(3)),
-      mean_squad_usd: Number(
-        (wRuns.reduce((a, r) => a + r.stage_costs.lead_usd + r.stage_costs.specialists_usd, 0) / n).toFixed(3),
-      ),
-      mean_verifier_usd: Number((wRuns.reduce((a, r) => a + r.stage_costs.verifier_usd, 0) / n).toFixed(3)),
-      mean_turns: Number((wRuns.reduce((a, r) => a + r.turns, 0) / n).toFixed(1)),
-      mean_wall_seconds: Math.round(wRuns.reduce((a, r) => a + r.wall_seconds, 0) / n),
-      tiers,
-      verifier_dropped_total: wRuns.reduce((a, r) => a + r.verifier_dropped, 0),
-      partial_runs: wRuns.filter((r) => r.partial).length,
-    };
+  let wachiman_economics_by_arm: Record<string, WachimanEconomics> | undefined;
+  if (opts?.wachimanSummariesByArm && Object.keys(opts.wachimanSummariesByArm).length > 0) {
+    wachiman_economics_by_arm = {};
+    for (const [arm, armRuns] of Object.entries(opts.wachimanSummariesByArm)) {
+      const filtered = armRuns.filter((s) => s.mode === mode && modeCaseSet.has(s.id));
+      const econ = computeEconomicsForRuns(filtered, tools[arm]?.important_clusters ?? 0);
+      if (econ) wachiman_economics_by_arm[arm] = econ;
+    }
   }
+  const primaryRuns =
+    opts?.wachimanSummariesByArm?.[primaryWachimanArm]?.filter((s) => s.mode === mode && modeCaseSet.has(s.id)) ??
+    wachimanSummaries.filter((s) => s.mode === mode && modeCaseSet.has(s.id));
+  const wachiman_economics = computeEconomicsForRuns(primaryRuns, tools[primaryWachimanArm]?.important_clusters ?? 0);
 
   return {
     mode,
+    target_kind: opts?.targetKindFilter ?? (mode === "target" ? "all" : undefined),
+    primary_wachiman_arm: primaryWachimanArm,
     pr_count: modeKeys.length,
     clean_pr_count: cleanCaseIds.size,
     total_important_clusters: importantClusters.size,
@@ -438,13 +502,92 @@ export function computeModeAnalytics(
     by_difficulty,
     missed_important,
     wachiman_economics,
+    wachiman_economics_by_arm,
     judge_cost_usd: Number(judgeCostUsd.toFixed(3)),
+  };
+}
+
+export function computeCrossJudgeAgreement(
+  keys: BlindKeyEntry[],
+  primaryByCase: Map<string, JudgePacketResult>,
+  crossByCase: Map<string, JudgePacketResult>,
+): CrossJudgeSummary | null {
+  const comparedCases = keys.filter((k) => primaryByCase.has(k.id) && crossByCase.has(k.id));
+  if (comparedCases.length === 0) return null;
+
+  let primaryModel = "unknown";
+  let crossModel = "unknown";
+  let findingsCompared = 0;
+  let exactMatches = 0;
+  let highBinaryMatches = 0;
+  let realVsNoiseMatches = 0;
+  const rows: CrossJudgeFindingComparison[] = [];
+
+  for (const k of comparedCases) {
+    const pRes = primaryByCase.get(k.id)!;
+    const cRes = crossByCase.get(k.id)!;
+    primaryModel = pRes.judge_model;
+    crossModel = cRes.judge_model;
+
+    const crossByFid = new Map(cRes.findings.map((f) => [f.finding_id, f]));
+    for (const pf of pRes.findings) {
+      const cf = crossByFid.get(pf.finding_id);
+      if (!cf) continue;
+      findingsCompared++;
+
+      const pHigh = isImportant(pf.verdict);
+      const cHigh = isImportant(cf.verdict);
+      const pReal = isReal(pf.verdict);
+      const cReal = isReal(cf.verdict);
+
+      if (pf.verdict === cf.verdict) exactMatches++;
+      if (pHigh === cHigh) highBinaryMatches++;
+      if (pReal === cReal) realVsNoiseMatches++;
+
+      let agreement: CrossJudgeFindingComparison["agreement"];
+      if (pf.verdict === cf.verdict) agreement = "exact";
+      else if (pHigh && cHigh) agreement = "both-high";
+      else if (pHigh !== cHigh) agreement = "disagree-high-vs-other";
+      else if (pReal && cReal) agreement = "both-real-diff-tier";
+      else if (!pReal && !cReal) agreement = "both-noise";
+      else agreement = "disagree-real-vs-noise";
+
+      if (pHigh || cHigh || pf.verdict !== cf.verdict) {
+        const armInfo = k.arms[pf.arm_label];
+        rows.push({
+          case_id: k.id,
+          mode: k.mode,
+          target_kind: k.target_kind,
+          repo: k.repo,
+          pr: k.pr,
+          finding_id: pf.finding_id,
+          arm_label: pf.arm_label,
+          tool: armInfo?.tool ?? pf.arm_label,
+          primary_verdict: pf.verdict,
+          cross_verdict: cf.verdict,
+          agreement,
+          primary_rationale: pf.rationale,
+          cross_rationale: cf.rationale,
+        });
+      }
+    }
+  }
+
+  return {
+    primary_model: primaryModel,
+    cross_model: crossModel,
+    cases_compared: comparedCases.length,
+    findings_compared: findingsCompared,
+    exact_verdict_agreement: findingsCompared > 0 ? Number((exactMatches / findingsCompared).toFixed(4)) : 1,
+    high_binary_agreement: findingsCompared > 0 ? Number((highBinaryMatches / findingsCompared).toFixed(4)) : 1,
+    real_vs_noise_agreement: findingsCompared > 0 ? Number((realVsNoiseMatches / findingsCompared).toFixed(4)) : 1,
+    high_or_disagreement_rows: rows,
   };
 }
 
 const pct = (v: number | null) => (v == null ? "n/a" : `${(v * 100).toFixed(0)}%`);
 
-export function renderMarkdownReport(sections: ModeAnalytics[]): string {
+export function renderMarkdownReport(sections: ModeAnalytics[], crossJudge?: CrossJudgeSummary | null): string {
   const out: string[] = [
     "# OSS Benchmark Analytics Report",
     "",
@@ -458,7 +601,11 @@ export function renderMarkdownReport(sections: ModeAnalytics[]): string {
     const title =
       s.mode === "representative"
         ? `Mode 1: Representative Sample (${s.pr_count} PRs, ${s.clean_pr_count} clean)`
-        : `Mode 2: Target Stress-Tests (${s.pr_count} PRs — diagnostic, not blended)`;
+        : s.target_kind === "escaped"
+          ? `Mode 2a: Target — Post-Merge Escaped Bugs (${s.pr_count} PRs, zero bot bias)`
+          : s.target_kind === "rival-challenge"
+            ? `Mode 2b: Target — Rival-Challenge P0/P1 Stress Tests (${s.pr_count} PRs, diagnostic only)`
+            : `Mode 2: Target Stress-Tests (${s.pr_count} PRs — diagnostic, not blended)`;
     out.push(`## ${title}`);
     out.push("");
     out.push(`- **Distinct Important+Critical bug clusters found by any reviewer:** ${s.total_important_clusters}`);
@@ -480,14 +627,25 @@ export function renderMarkdownReport(sections: ModeAnalytics[]): string {
     out.push("");
 
     if (s.head_to_head.length > 0) {
+      const multiW = new Set(s.head_to_head.map((h) => h.wachiman_arm)).size > 1;
       out.push("### Head-to-head: High vs Mid-Low vs Noise (paired on shared PRs)");
       out.push("");
-      out.push("| Rival | Rival Model / Plan | Shared PRs | High (Shared / W-Only / R-Only) | Mid-Low (Shared / W-Only / R-Only) | Total Findings (W vs R) | Noise: Style+FP (W vs R) |");
-      out.push("| --- | --- | ---: | --- | --- | --- | --- |");
-      for (const h of s.head_to_head) {
-        out.push(
-          `| ${h.rival} | ${h.rival_models.join(", ") || "unknown"} | ${h.shared_prs} | ${h.shared_important_clusters} / **+${h.wachiman_only_important}** / -${h.rival_only_important} | ${h.shared_minor_clusters} / +${h.wachiman_only_minor} / -${h.rival_only_minor} | ${h.wachiman_total_findings} vs ${h.rival_total_findings} | ${h.wachiman_noise} (${h.wachiman_fp} FP) vs ${h.rival_noise} (${h.rival_fp} FP) |`,
-        );
+      if (multiW) {
+        out.push("| Wachiman Arm | Rival / Peer | Rival Model / Plan | Shared PRs | High (Shared / W-Only / R-Only) | Mid-Low (Shared / W-Only / R-Only) | Total Findings (W vs R) | Noise: Style+FP (W vs R) |");
+        out.push("| --- | --- | --- | ---: | --- | --- | --- | --- |");
+        for (const h of s.head_to_head) {
+          out.push(
+            `| ${h.wachiman_arm ?? "wachiman"} | ${h.rival} | ${h.rival_models.join(", ") || "unknown"} | ${h.shared_prs} | ${h.shared_important_clusters} / **+${h.wachiman_only_important}** / -${h.rival_only_important} | ${h.shared_minor_clusters} / +${h.wachiman_only_minor} / -${h.rival_only_minor} | ${h.wachiman_total_findings} vs ${h.rival_total_findings} | ${h.wachiman_noise} (${h.wachiman_fp} FP) vs ${h.rival_noise} (${h.rival_fp} FP) |`,
+          );
+        }
+      } else {
+        out.push("| Rival | Rival Model / Plan | Shared PRs | High (Shared / W-Only / R-Only) | Mid-Low (Shared / W-Only / R-Only) | Total Findings (W vs R) | Noise: Style+FP (W vs R) |");
+        out.push("| --- | --- | ---: | --- | --- | --- | --- |");
+        for (const h of s.head_to_head) {
+          out.push(
+            `| ${h.rival} | ${h.rival_models.join(", ") || "unknown"} | ${h.shared_prs} | ${h.shared_important_clusters} / **+${h.wachiman_only_important}** / -${h.rival_only_important} | ${h.shared_minor_clusters} / +${h.wachiman_only_minor} / -${h.rival_only_minor} | ${h.wachiman_total_findings} vs ${h.rival_total_findings} | ${h.wachiman_noise} (${h.wachiman_fp} FP) vs ${h.rival_noise} (${h.rival_fp} FP) |`,
+          );
+        }
       }
       out.push("");
     }
@@ -496,7 +654,8 @@ export function renderMarkdownReport(sections: ModeAnalytics[]): string {
       out.push("### Per-PR transparent ledger");
       out.push("");
       for (const pr of s.per_pr_ledger) {
-        out.push(`#### \`${pr.case_id}\` (${pr.repo}#${pr.pr})`);
+        const tag = pr.target_kind ? ` [${pr.target_kind}]` : "";
+        out.push(`#### \`${pr.case_id}\` (${pr.repo}#${pr.pr})${tag}`);
         for (const [tool, info] of Object.entries(pr.by_tool)) {
           out.push(
             `- **${tool}:** ${info.total} total (**${info.high} High**, ${info.minor} Minor, ${info.noise} Noise / ${info.fp} FP)`,
@@ -507,7 +666,19 @@ export function renderMarkdownReport(sections: ModeAnalytics[]): string {
       }
     }
 
-    if (s.wachiman_economics) {
+    if (s.wachiman_economics_by_arm && Object.keys(s.wachiman_economics_by_arm).length > 1) {
+      out.push("### Wachiman arm economics & latency comparison");
+      out.push("");
+      out.push("| Arm | PRs | Mean $/PR | Median $/PR | $/High Bug | Patrol / Squad / Verifier | Turns/PR | Wall Time | Tiers | Verifier Drops |");
+      out.push("| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: |");
+      for (const [arm, e] of Object.entries(s.wachiman_economics_by_arm)) {
+        const tiersStr = Object.entries(e.tiers).map(([k, v]) => `${k}=${v}`).join(", ") || "none";
+        out.push(
+          `| ${arm} | ${e.prs} | $${e.mean_cost_usd.toFixed(2)} | $${e.median_cost_usd.toFixed(2)} | ${e.cost_per_important_bug_usd == null ? "n/a" : `$${e.cost_per_important_bug_usd.toFixed(2)}`} | $${e.mean_patrol_usd.toFixed(2)} / $${e.mean_squad_usd.toFixed(2)} / $${e.mean_verifier_usd.toFixed(2)} | ${e.mean_turns} | ${e.mean_wall_seconds}s | ${tiersStr} | ${e.verifier_dropped_total} |`,
+        );
+      }
+      out.push("");
+    } else if (s.wachiman_economics) {
       const e = s.wachiman_economics;
       out.push("### Wachiman cost, turns, and latency");
       out.push("");
@@ -527,7 +698,7 @@ export function renderMarkdownReport(sections: ModeAnalytics[]): string {
     }
 
     if (Object.keys(s.by_defect_class).length > 0) {
-      out.push("### Where Wachiman catches vs misses (Important+Critical clusters)");
+      out.push(`### Where ${s.primary_wachiman_arm ?? "Wachiman"} catches vs misses (Important+Critical clusters)`);
       out.push("");
       out.push("| Dimension | Bucket | Total | Wachiman Caught | Wachiman Missed | Catch Rate |");
       out.push("| --- | --- | ---: | ---: | ---: | ---: |");
@@ -557,22 +728,54 @@ export function renderMarkdownReport(sections: ModeAnalytics[]): string {
     }
   }
 
+  if (crossJudge) {
+    out.push("## Cross-Family Judge Verification");
+    out.push("");
+    out.push(`- **Primary judge:** \`${crossJudge.primary_model}\` · **Second judge:** \`${crossJudge.cross_model}\``);
+    out.push(`- **Coverage:** ${crossJudge.cases_compared} cases, ${crossJudge.findings_compared} paired findings`);
+    out.push(
+      `- **Agreement:** High-vs-non-High **${pct(crossJudge.high_binary_agreement)}** · Real-vs-Noise **${pct(crossJudge.real_vs_noise_agreement)}** · Exact verdict **${pct(crossJudge.exact_verdict_agreement)}**`,
+    );
+    out.push("");
+    if (crossJudge.high_or_disagreement_rows.length > 0) {
+      out.push("| Case | Finding | Tool | Primary | Second Judge | Agreement | Primary vs Second Rationale |");
+      out.push("| --- | --- | --- | --- | --- | --- | --- |");
+      for (const r of crossJudge.high_or_disagreement_rows) {
+        const rat = `${r.primary_rationale.slice(0, 80)} // ${r.cross_rationale.slice(0, 80)}`.replace(/\|/g, "\\|");
+        out.push(
+          `| \`${r.case_id}\` | \`${r.finding_id}\` | ${r.tool} | \`${r.primary_verdict}\` | \`${r.cross_verdict}\` | \`${r.agreement}\` | ${rat} |`,
+        );
+      }
+      out.push("");
+    }
+  }
+
   return out.join("\n").trimEnd() + "\n";
 }
 
-export function generateReport(opts: { outDir: string }): { markdownPath: string; jsonPath: string } {
+export function generateReport(opts: {
+  outDir: string;
+  wachimanArms?: Array<{ tool: ArmTool; runsDir: string }>;
+  primaryWachimanArm?: ArmTool;
+}): { markdownPath: string; jsonPath: string } {
   const keyPath = join(opts.outDir, "key", "key.json");
   const judgedDir = join(opts.outDir, "judged");
+  const crossJudgedDir = join(opts.outDir, "judged-cross");
   const summaryPath = join(opts.outDir, "wachiman-runs", "summary.json");
 
   const keyMap = JSON.parse(readFileSync(keyPath, "utf8")) as Record<string, BlindKeyEntry>;
   const keys = Object.values(keyMap);
 
   const judgedByCase = new Map<string, JudgePacketResult>();
+  const crossJudgedByCase = new Map<string, JudgePacketResult>();
   for (const k of keys) {
     const p = join(judgedDir, `${k.id}.json`);
     if (existsSync(p)) {
       judgedByCase.set(k.id, JSON.parse(readFileSync(p, "utf8")) as JudgePacketResult);
+    }
+    const cp = join(crossJudgedDir, `${k.id}.json`);
+    if (existsSync(cp)) {
+      crossJudgedByCase.set(k.id, JSON.parse(readFileSync(cp, "utf8")) as JudgePacketResult);
     }
   }
 
@@ -580,15 +783,48 @@ export function generateReport(opts: { outDir: string }): { markdownPath: string
     ? (JSON.parse(readFileSync(summaryPath, "utf8")) as WachimanRunSummary[])
     : [];
 
-  const sections: ModeAnalytics[] = [
-    computeModeAnalytics("representative", keys, judgedByCase, summaries),
-    computeModeAnalytics("target", keys, judgedByCase, summaries),
-  ];
+  let wachimanSummariesByArm: Record<string, WachimanRunSummary[]> | undefined;
+  if (opts.wachimanArms && opts.wachimanArms.length > 0) {
+    wachimanSummariesByArm = {};
+    for (const arm of opts.wachimanArms) {
+      const sp = join(arm.runsDir, "summary.json");
+      if (existsSync(sp)) {
+        wachimanSummariesByArm[arm.tool] = JSON.parse(readFileSync(sp, "utf8")) as WachimanRunSummary[];
+      }
+    }
+  }
 
-  const markdown = renderMarkdownReport(sections);
+  const hasEscaped = keys.some((k) => k.mode === "target" && k.target_kind === "escaped");
+  const hasRivalChallenge = keys.some((k) => k.mode === "target" && k.target_kind === "rival-challenge");
+  const commonOpts = { wachimanSummariesByArm, primaryWachimanArm: opts.primaryWachimanArm };
+
+  const sections: ModeAnalytics[] = [
+    computeModeAnalytics("representative", keys, judgedByCase, summaries, commonOpts),
+  ];
+  if (hasEscaped && hasRivalChallenge) {
+    sections.push(
+      computeModeAnalytics("target", keys, judgedByCase, summaries, { ...commonOpts, targetKindFilter: "escaped" }),
+    );
+    sections.push(
+      computeModeAnalytics("target", keys, judgedByCase, summaries, {
+        ...commonOpts,
+        targetKindFilter: "rival-challenge",
+      }),
+    );
+  } else {
+    sections.push(computeModeAnalytics("target", keys, judgedByCase, summaries, commonOpts));
+  }
+
+  const crossJudge = computeCrossJudgeAgreement(keys, judgedByCase, crossJudgedByCase);
+
+  const markdown = renderMarkdownReport(sections, crossJudge);
   const markdownPath = join(opts.outDir, "report.md");
   const jsonPath = join(opts.outDir, "analytics.json");
   writeFileSync(markdownPath, markdown, "utf8");
-  writeFileSync(jsonPath, JSON.stringify({ generated_at: new Date().toISOString(), sections }, null, 2) + "\n", "utf8");
+  writeFileSync(
+    jsonPath,
+    JSON.stringify({ generated_at: new Date().toISOString(), sections, cross_judge: crossJudge }, null, 2) + "\n",
+    "utf8",
+  );
   return { markdownPath, jsonPath };
 }

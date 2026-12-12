@@ -49,6 +49,12 @@ export function ensureRepoCommits(cacheRoot: string, repo: string, baseSha: stri
       if (!f.ok) throw new Error(`git fetch ${sha} failed for ${repo}: ${f.stderr}`);
     }
   }
+  const isAnc = runSync(["git", "-C", repoDir, "merge-base", "--is-ancestor", baseSha, headSha]);
+  if (!isAnc.ok) {
+    console.warn(
+      `[warn-base-drift] ${repo}: base_sha ${baseSha.slice(0, 10)} is not an ancestor of head_sha ${headSha.slice(0, 10)}; diff may include unrelated commits from main. Resolve base_sha via GitHub compare merge_base_commit.sha.`,
+    );
+  }
   return repoDir;
 }
 
@@ -147,6 +153,7 @@ export async function runWachimanBenchmark(opts: {
   manifestPath: string;
   outDir: string;
   wachimanBin: string;
+  runsSubdir?: string;
   cacheRoot?: string;
   modeFilter?: BenchmarkMode;
   profile?: string;
@@ -161,7 +168,7 @@ export async function runWachimanBenchmark(opts: {
   const allRows = parseManifestTsv(opts.manifestPath);
   const rows = opts.modeFilter ? allRows.filter((r) => r.mode === opts.modeFilter) : allRows;
 
-  const runsDir = join(opts.outDir, "wachiman-runs");
+  const runsDir = join(opts.outDir, opts.runsSubdir ?? "wachiman-runs");
   mkdirSync(runsDir, { recursive: true });
   const cacheRoot = opts.cacheRoot ?? join(tmpdir(), "wachiman-oss-bench-cache");
 

@@ -9,10 +9,10 @@ import {
   normalizeWachimanFinding,
   sanitizeForBlindJudge,
 } from "./bots.ts";
-import { parseJudgeJsonResponse } from "./judge.ts";
+import { parseJudgeJsonResponse, shouldRunCrossJudge } from "./judge.ts";
 import { formatManifestTsv, isEligibleRepresentativePr } from "./mine.ts";
 import { buildPacketMarkdown, deterministicShuffle, parseManifestTsv } from "./packets.ts";
-import { computeModeAnalytics, renderMarkdownReport } from "./report.ts";
+import { computeCrossJudgeAgreement, computeModeAnalytics, renderMarkdownReport } from "./report.ts";
 import { parseWachimanLogMetrics } from "./run.ts";
 import type { BlindKeyEntry, JudgePacketResult, ManifestRow, WachimanRunSummary } from "./types.ts";
 
@@ -376,5 +376,124 @@ describe("judge parsing & strict mode-separated analytics", () => {
     expect(md).toContain("Mode 1: Representative Sample");
     expect(md).toContain("Mode 2: Target Stress-Tests");
     expect(md).toContain("cross-file-contract");
+  });
+
+  test("supports multi-arm Wachiman comparison, escaped vs rival-challenge split, and cross-family judge agreement", () => {
+    const keys: BlindKeyEntry[] = [
+      {
+        id: "esc-1",
+        mode: "target",
+        target_kind: "escaped",
+        repo: "gofiber/fiber",
+        pr: 100,
+        seed: "s",
+        arms: {
+          "Arm A": { tool: "wachiman-beta3", model_disclosed: "wachiman@beta3" },
+          "Arm B": { tool: "wachiman-wave1", model_disclosed: "wachiman@wave1" },
+          "Arm C": { tool: "coderabbit", model_disclosed: "oss" },
+        },
+      },
+      {
+        id: "rc-1",
+        mode: "target",
+        target_kind: "rival-challenge",
+        repo: "browser-use/browser-use",
+        pr: 200,
+        seed: "s",
+        arms: {
+          "Arm A": { tool: "wachiman-beta3", model_disclosed: "wachiman@beta3" },
+          "Arm B": { tool: "wachiman-wave1", model_disclosed: "wachiman@wave1" },
+          "Arm C": { tool: "cubic", model_disclosed: "oss" },
+        },
+      },
+    ];
+
+    const primary = new Map<string, JudgePacketResult>([
+      [
+        "esc-1",
+        {
+          case_id: "esc-1",
+          judge_model: "claude-sonnet-5-5(high)",
+          cost_usd: 0.15,
+          duration_ms: 8000,
+          findings: [
+            { finding_id: "B-f01", arm_label: "Arm B", verdict: "real-critical", defect_class: "async-concurrency", evidence_location: "cross-file", difficulty: 4, actionability: "must-fix-before-merge", cluster_id: "c01", rationale: "race on map" },
+          ],
+        },
+      ],
+      [
+        "rc-1",
+        {
+          case_id: "rc-1",
+          judge_model: "claude-sonnet-5-5(high)",
+          cost_usd: 0.12,
+          duration_ms: 7000,
+          findings: [
+            { finding_id: "B-f01", arm_label: "Arm B", verdict: "real-important", defect_class: "security-auth", evidence_location: "in-diff", difficulty: 3, actionability: "must-fix-before-merge", cluster_id: "c01", rationale: "leak" },
+            { finding_id: "C-f01", arm_label: "Arm C", verdict: "real-important", defect_class: "security-auth", evidence_location: "in-diff", difficulty: 3, actionability: "must-fix-before-merge", cluster_id: "c01", rationale: "leak" },
+          ],
+        },
+      ],
+    ]);
+
+    const cross = new Map<string, JudgePacketResult>([
+      [
+        "esc-1",
+        {
+          case_id: "esc-1",
+          judge_model: "gpt-6.2-sol(high)",
+          cost_usd: 0,
+          duration_ms: 9000,
+          findings: [
+            { finding_id: "B-f01", arm_label: "Arm B", verdict: "real-important", defect_class: "async-concurrency", evidence_location: "cross-file", difficulty: 4, actionability: "must-fix-before-merge", cluster_id: "c01", rationale: "confirmed race" },
+          ],
+        },
+      ],
+      [
+        "rc-1",
+        {
+          case_id: "rc-1",
+          judge_model: "gpt-6.2-sol(high)",
+          cost_usd: 0,
+          duration_ms: 9000,
+          findings: [
+            { finding_id: "B-f01", arm_label: "Arm B", verdict: "real-important", defect_class: "security-auth", evidence_location: "in-diff", difficulty: 3, actionability: "must-fix-before-merge", cluster_id: "c01", rationale: "confirmed leak" },
+            { finding_id: "C-f01", arm_label: "Arm C", verdict: "real-minor", defect_class: "security-auth", evidence_location: "in-diff", difficulty: 3, actionability: "should-fix", cluster_id: "c01", rationale: "minor leak" },
+          ],
+        },
+      ],
+    ]);
+
+    expect(shouldRunCrossJudge(primary.get("esc-1")!, "target", 3)).toBe(true);
+
+    const esc = computeModeAnalytics("target", keys, primary, [], {
+      targetKindFilter: "escaped",
+      primaryWachimanArm: "wachiman-wave1",
+    });
+    const rc = computeModeAnalytics("target", keys, primary, [], {
+      targetKindFilter: "rival-challenge",
+      primaryWachimanArm: "wachiman-wave1",
+    });
+
+    expect(esc.pr_count).toBe(1);
+    expect(esc.tools["wachiman-wave1"]!.important_clusters).toBe(1);
+    expect(esc.tools["wachiman-beta3"]!.important_clusters).toBe(0);
+    // Pairwise wave1 vs beta3 comparison exists
+    expect(esc.head_to_head.some((h) => h.wachiman_arm === "wachiman-wave1" && h.rival === "wachiman-beta3" && h.wachiman_only_important === 1)).toBe(true);
+
+    expect(rc.pr_count).toBe(1);
+    expect(rc.tools["wachiman-wave1"]!.important_clusters).toBe(1);
+    expect(rc.tools.cubic!.important_clusters).toBe(1);
+
+    const xAgree = computeCrossJudgeAgreement(keys, primary, cross);
+    expect(xAgree).not.toBeNull();
+    expect(xAgree!.findings_compared).toBe(3);
+    expect(xAgree!.high_binary_agreement).toBeCloseTo(2 / 3, 3);
+    expect(xAgree!.real_vs_noise_agreement).toBe(1);
+
+    const md = renderMarkdownReport([esc, rc], xAgree);
+    expect(md).toContain("Mode 2a: Target — Post-Merge Escaped Bugs");
+    expect(md).toContain("Mode 2b: Target — Rival-Challenge P0/P1 Stress Tests");
+    expect(md).toContain("Cross-Family Judge Verification");
   });
 });
