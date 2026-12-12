@@ -1,0 +1,125 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `replay-1288` of varlock against 79fafc7ab0acd01adb34cc7ac4624adc60fdefa8 (merge-base 79fafc7)",
+    "repository": {
+      "name": "varlock"
+    },
+    "base": {
+      "sha": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8",
+      "ref": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8"
+    },
+    "head": {
+      "sha": "625088970427e379d290c2d210d3836b9902c48e",
+      "ref": "replay-1288"
+    },
+    "title": "replay-1288",
+    "description": "Share one in-flight resolution between concurrent ConfigItem.resolve() calls",
+    "author": "voiys"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.333",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      ".bumpy/concurrent-item-resolve.md",
+      "packages/varlock/src/env-graph/lib/config-item.ts",
+      "packages/varlock/src/env-graph/test/concurrent-resolve.test.ts"
+    ],
+    "reviewed": [
+      "packages/varlock/src/env-graph/lib/config-item.ts",
+      "packages/varlock/src/env-graph/test/concurrent-resolve.test.ts",
+      ".bumpy/concurrent-item-resolve.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/varlock/src/env-graph/test/concurrent-resolve.test.ts",
+      "line": 39,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Duplicate-warning test never produces a warning, so it passes without the fix",
+      "body": "The test claims to prove that APP_ENV is validated once and gets no repeated warnings. The schema sets `# @defaultSensitive=false` (line 16), so APP_ENV is not sensitive. In `_resolve`, the only warnings that validation appends are the sensitive-value ones: the 'too short to redact' and 'very short' warnings (config-item.ts:1261-1289) and the composite-unredactable warning (config-item.ts:1245-1257). All of them need `isSensitive`, so APP_ENV=dev most likely ends up with an empty `errors` array. `new Set([]).size === [].length` holds trivially, and the test passes with or without the `_resolveInFlight` guard. To make it exercise the bug, drop `@defaultSensitive=false` for APP_ENV (or mark it `@sensitive`) so the 3-char value triggers the short-value warning. Then assert that `errors` has exactly one entry, not just that its messages are unique.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/varlock/src/env-graph/lib/config-item.ts",
+      "line": 1059,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "Re-entrant resolve() of the same item now awaits itself instead of running through",
+      "body": "If `resolve()` is called again for the same item while it is already in flight, the call now joins `_resolveInFlight`. Before this change it ran through, because `isMetadataResolved` is set before the first await. A re-entrant call can happen when an item's own decorator uses `forEnv()` and that item is the `@currentEnv` flag item. For example, `APP_ENV` with `@required=forEnv(prod)` while `@currentEnv=$APP_ENV`. The path is `resolve` → `resolveMetadata` → `processRequired` → `forEnv.resolve` → `getCurrentEnv` (resolver.ts:244-248) → `resolveCurrentEnv` (data-source.ts:314-320) → `earlyResolve` → `resolve()`. The inner call then awaits the outer promise, which is awaiting the inner one, so the load hangs with no error. `forEnv`'s `process()` registers no dependency (resolver.ts:694-696), so the cycle check at env-graph.ts:766 would not catch it. I did not confirm that this config reaches the path, or that the old code handled it correctly. Is this self-reference case covered, or should it be rejected or guarded explicitly? A test for an item that is both the currentEnv flag and has a `forEnv` decorator would settle it.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "ConfigItem.resolve() now shares one in-flight promise across concurrent callers",
+      "location": "packages/varlock/src/env-graph/lib/config-item.ts:1058",
+      "status": "open",
+      "evidence": [
+        "packages/varlock/src/env-graph/lib/config-item.ts:1058-1067",
+        "packages/varlock/src/env-graph/lib/config-item.ts:491-503",
+        "packages/varlock/src/env-graph/lib/data-source.ts:314-320",
+        "packages/varlock/src/env-graph/lib/resolver.ts:244-248",
+        "packages/varlock/src/env-graph/lib/resolver.ts:694-699",
+        "packages/varlock/src/env-graph/lib/env-graph.ts:987"
+      ],
+      "equivalent_path": "Before: ConfigItem.resolve() ran in full per caller, with only the isResolved early return as a guard (config-item.ts:1085). Callers are resolveEnvValues (env-graph.ts:987) and earlyResolve (config-item.ts:502, reached via data-source.ts:318 and forEnv).",
+      "before_after": "Before: concurrent callers each ran the value resolver and validation until isResolved flipped. After: later callers get the same promise and `_resolveInFlight` is cleared in `finally`. reset=true bypasses the sharing and overwrites the slot.",
+      "visible_effect": "No duplicate resolver calls or validation warnings for the current-env item. CLI output is unchanged otherwise.",
+      "failure_mode": "If the shared run rejects, every joined caller rejects with it. The `finally` clears the slot, so a later call retries. A re-entrant call from inside the same run (the self-referencing forEnv case) would deadlock, because it waits on its own promise.",
+      "open_question": "Can an item's own decorators reach earlyResolve() of itself, or of an item that depends on it? That would make resolve() re-entrant and now hang. Is such a config rejected earlier?",
+      "candidates": [
+        "packages/varlock/src/env-graph/lib/graph-utils.ts",
+        "packages/varlock/src/env-graph/lib/decorators.ts"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The in-flight promise sharing in `ConfigItem.resolve` is a reasonable fix for concurrent resolution. There are two problems. The second test, 'is validated once', probably never produces a warning, because `@defaultSensitive=false` makes the short-value warnings unreachable, so it passes without the fix. A re-entrant `resolve()` on the same item (a currentEnv item whose own decorators use `forEnv`) would now await itself and hang. I could not confirm that config reaches that path. The bump file is fine.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 68,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 16,
+      "costUsd": 0.199126
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.199126,
+    "usage": {
+      "input": 16,
+      "output": 6931,
+      "cacheRead": 243215,
+      "cacheWrite": 42185
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 16,
+    "durationMs": 57069,
+    "stop": "complete",
+    "notices": []
+  }
+}
