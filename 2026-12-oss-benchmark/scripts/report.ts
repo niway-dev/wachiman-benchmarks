@@ -46,10 +46,10 @@ export interface ToolStats {
   important_clusters: number;
   /** Important clusters caught ONLY by this tool (no other arm in that PR caught them). */
   exclusive_important_clusters: number;
-  /** Precision over real findings: (critical + important + minor) / (total - unverifiable). */
-  precision_all_real: number;
-  /** High-signal precision: (critical + important) / (total - unverifiable). */
-  precision_important: number;
+  /** Precision over real findings: (critical + important + minor) / (total - unverifiable), null when 0 judged findings. */
+  precision_all_real: number | null;
+  /** High-signal precision: (critical + important) / (total - unverifiable), null when 0 judged findings. */
+  precision_important: number | null;
   fp_per_pr: number;
   /** Share of clean PRs (PRs with 0 real-critical/important clusters across all arms) with 0 FPs from this tool. */
   clean_pr_zero_fp_rate: number | null;
@@ -263,8 +263,8 @@ export function computeModeAnalytics(
       unverifiable,
       important_clusters: toolImportantClusters.length,
       exclusive_important_clusters: exclusive,
-      precision_all_real: denom > 0 ? (critical + important + minor) / denom : 1,
-      precision_important: denom > 0 ? (critical + important) / denom : 1,
+      precision_all_real: denom > 0 ? (critical + important + minor) / denom : null,
+      precision_important: denom > 0 ? (critical + important) / denom : null,
       fp_per_pr: toolCases.length > 0 ? false_positive / toolCases.length : 0,
       clean_pr_zero_fp_rate: cleanZeroFp,
     };
@@ -442,7 +442,7 @@ export function computeModeAnalytics(
   };
 }
 
-const pct = (v: number) => `${(v * 100).toFixed(0)}%`;
+const pct = (v: number | null) => (v == null ? "n/a" : `${(v * 100).toFixed(0)}%`);
 
 export function renderMarkdownReport(sections: ModeAnalytics[]): string {
   const out: string[] = [
