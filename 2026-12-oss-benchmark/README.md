@@ -1,0 +1,161 @@
+# Two-Mode OSS Benchmark Harness (`2026-12-oss-benchmark`)
+
+Automated, zero-leak, blind-judged benchmark harness for measuring **Wachiman** against live OSS
+reviews from **CodeRabbit**, **Greptile**, **Cubic**, and **Pullfrog** on public repositories with
+non-trivial production logic.
+
+## Why this benchmark exists (and why Martian is not enough)
+
+Martian's 50-PR set primarily measures diff-local High+Critical bugs (where Wachiman v1 already hits
+82% at $0.33/PR, while costing ~$48–60 per run including the Opus judge). Real-world engineering
+gaps live in cross-file contracts, async/concurrency interleavings, state transitions, and noisy
+false positives on routine PRs.
+
+This harness uses real OSS repositories where rival review bots already run in production, and
+enforces **two strictly separated measurement modes** so engineering stress-tests never contaminate
+headline quality comparisons:
+
+| Mode | How PRs enter | What it measures | Can be used for headline comparison? |
+| --- | --- | --- | --- |
+| **`representative`** | Consecutive merged PRs per repo that pass an **objective diff filter BEFORE reading any bot comments** (40–500 added lines, ≤15 files, non-docs/deps/generated). | Mutual recall, **Wachiman-only vs Rival-only** important bugs, precision, FP/PR, clean-PR 0-FP silence, cost/PR, latency. | **Yes.** |
+| **`target`** | **(a) `escaped`**: post-merge fix/revert bugs proven in git history (zero bot bias); **(b) `rival-challenge`**: hard bugs where a rival beat Wachiman. | Whether engine upgrades close specific hard defect classes (`cross-file-contract`, `async-concurrency`, difficulty 4–5). | **`escaped`: Yes (separately). `rival-challenge`: No (diagnostic only).** |
+
+> **Hard rule:** `scripts/report.ts` computes and renders `representative` and `target` in completely
+> separate sections and **never blends them into a single score**.
+
+---
+
+## Verified OSS Repository Registry ([`repos.tsv`](repos.tsv))
+
+All candidates below were probed live via `gh api` on recent merged PRs (2026-12-12) to confirm
+active bot reviews, exact GitHub bot logins, and disclosed model/plan metadata:
+
+| Repo | Lang | Bots verified | Disclosed model / plan note | Role |
+| --- | --- | --- | --- | --- |
+| `middleapi/orpc` | TS | **Pullfrog + CodeRabbit** (15/15 both) | Pullfrog OSS: `deepseek-v4.1-flash-1017`; CodeRabbit OSS | Core (head-to-head 3-way) |
+| `bunkerity/bunkerweb` | Python | **Pullfrog + CodeRabbit** (3/5 both) | Pullfrog OSS: `deepseek-v4.1-flash-1017`; CodeRabbit OSS | Core (security/WAF 3-way) |
+| `gofiber/fiber` | Go | **CodeRabbit** (15/15) | CodeRabbit OSS | Core (Go concurrency/HTTP) |
+| `biomejs/biome` | Rust | **CodeRabbit** (15/15) | CodeRabbit OSS | Core (Rust AST/compiler) |
+| `cline/cline` | TS | **Greptile** (12/12) | Greptile OSS | Core (async/agent state) |
+| `Infisical/infisical` | TS | **Greptile** (12/12) | Greptile OSS | Core (auth/RBAC/crypto) |
+| `browser-use/browser-use` | Python | **Cubic** (8/12) | Cubic OSS | Core (async browser state) |
+| `n8n-io/n8n` | TS | **Cubic** (6/12) | Cubic OSS | Core (workflow engine) |
+
+### Required Disclosure Rules (Anti-Bias / Credibility)
+
+1. **Pullfrog OSS model disclosure:** Every sampled Pullfrog OSS review ran on subsidized
+   **`deepseek-v4.1-flash-1017`**, *not* Claude Opus/Sonnet. Every report table prints `rival_models`
+   verbatim. Never compare Wachiman Sonnet 5.5 against Pullfrog OSS without naming DeepSeek Flash;
+   for a paid-tier Pullfrog comparison, rerun Pullfrog BYOK on the same model/snapshots.
+2. **Cold vs live deployment disclosure:** Live CodeRabbit, Greptile, and Cubic reviews may benefit
+   from repository memory (`Learnings`) or custom repo rules, while Wachiman runs cold on isolated
+   two-commit snapshots. That asymmetry is always stated explicitly — matching or beating a live bot
+   from cold state is a stronger result.
+3. **Zero leak:** `scripts/run.ts` and `scripts/judge.ts` both build fresh two-commit repositories
+   from `git archive base` -> `git archive head` so neither Wachiman nor the judge can see later fix
+   commits, PR threads, or git history after `head`.
+4. **Strict blinding:** `scripts/packets.ts` shuffles arms deterministically (`Arm A`, `Arm B`, ...),
+   strips all tool names, HTML badges (`pullfrog.com/badges`, `greptile-static-assets`), severity
+   tags (`P1`, `Major`, `Fix`, `Custom agent:`), AI-fix `<details>` blocks, `"Addressed in commit"`
+   markers, cost footers, and tier names, and **throws an error** if any leak pattern survives.
+
+---
+
+## Analytics Measured & Judge Rubric ([`prompts/judge.md`](prompts/judge.md))
+
+The blind judge reads the actual code at `head` (read-only `Read,Glob,Grep`, `--strict-mcp-config`)
+and outputs structured JSON for every anonymized finding:
+
+- **`verdict`**: `real-critical` | `real-important` | `real-minor` | `style-nit` | `false-positive` | `unverifiable`
+- **`defect_class`**: `cross-file-contract` | `async-concurrency` | `state-transition` | `error-handling` | `security-auth` | `data-integrity` | `api-spec-misuse` | `logic-edge-case` | `resource-leak` | `test-gap` | `other`
+- **`evidence_location`**: `in-diff` | `same-file-outside-diff` | `cross-file` | `external-api-or-runtime`
+- **`difficulty`**: `1` (obvious local) to `5` (subtle cross-file / multi-step interleaving)
+- **`actionability`**: `must-fix-before-merge` | `should-fix` | `nice-to-have` | `noise`
+- **`cluster_id`**: shared ID across arms when two findings describe the same root cause (`null` for FPs/nits)
+
+From those structured verdicts, `scripts/report.ts` produces **five core analytics**:
+1. **Important+Critical bug clusters caught** (distinct root causes, not raw comment count)
+2. **Head-to-head advantage matrix** (`Shared`, `Wachiman-Only`, `Rival-Only` on PRs where both ran)
+3. **Precision, FP/PR, and Clean-PR 0-FP rate** (share of clean PRs where the reviewer stayed silent)
+4. **Wachiman economics & speed** (`$/PR` mean/median, `$/important-bug`, Patrol/Squad/Verifier split, turns/PR, wall-clock seconds/PR, tier counts, verifier drops)
+5. **Engineering diagnostic matrix** (catch rate broken down by `defect_class`, `evidence_location`, and `difficulty`, plus the top 15 missed high-difficulty bugs ready for the next iteration)
+
+---
+
+## Cost & Weekly Quota Model (API-Equivalent Estimates)
+
+Assumes Wachiman v2 + Wave 1 (Sonnet 5.5 high, Sonnet verifier: **~$0.50–$0.75/PR** mixed average)
+and blind judge on Sonnet 5.5 high with `--strict-mcp-config` (**~$0.20–$0.35/PR**):
+
+| Run Scope | PRs | Wachiman Reviews | Blind Judge (Sonnet) | Total Est. (USD) | Est. Claude Max Weekly Quota | Wall Time |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| **Pilot** (`orpc` + `bunkerweb` + 1 Greptile + 1 Cubic) | 8 | ~$4.50 – $6.00 | ~$2.00 – $2.80 | **~$6.50 – $8.80** | ~2–4% (Max 20x) / ~5–8% (Max 5x) | ~25–35 min |
+| **Engineering Iteration** (4 repos × 5 PRs) | 20 | ~$11 – $15 | ~$4 – $7 | **~$15 – $22** | ~5–8% (Max 20x) / ~12–18% (Max 5x) | ~1–1.5 h |
+| **Full Public Benchmark** (6 repos × 5 rep + 10 target) | 40 | ~$22 – $32 | ~$8 – $14 | **~$30 – $46** | ~10–16% (Max 20x) / ~25–40% (Max 5x) | ~2–3 h |
+| **Extended Public Benchmark** (60 PRs) | 60 | ~$35 – $48 | ~$12 – $21 | **~$47 – $69** | ~15–24% (Max 20x) / ~35–55% (Max 5x) | ~3–4.5 h |
+
+> Always store raw run outputs outside this git repository (e.g. `~/Documents/Workspace/Personal/wachiman-data/oss-bench-<date>`)
+> and commit only curated manifests, anonymized reports, and scripts here.
+
+---
+
+## Automated One-Command Runbook
+
+All commands live in [`scripts/cli.ts`](scripts/cli.ts).
+
+### Step 1: Mine a representative pilot (no LLM calls, `$0`)
+
+```sh
+OUT="$HOME/Documents/Workspace/Personal/wachiman-data/oss-bench-pilot"
+
+bun 2026-12-oss-benchmark/scripts/cli.ts mine \
+  --repos middleapi/orpc:ts,bunkerity/bunkerweb:python,cline/cline:ts,browser-use/browser-use:python \
+  --per-repo 2 \
+  --out "$OUT"
+```
+
+Optional: append target stress-test PRs (stored as `mode=target`, never mixed into representative scores):
+
+```sh
+bun 2026-12-oss-benchmark/scripts/cli.ts mine-target \
+  --repo middleapi/orpc --pr 2595 --lang ts \
+  --kind rival-challenge --notes "hard cross-file bug" \
+  --out "$OUT"
+```
+
+### Step 2: Dry-run preview (verifies manifest & flags, `$0`)
+
+```sh
+bun 2026-12-oss-benchmark/scripts/cli.ts all \
+  --manifest "$OUT/manifest.tsv" \
+  --out "$OUT" \
+  --wachiman-bin "$HOME/Documents/Workspace/Personal/wachiman-workspace/wachiman/bin/wachiman.js" \
+  --verifier-model claude-sonnet-5-5 \
+  --max-spend-usd 10 \
+  --dry-run
+```
+
+### Step 3: Run the full automated pipeline (`run` -> `packets` -> `judge` -> `report`)
+
+```sh
+bun 2026-12-oss-benchmark/scripts/cli.ts all \
+  --manifest "$OUT/manifest.tsv" \
+  --out "$OUT" \
+  --wachiman-bin "$HOME/Documents/Workspace/Personal/wachiman-workspace/wachiman/bin/wachiman.js" \
+  --verifier-model claude-sonnet-5-5 \
+  --max-spend-usd 10 \
+  --judge-model claude-sonnet-5-5 \
+  --judge-max-spend-usd 5 \
+  --seed 2026-12-12
+```
+
+Or execute each stage individually (`run`, `packets`, `judge`, `report`). Existing PR outputs are
+kept by default so interrupted runs resume cleanly without re-spending. Outputs:
+- `$OUT/report.md` — full Markdown analytics report (mode-separated tables + missed-bug backlog)
+- `$OUT/analytics.json` — machine-readable JSON for dashboards or trend charts
+
+## Tests
+
+```sh
+bun test ./2026-12-oss-benchmark/scripts/harness.test.ts
+```
