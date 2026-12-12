@@ -1,0 +1,346 @@
+diff --git a/packages/mobile/app/settings/machine/[id]/index.tsx b/packages/mobile/app/settings/machine/[id]/index.tsx
+index 74c4f5b083..ef042ec3e0 100644
+--- a/packages/mobile/app/settings/machine/[id]/index.tsx
++++ b/packages/mobile/app/settings/machine/[id]/index.tsx
+@@ -6,7 +6,7 @@ import { forgetEnvironmentMachine } from "../../../../lib/environmentActions";
+ import { postEnvironmentNotice } from "../../../../lib/environmentNotice";
+ import { environmentStatus, FORGET_MACHINE_MESSAGE } from "../../../../lib/environmentView";
+ import { haptics } from "../../../../lib/haptics";
+-import { activeHost, loadHosts, type Host } from "../../../../lib/hosts";
++import { activeHost, followHostId, loadHosts, type Host } from "../../../../lib/hosts";
+ import { MachineDetail } from "../../../../lib/MachineDetail";
+ import { hostIdFromMachineRoute, machineRouteId } from "../../../../lib/machineRoute";
+ import { Spinner } from "../../../../lib/Spinner";
+@@ -38,16 +38,26 @@ export default function MachineDetailScreen() {
+ 	const [switching, setSwitching] = useState(false);
+ 	const [forgetting, setForgetting] = useState(false);
+ 
+-	// Read again on every return, so a save from the editor shows at once.
++	// The machines as the app knows them, keyed by id only, so a fleet poll
++	// doesn't read storage again but a machine adopting an id does.
++	const machineIds = hostStates.map((item) => item.hostId).join("\n");
++
++	// Read again on every return, so a save from the editor shows at once, and
++	// whenever the machines change. A machine with no id adopts one on its first
++	// connect, maybe while this page is open: the page follows it to that id, or
++	// Forget and Edit would act on an id no machine has any more.
+ 	const reload = useCallback(async () => {
+ 		try {
+ 			const [saved, selected] = await Promise.all([loadHosts(), activeHost()]);
+-			setHost(saved.find((candidate) => candidate.id === id) ?? null);
++			const current = id === null ? null : followHostId(id, saved);
++			if (current !== null && current !== id) router.setParams({ id: machineRouteId(current) });
++			setHost(saved.find((candidate) => candidate.id === current) ?? null);
+ 			setDefaultHostId(selected?.id ?? null);
+ 		} catch {
+ 			setHost((current) => current ?? null);
+ 		}
+-	}, [id]);
++	// eslint-disable-next-line react-hooks/exhaustive-deps -- machineIds is the trigger to read again
++	}, [id, machineIds, router]);
+ 	useFocusEffect(useCallback(() => { void reload(); }, [reload]));
+ 
+ 	// A forget can't be called back, so the page stays until it lands: no swipe
+@@ -59,9 +69,11 @@ export default function MachineDetailScreen() {
+ 		return () => { for (const screen of held) screen?.setOptions({ gestureEnabled: true }); };
+ 	}, [forgetting, navigation]);
+ 
++	// The machine's id as last read: the route's may name it before it adopted one.
++	const hostId = host?.id;
+ 	const edit = useCallback(() => {
+-		if (id !== null) router.push({ pathname: "/settings/machine/[id]/edit", params: { id: machineRouteId(id) } });
+-	}, [id, router]);
++		if (hostId !== undefined) router.push({ pathname: "/settings/machine/[id]/edit", params: { id: machineRouteId(hostId) } });
++	}, [hostId, router]);
+ 
+ 	// Titled for the machine. Memoized on the name, so a fleet poll that
+ 	// re-renders the page doesn't set the header's options again.
+diff --git a/packages/mobile/lib/environmentActions.test.ts b/packages/mobile/lib/environmentActions.test.ts
+index 50325e2030..a97a4cb8d0 100644
+--- a/packages/mobile/lib/environmentActions.test.ts
++++ b/packages/mobile/lib/environmentActions.test.ts
+@@ -11,6 +11,7 @@ const savedAsTyped = vi.hoisted(() => async (host: Host, config: { host: string;
+ const fixtures = vi.hoisted(() => ({
+ 	activeHostMetadata: vi.fn<() => Promise<{ id: string } | null>>(async () => null),
+ 	loadHosts: vi.fn<() => Promise<Host[]>>(async () => []),
++	currentHost: vi.fn(async (host: Host) => host),
+ 	forgetServer: vi.fn(async () => {}),
+ 	forgetPairedHost: vi.fn(async () => {}),
+ 	persist: vi.fn(savedAsTyped),
+@@ -29,6 +30,7 @@ vi.mock("./disconnect", () => ({ forgetServer: fixtures.forgetServer, forgetPair
+ vi.mock("./hosts", () => ({
+ 	activeHostMetadata: fixtures.activeHostMetadata,
+ 	loadHosts: fixtures.loadHosts,
++	currentHost: fixtures.currentHost,
+ 	renameHost: vi.fn(),
+ 	saveHost: vi.fn(),
+ 	updateHostAppearance: fixtures.updateHostAppearance,
+@@ -50,6 +52,7 @@ const b: Host = { ...a, id: "b", name: "B", token: "b-token", lastConnected: 1 }
+ beforeEach(() => {
+ 	for (const mock of Object.values(fixtures)) mock.mockReset();
+ 	fixtures.persist.mockImplementation(savedAsTyped);
++	fixtures.currentHost.mockImplementation(async (host: Host) => host);
+ });
+ 
+ describe("forgetting a machine", () => {
+@@ -85,6 +88,24 @@ describe("forgetting a machine", () => {
+ 		expect(result).toMatchObject({ wasDefault: false, notice: "A forgotten." });
+ 	});
+ 
++	// A machine with no id adopts one on its first connect, while its page may
++	// still hold the empty id: removing "" would forget nothing.
++	it("forgets the machine under the id it adopted after the page opened", async () => {
++		fixtures.currentHost.mockResolvedValue(a);
++		fixtures.activeHostMetadata.mockResolvedValue({ id: "a" });
++		fixtures.loadHosts.mockResolvedValue([b]);
++		const result = await forgetEnvironmentMachine({ ...a, id: "" }, null);
++		expect(fixtures.forgetServer).toHaveBeenCalledWith(a);
++		expect(result).toMatchObject({ wasDefault: true, notice: "A forgotten. B is now the default." });
++	});
++
++	// Nothing threw, but the machine is still saved: never say it was forgotten.
++	it("says so when the machine is still saved although nothing failed", async () => {
++		fixtures.activeHostMetadata.mockResolvedValue({ id: "b" });
++		fixtures.loadHosts.mockResolvedValue([a, b]);
++		await expect(forgetEnvironmentMachine(a, "b")).rejects.toEqual(new ForgetMachineError("This machine's saved connection couldn't be removed. Try again."));
++	});
++
+ 	it("reports a connection it couldn't remove, or saved machines it couldn't read", async () => {
+ 		fixtures.activeHostMetadata.mockResolvedValue({ id: "a" });
+ 		fixtures.forgetServer.mockRejectedValue(new Error("storage failed"));
+@@ -103,6 +124,15 @@ describe("saving a machine", () => {
+ 		config: { host: "10.0.0.2", httpPort: "3011", muxPort: "14801", secure: false, password: "a-token", hostId: "a", ...patch },
+ 	});
+ 
++	// The editor opened while the machine had no id; it adopted one since.
++	// Saving under the empty id would rename nothing and save a second machine.
++	it("saves to the machine under the id it adopted after the editor opened", async () => {
++		fixtures.currentHost.mockResolvedValue(a);
++		await saveEnvironmentMachine({ ...a, id: "" }, draft({}, "cloud"), "ios");
++		expect(fixtures.persist).toHaveBeenCalledWith(a, expect.anything(), "A", 0, expect.anything());
++		expect(fixtures.updateHostAppearance).toHaveBeenCalledWith("a", { symbol: "cloud" });
++	});
++
+ 	it("stores a new icon and says whether the route changed", async () => {
+ 		expect(await saveEnvironmentMachine(a, draft({}, "cloud"), "ios")).toEqual({ routeChanged: false });
+ 		expect(fixtures.updateHostAppearance).toHaveBeenCalledWith("a", { symbol: "cloud" });
+diff --git a/packages/mobile/lib/environmentActions.ts b/packages/mobile/lib/environmentActions.ts
+index 4900260fa6..cf0d7add95 100644
+--- a/packages/mobile/lib/environmentActions.ts
++++ b/packages/mobile/lib/environmentActions.ts
+@@ -4,7 +4,7 @@ import { resolveManualAddress } from "./connectionFields";
+ import { probeEndpoint } from "./connectRuntime";
+ import { forgetPairedHost, forgetServer } from "./disconnect";
+ import { MachineSaveError, type EnvironmentMachineDraft } from "./environmentEditor";
+-import { activeHostMetadata, loadHosts, renameHost, saveHost, updateHostAppearance, type Host } from "./hosts";
++import { activeHostMetadata, currentHost, loadHosts, renameHost, saveHost, updateHostAppearance, type Host } from "./hosts";
+ import { machineAppearance } from "./machineAppearance";
+ import { AccountManagedHostError, DifferentMachineError, persistManualHostEdit } from "./manualConnect";
+ import { IncompatibleHostVersionError } from "./race";
+@@ -21,10 +21,13 @@ import { IncompatibleHostVersionError } from "./race";
+  * than as a connection failure that would hide the saved route.
+  */
+ export async function saveEnvironmentMachine(
+-	host: Host,
++	opened: Host,
+ 	draft: EnvironmentMachineDraft,
+ 	platform: string,
+ ): Promise<{ routeChanged: boolean; appearanceError?: MachineSaveError }> {
++	// Opened before it adopted an id: saving under the empty one would rename
++	// nothing and store a second machine.
++	const host = await currentHost(opened);
+ 	const before = host.endpoints[draft.endpointIndex];
+ 	const appearanceChanged = machineAppearance(host).symbol !== draft.appearance.symbol;
+ 	let after: Host["endpoints"][number] | undefined;
+@@ -87,15 +90,17 @@ export type ForgottenMachine = {
+  * which account sync may have moved since, so the default is read from
+  * storage; the machine asked for is forgotten either way.
+  */
+-export async function forgetEnvironmentMachine(host: Host, knownDefaultId: string | null): Promise<ForgottenMachine> {
++export async function forgetEnvironmentMachine(opened: Host, knownDefaultId: string | null): Promise<ForgottenMachine> {
+ 	let selectedId = knownDefaultId;
+-	let failed = false;
++	let host = opened;
+ 	try {
++		// Opened before it adopted an id: removing the empty one forgets nothing.
++		host = await currentHost(opened);
+ 		selectedId = (await activeHostMetadata())?.id ?? null;
+ 		if (selectedId === host.id) await forgetServer(host);
+ 		else await forgetPairedHost(host);
+ 	} catch {
+-		failed = true;
++		// A step can fail after the machine was removed: the list below decides.
+ 	}
+ 	let remaining: Host[];
+ 	try {
+@@ -103,7 +108,8 @@ export async function forgetEnvironmentMachine(host: Host, knownDefaultId: strin
+ 	} catch {
+ 		throw new ForgetMachineError("The saved machines couldn't be read. Try again.");
+ 	}
+-	if (failed && remaining.some((candidate) => candidate.id === host.id)) {
++	// Still saved is never "forgotten", whether or not a step reported failing.
++	if (remaining.some((candidate) => candidate.id === host.id)) {
+ 		throw new ForgetMachineError("This machine's saved connection couldn't be removed. Try again.");
+ 	}
+ 	const wasDefault = selectedId === host.id;
+diff --git a/packages/mobile/lib/hosts.test.ts b/packages/mobile/lib/hosts.test.ts
+index f3c683cbad..34548f1344 100644
+--- a/packages/mobile/lib/hosts.test.ts
++++ b/packages/mobile/lib/hosts.test.ts
+@@ -360,6 +360,33 @@ describe("adopting an identity", () => {
+ 		expect(got[0].token).toBe("legacy-pw");
+ 	});
+ 
++	// A page opened on the machine while it had no id still holds the empty one
++	// after it connects; acting on it would forget or rename nothing.
++	it("follows a machine from no id to the one it adopted", async () => {
++		const { saveHost, adoptHostIdentity, loadHosts, followHostId } = await mod();
++		await saveHost({
++			id: "", name: "192.168.1.42", platform: "",
++			endpoints: [lan("192.168.1.42")], token: "legacy-pw", lastConnected: 1,
++		});
++		expect(followHostId("", await loadHosts())).toBe("");
++
++		await adoptHostIdentity("", "h_learned");
++
++		expect(followHostId("", await loadHosts())).toBe("h_learned");
++		expect(followHostId("h_other", await loadHosts())).toBe("h_other");
++	});
++
++	// Connect manually saves another id-less machine when its probe fails: that
++	// one is the empty id now, not the machine that adopted one before.
++	it("stops following once another machine has no id", async () => {
++		const { saveHost, adoptHostIdentity, loadHosts, followHostId } = await mod();
++		await saveHost({ id: "", name: "old", platform: "", endpoints: [lan("192.168.1.42")], token: "pw", lastConnected: 1 });
++		await adoptHostIdentity("", "h_learned");
++		await saveHost({ id: "", name: "new", platform: "", endpoints: [lan("192.168.1.50")], token: "pw2", lastConnected: 2 });
++
++		expect(followHostId("", await loadHosts())).toBe("");
++	});
++
+ 	it("leaves an already-identified machine alone", async () => {
+ 		const { saveHost, adoptHostIdentity, loadHosts } = await mod();
+ 		await saveHost({
+diff --git a/packages/mobile/lib/hosts.ts b/packages/mobile/lib/hosts.ts
+index 937500d097..7bb2bcac3e 100644
+--- a/packages/mobile/lib/hosts.ts
++++ b/packages/mobile/lib/hosts.ts
+@@ -330,6 +330,31 @@ export async function migrateLegacyConfig(): Promise<void> {
+ 	});
+ }
+ 
++/** The id the machine with no id adopted while the app ran, if it did. */
++let adoptedFromNoId: string | null = null;
++
++/**
++ * The id a machine held as `id` has now, among the `stored` machines.
++ *
++ * A page or action can hold a machine that had no id when it was read; the
++ * machine adopts one on its first connect (adoptHostIdentity). Acting on the
++ * empty id after that forgets or renames nothing, so the empty id follows the
++ * adopted one, unless a machine with no id is stored again (Connect manually
++ * saves one when its identity probe fails): the empty id names that one now.
++ */
++export function followHostId(id: string, stored: readonly { id: string }[]): string {
++	if (id !== "" || adoptedFromNoId === null || stored.some((host) => host.id === "")) return id;
++	return adoptedFromNoId;
++}
++
++/** The machine as saved now, for one read before it adopted an id. */
++export async function currentHost(host: Host): Promise<Host> {
++	if (host.id !== "") return host;
++	const stored = await loadHosts();
++	const id = followHostId(host.id, stored);
++	return id === host.id ? host : stored.find((candidate) => candidate.id === id) ?? host;
++}
++
+ /**
+  * Gives a migrated machine the identity it just reported.
+  *
+@@ -355,6 +380,7 @@ export async function adoptHostIdentity(oldId: string, hostId: string): Promise<
+ 		return stored.map((h) => (h.id === "" ? { ...h, id: hostId } : h));
+ 	});
+ 	if (!adopted) return;
++	adoptedFromNoId = hostId;
+ 	if (token) {
+ 		await SecureStore.setItemAsync(tokenKey(hostId), token);
+ 		await SecureStore.deleteItemAsync(tokenKey(""));
+diff --git a/packages/mobile/lib/machine-detail-screen.test.tsx b/packages/mobile/lib/machine-detail-screen.test.tsx
+index de23a3b7ba..6edd92eb12 100644
+--- a/packages/mobile/lib/machine-detail-screen.test.tsx
++++ b/packages/mobile/lib/machine-detail-screen.test.tsx
+@@ -19,6 +19,8 @@ const fixtures = vi.hoisted(() => ({
+ 	alert: vi.fn(),
+ 	push: vi.fn(),
+ 	back: vi.fn(),
++	setParams: vi.fn(),
++	followHostId: vi.fn((id: string, _stored: readonly { id: string }[]) => id),
+ 	setSheetOptions: vi.fn(),
+ 	setPageOptions: vi.fn(),
+ 	focused: { current: true },
+@@ -40,7 +42,7 @@ vi.mock("./headerPill", async () => {
+ vi.mock("expo-router", async () => {
+ 	const React = await import("react");
+ 	const host = (name: string) => ({ children, ...props }: { children?: React.ReactNode }) => React.createElement(name, props, children);
+-	const router = { push: fixtures.push, back: fixtures.back, canGoBack: () => true, replace: vi.fn() };
++	const router = { push: fixtures.push, back: fixtures.back, canGoBack: () => true, replace: vi.fn(), setParams: fixtures.setParams };
+ 	const navigation = { setOptions: fixtures.setPageOptions, getParent: () => ({ setOptions: fixtures.setSheetOptions }), isFocused: () => fixtures.focused.current };
+ 	return {
+ 		Stack: {
+@@ -76,7 +78,7 @@ vi.mock("expo-clipboard", () => ({ setStringAsync: fixtures.copy }));
+ vi.mock("./Toast", () => ({ ToastHost: "ToastHost" }));
+ vi.mock("./api", () => ({ ApiError: class ApiError extends Error {}, pingServer: fixtures.ping }));
+ vi.mock("./environmentActions", () => ({ forgetEnvironmentMachine: fixtures.forget }));
+-vi.mock("./hosts", () => ({ activeHost: fixtures.activeHost, loadHosts: fixtures.loadHosts }));
++vi.mock("./hosts", () => ({ activeHost: fixtures.activeHost, followHostId: fixtures.followHostId, loadHosts: fixtures.loadHosts }));
+ vi.mock("./store", () => ({
+ 	useApp: () => ({
+ 		hostStates: fixtures.hostStates,
+@@ -120,10 +122,12 @@ let renderer: ReactTestRenderer | undefined;
+ 
+ beforeEach(() => {
+ 	vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+-	for (const mock of [fixtures.loadHosts, fixtures.activeHost, fixtures.switchHost, fixtures.reloadConfig, fixtures.reloadHostMetadata, fixtures.refresh, fixtures.refreshHost, fixtures.configForHost, fixtures.ping, fixtures.forget, fixtures.alert, fixtures.push, fixtures.back, fixtures.setSheetOptions, fixtures.setPageOptions, fixtures.copy, ...Object.values(fixtures.haptics)]) mock.mockReset();
++	for (const mock of [fixtures.loadHosts, fixtures.activeHost, fixtures.switchHost, fixtures.reloadConfig, fixtures.reloadHostMetadata, fixtures.refresh, fixtures.refreshHost, fixtures.configForHost, fixtures.ping, fixtures.forget, fixtures.alert, fixtures.push, fixtures.back, fixtures.setParams, fixtures.setSheetOptions, fixtures.setPageOptions, fixtures.copy, ...Object.values(fixtures.haptics)]) mock.mockReset();
+ 	fixtures.focused.current = true;
+ 	fixtures.phoneOffline = false;
+ 	fixtures.routeId = "a";
++	fixtures.followHostId.mockReset();
++	fixtures.followHostId.mockImplementation((id: string) => id);
+ 	fixtures.platform.Version = 34;
+ 	fixtures.loadHosts.mockResolvedValue([a, b]);
+ 	fixtures.activeHost.mockResolvedValue(b);
+@@ -310,6 +314,33 @@ describe("a machine's page on iOS", () => {
+ 		expect(fixtures.push).toHaveBeenCalledWith({ pathname: "/settings/machine/[id]/edit", params: { id: "unidentified" } });
+ 	});
+ 
++	// It connects while its page is open and adopts an id (adoptHostIdentity).
++	// Holding the empty one, Forget removed nothing yet said it had, Edit found
++	// no machine, and the status went missing. The page follows it instead.
++	it("follows a machine with no id to the id it adopts while the page is open", async () => {
++		fixtures.routeId = "unidentified";
++		fixtures.loadHosts.mockResolvedValue([{ ...a, id: "" }, b]);
++		fixtures.activeHost.mockResolvedValue({ ...a, id: "" });
++		fixtures.hostStates = [{ hostId: "", connection: "connecting", loading: true, config: null }];
++		await open();
++		expect(byTestID("environment-forget-")).toBeTruthy();
++
++		fixtures.loadHosts.mockResolvedValue([a, b]);
++		fixtures.activeHost.mockResolvedValue(a);
++		fixtures.followHostId.mockImplementation((id: string) => id === "" ? "a" : id);
++		fixtures.hostStates = [{ hostId: "a", connection: "open", loading: false, config: onTailscale }];
++		await act(async () => renderer!.update(<MachineDetailScreen />));
++
++		expect(fixtures.setParams).toHaveBeenCalledWith({ id: "a" });
++		act(() => renderer!.root.findByType("StackToolbarButton" as never).props.onPress());
++		expect(fixtures.push).toHaveBeenCalledWith({ pathname: "/settings/machine/[id]/edit", params: { id: "a" } });
++		fixtures.forget.mockResolvedValue({ remaining: [b], nextDefault: b, wasDefault: true, notice: "Studio Mac forgotten. Dev is now the default." });
++		act(() => byTestID("environment-forget-a").props.onPress());
++		const buttons = fixtures.alert.mock.calls.at(-1)![2];
++		await act(async () => buttons.find((button: { text: string }) => button.text === "Forget").onPress());
++		expect(fixtures.forget).toHaveBeenCalledWith(a, "a");
++	});
++
+ 	it("says so when the machine is no longer paired", async () => {
+ 		fixtures.loadHosts.mockResolvedValue([b]);
+ 		await open();

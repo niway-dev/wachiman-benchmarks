@@ -1,0 +1,1193 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 4bc3a18071..b5fc466ca4 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -14363,6 +14363,46 @@ paths:
+         paint
+       tags:
+       - sessions
++  /api/v1/sessions/{sessionId}/workspace/paths:
++    get:
++      operationId: listSessionWorkspaceFilePaths
++      parameters:
++      - description: Session identifier, e.g. project-1.
++        in: path
++        name: sessionId
++        required: true
++        schema:
++          description: Session identifier, e.g. project-1.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ListWorkspaceFilePathsResponse'
++          description: OK
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: List the visible file paths in a session workspace, without per-file
++        status
++      tags:
++      - sessions
+   /api/v1/sessions/{sessionId}/workspace/resolve:
+     get:
+       operationId: resolveSessionWorkspacePath
+@@ -22010,6 +22050,21 @@ components:
+       required:
+       - shellTerminals
+       type: object
++    ListWorkspaceFilePathsResponse:
++      properties:
++        paths:
++          items:
++            type: string
++          type: array
++        sessionId:
++          type: string
++        truncated:
++          type: boolean
++      required:
++      - sessionId
++      - paths
++      - truncated
++      type: object
+     ListWorkspaceFilesResponse:
+       properties:
+         ahead:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 39c054eba1..6713c60699 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -474,6 +474,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersWorkspacePathResolutionResponse":          "WorkspacePathResolutionResponse",
+ 	"ControllersWorkspaceTreeQuery":                       "WorkspaceTreeQuery",
+ 	"ControllersListWorkspaceTreeResponse":                "ListWorkspaceTreeResponse",
++	"ControllersListWorkspaceFilePathsResponse":           "ListWorkspaceFilePathsResponse",
+ 	"ControllersWorkspaceTreeEntry":                       "WorkspaceTreeEntry",
+ 	"ControllersListEditorsResponse":                      "ListEditorsResponse",
+ 	"ControllersEditorSummary":                            "EditorSummary",
+@@ -3801,6 +3802,17 @@ func sessionOperations() []operation {
+ 				{http.StatusNotImplemented, envelope.APIError{}},
+ 			},
+ 		},
++		{
++			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/workspace/paths", id: "listSessionWorkspaceFilePaths", tag: "sessions",
++			summary:    "List the visible file paths in a session workspace, without per-file status",
++			pathParams: []any{controllers.SessionIDParam{}},
++			resps: []respUnit{
++				{http.StatusOK, controllers.ListWorkspaceFilePathsResponse{}},
++				{http.StatusNotFound, envelope.APIError{}},
++				{http.StatusInternalServerError, envelope.APIError{}},
++				{http.StatusNotImplemented, envelope.APIError{}},
++			},
++		},
+ 		{
+ 			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/pr/{prNumber}/files", id: "listSessionPRFiles", tag: "sessions",
+ 			summary:    "List the exact base-to-head changed files for an associated pull request",
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index d5a1f040fb..2313f717be 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -556,6 +556,13 @@ type ListWorkspaceTreeResponse struct {
+ 	Truncated bool                 `json:"truncated"`
+ }
+ 
++// ListWorkspaceFilePathsResponse is the body of GET /api/v1/sessions/{sessionId}/workspace/paths.
++type ListWorkspaceFilePathsResponse struct {
++	SessionID domain.SessionID `json:"sessionId"`
++	Paths     []string         `json:"paths"`
++	Truncated bool             `json:"truncated"`
++}
++
+ // WorkspaceTreeEntry is one immediate child of a listed directory.
+ type WorkspaceTreeEntry struct {
+ 	Name string                            `json:"name"`
+diff --git a/backend/internal/httpd/controllers/sessions.go b/backend/internal/httpd/controllers/sessions.go
+index fc11caf015..6cc1bcb5fd 100644
+--- a/backend/internal/httpd/controllers/sessions.go
++++ b/backend/internal/httpd/controllers/sessions.go
+@@ -146,6 +146,7 @@ type SessionService interface {
+ 	SearchWorkspaceContent(ctx context.Context, id domain.SessionID, query string) ([]sessionsvc.WorkspaceContentHit, error)
+ 	ResolveWorkspacePath(ctx context.Context, id domain.SessionID, rawPath string) (sessionsvc.WorkspacePathResolution, error)
+ 	ListWorkspaceTree(ctx context.Context, id domain.SessionID, path string) (sessionsvc.WorkspaceTree, error)
++	ListWorkspaceFilePaths(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceFilePaths, error)
+ 	InvalidateWorkspaceCache(id domain.SessionID)
+ 	Pin(ctx context.Context, id domain.SessionID) (domain.Session, error)
+ 	Unpin(ctx context.Context, id domain.SessionID) (domain.Session, error)
+@@ -258,6 +259,7 @@ func (c *SessionsController) Register(r chi.Router) {
+ 	r.Post("/sessions/{sessionId}/workspace/history/selection", c.getWorkspaceCommitSelection)
+ 	r.Get("/sessions/{sessionId}/workspace/branches", c.listWorkspaceBranches)
+ 	r.Get("/sessions/{sessionId}/workspace/files", c.listWorkspaceFiles)
++	r.Get("/sessions/{sessionId}/workspace/paths", c.listWorkspaceFilePaths)
+ 	r.Get("/sessions/{sessionId}/workspace/file", c.getWorkspaceFile)
+ 	r.Put("/sessions/{sessionId}/workspace/file", c.updateWorkspaceFile)
+ 	r.Get("/sessions/{sessionId}/workspace/file/blob", c.getWorkspaceFileBlob)
+@@ -1148,6 +1150,22 @@ func (c *SessionsController) listWorkspaceFiles(w http.ResponseWriter, r *http.R
+ 	envelope.WriteJSON(w, http.StatusOK, workspaceFilesResponse(files))
+ }
+ 
++func (c *SessionsController) listWorkspaceFilePaths(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/workspace/paths")
++		return
++	}
++	paths, err := c.Svc.ListWorkspaceFilePaths(r.Context(), sessionID(r))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	if paths.Paths == nil {
++		paths.Paths = []string{}
++	}
++	envelope.WriteJSON(w, http.StatusOK, ListWorkspaceFilePathsResponse{SessionID: paths.SessionID, Paths: paths.Paths, Truncated: paths.Truncated})
++}
++
+ func (c *SessionsController) getWorkspaceManifest(w http.ResponseWriter, r *http.Request) {
+ 	if c.Svc == nil {
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/sessions/{sessionId}/workspace/manifest")
+diff --git a/backend/internal/httpd/controllers/sessions_test.go b/backend/internal/httpd/controllers/sessions_test.go
+index 5381623978..ec79cb2235 100644
+--- a/backend/internal/httpd/controllers/sessions_test.go
++++ b/backend/internal/httpd/controllers/sessions_test.go
+@@ -879,6 +879,18 @@ func (f *fakeSessionService) SearchWorkspaceFiles(_ context.Context, id domain.S
+ 	return sessionsvc.WorkspaceFileSearch{SessionID: id, Query: query}, nil
+ }
+ 
++func (f *fakeSessionService) ListWorkspaceFilePaths(ctx context.Context, id domain.SessionID) (sessionsvc.WorkspaceFilePaths, error) {
++	files, err := f.ListWorkspaceFiles(ctx, id)
++	if err != nil {
++		return sessionsvc.WorkspaceFilePaths{}, err
++	}
++	var paths []string
++	for _, file := range files.Files {
++		paths = append(paths, file.Path)
++	}
++	return sessionsvc.WorkspaceFilePaths{SessionID: id, Paths: paths, Truncated: files.Truncated}, nil
++}
++
+ func (f *fakeSessionService) ListWorkspaceTree(_ context.Context, id domain.SessionID, path string) (sessionsvc.WorkspaceTree, error) {
+ 	f.workspaceTreePath = path
+ 	if f.workspaceErr != nil {
+@@ -3977,6 +3989,42 @@ func TestSessionsAPI_KillLeavesPreviewTeardownToSessionLifecycle(t *testing.T) {
+ 	}
+ }
+ 
++func TestSessionsAPI_ListWorkspaceFilePaths(t *testing.T) {
++	svc := newFakeSessionService()
++	svc.workspaceFiles = sessionsvc.WorkspaceFiles{
++		SessionID: "ao-1",
++		Files:     []sessionsvc.WorkspaceFileSummary{{Path: "README.md"}, {Path: "src/main.go"}},
++		Truncated: true,
++	}
++	srv := newSessionTestServer(t, svc)
++
++	body, status, headers := doRequest(t, srv, "GET", "/api/v1/sessions/ao-1/workspace/paths", "")
++	assertJSON(t, headers)
++	if status != http.StatusOK {
++		t.Fatalf("GET workspace paths = %d, want 200; body=%s", status, body)
++	}
++	var got struct {
++		SessionID string   `json:"sessionId"`
++		Paths     []string `json:"paths"`
++		Truncated bool     `json:"truncated"`
++	}
++	mustJSON(t, body, &got)
++	if got.SessionID != "ao-1" || !got.Truncated || len(got.Paths) != 2 || got.Paths[0] != "README.md" || got.Paths[1] != "src/main.go" {
++		t.Fatalf("response = %#v", got)
++	}
++
++	svc.workspaceFiles = sessionsvc.WorkspaceFiles{SessionID: "ao-1"}
++	body, status, _ = doRequest(t, srv, "GET", "/api/v1/sessions/ao-1/workspace/paths", "")
++	if status != http.StatusOK || !strings.Contains(string(body), `"paths":[]`) {
++		t.Fatalf("empty workspace = %d %s, want an empty paths array", status, body)
++	}
++
++	_, status, _ = doRequest(t, srv, "GET", "/api/v1/sessions/missing/workspace/paths", "")
++	if status != http.StatusNotFound {
++		t.Fatalf("unknown session = %d, want 404", status)
++	}
++}
++
+ func TestSessionsAPI_ListWorkspaceFiles(t *testing.T) {
+ 	svc := newFakeSessionService()
+ 	svc.workspaceFiles = sessionsvc.WorkspaceFiles{
+diff --git a/backend/internal/service/session/service_test.go b/backend/internal/service/session/service_test.go
+index af2c413c8d..62b16fcbc6 100644
+--- a/backend/internal/service/session/service_test.go
++++ b/backend/internal/service/session/service_test.go
+@@ -2497,7 +2497,7 @@ func TestAppendWorkspaceFilesWithCapEnforcesGlobalLimit(t *testing.T) {
+ 	existing := make([]WorkspaceFileSummary, maxWorkspaceFiles-1)
+ 	added := []WorkspaceFileSummary{{Path: "one.go"}, {Path: "two.go"}}
+ 
+-	got, truncated := appendWorkspaceFilesWithCap(existing, added, false)
++	got, truncated := appendWorkspaceFilesWithCap(existing, added, false, maxWorkspaceFiles)
+ 	if len(got) != maxWorkspaceFiles || !truncated {
+ 		t.Fatalf("len,truncated = %d,%v; want %d,true", len(got), truncated, maxWorkspaceFiles)
+ 	}
+diff --git a/backend/internal/service/session/workspace_file_paths.go b/backend/internal/service/session/workspace_file_paths.go
+new file mode 100644
+index 0000000000..ec7e878e4d
+--- /dev/null
++++ b/backend/internal/service/session/workspace_file_paths.go
+@@ -0,0 +1,197 @@
++package session
++
++import (
++	"context"
++	"fmt"
++	"sort"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++)
++
++// WorkspaceFilePaths lists the files ListWorkspaceFiles lists, by path only.
++type WorkspaceFilePaths struct {
++	SessionID domain.SessionID
++	Paths     []string
++	Truncated bool
++}
++
++const maxWorkspaceFilePaths = 20000
++
++type workspacePathSource struct {
++	root    string
++	prefix  string
++	exclude []string
++	resolve func(context.Context) workspaceCompareTarget
++}
++
++// ListWorkspaceFilePaths returns the session workspace's visible file paths
++// without reading each file or computing the Git review sections.
++func (s *Service) ListWorkspaceFilePaths(ctx context.Context, id domain.SessionID) (WorkspaceFilePaths, error) {
++	rec, sources, scratch, err := s.workspacePathSources(ctx, id)
++	if err != nil {
++		return WorkspaceFilePaths{}, err
++	}
++	if scratch {
++		files, truncated, err := scratchWorkspaceFiles(rec.Metadata.WorkspacePath)
++		if err != nil {
++			return WorkspaceFilePaths{}, err
++		}
++		paths := make([]string, len(files))
++		for i, file := range files {
++			paths[i] = file.Path
++		}
++		return WorkspaceFilePaths{SessionID: id, Paths: paths, Truncated: truncated}, nil
++	}
++	paths, truncated, err := s.workspaceSourcePaths(ctx, id, sources, maxWorkspaceFilePaths)
++	if err != nil {
++		return WorkspaceFilePaths{}, err
++	}
++	return WorkspaceFilePaths{SessionID: id, Paths: paths, Truncated: truncated}, nil
++}
++
++func (s *Service) workspacePathSources(ctx context.Context, id domain.SessionID) (domain.SessionRecord, []workspacePathSource, bool, error) {
++	rec, err := s.sessionWorkspaceRecord(ctx, id)
++	if err != nil {
++		return domain.SessionRecord{}, nil, false, err
++	}
++	project, projectOK, err := s.sessionProject(ctx, rec)
++	if err != nil {
++		return domain.SessionRecord{}, nil, false, err
++	}
++	projectKind := domain.ProjectKindSingleRepo
++	if isStandaloneScratchWorkspace(rec) {
++		projectKind = domain.ProjectKindScratch
++	}
++	if projectOK {
++		projectKind = project.Kind.WithDefault()
++	}
++	if projectKind == domain.ProjectKindScratch {
++		return rec, nil, true, nil
++	}
++	var rows []domain.SessionWorktreeRecord
++	if projectKind == domain.ProjectKindWorkspace {
++		rows, err = s.store.ListSessionWorktrees(ctx, rec.ID)
++		if err != nil {
++			return domain.SessionRecord{}, nil, false, fmt.Errorf("list workspace project rows: %w", err)
++		}
++	}
++	if len(rows) == 0 {
++		prs, err := s.workspaceComparePRs(ctx, rec.ID)
++		if err != nil {
++			return domain.SessionRecord{}, nil, false, err
++		}
++		resolve := func(rctx context.Context) workspaceCompareTarget {
++			return resolveWorkspaceCompare(rctx, rec.Metadata.WorkspacePath, rec.Metadata.DiffBaseSHA, rec.Metadata.DiffBaseRef, defaultBranchForProject(project, projectOK), prs)
++		}
++		return rec, []workspacePathSource{{root: rec.Metadata.WorkspacePath, resolve: resolve}}, false, nil
++	}
++	prefixes := workspaceProjectPrefixes(rec.Metadata.WorkspacePath, rows)
++	childPrefixes := nonEmptyWorkspacePrefixes(prefixes)
++	defaultBranch := defaultBranchForProject(project, true)
++	sources := make([]workspacePathSource, 0, len(rows))
++	for _, row := range rows {
++		if strings.TrimSpace(row.WorktreePath) == "" {
++			continue
++		}
++		prefix, ok := prefixes[row.RepoName]
++		if !ok {
++			continue
++		}
++		source := workspacePathSource{root: row.WorktreePath, prefix: prefix}
++		if prefix == "" {
++			source.exclude = childPrefixes
++		}
++		baseRef := row.BaseRef
++		if strings.TrimSpace(baseRef) == "" {
++			baseRef = defaultBranch
++		}
++		source.resolve = func(rctx context.Context) workspaceCompareTarget {
++			return resolveWorkspaceProjectCompare(rctx, row.WorktreePath, row.BaseSHA, baseRef)
++		}
++		sources = append(sources, source)
++	}
++	return rec, sources, false, nil
++}
++
++func (s *Service) workspaceSourcePaths(ctx context.Context, id domain.SessionID, sources []workspacePathSource, limit int) ([]string, bool, error) {
++	inventories := make([][]string, len(sources))
++	total := 0
++	for i, source := range sources {
++		parts, err := s.workspacePaths(ctx, id, source.root)
++		if err != nil {
++			return nil, false, err
++		}
++		inventories[i] = parts
++		total += len(parts)
++	}
++	var paths []string
++	truncated := false
++	for i, source := range sources {
++		var changed map[string]struct{}
++		if total > limit {
++			_, changes, err := s.resolveWorkspaceChanges(ctx, id, source.root, source.resolve)
++			if err != nil {
++				return nil, false, err
++			}
++			changed = changes.changedPaths()
++		}
++		merged, repoTruncated := mergeWorkspaceFilePaths(inventories[i], changed, limit)
++		repoPaths := make([]string, 0, len(merged))
++		for _, rel := range merged {
++			if !workspacePathExcluded(rel, source.exclude) {
++				repoPaths = append(repoPaths, joinWorkspaceRelative(source.prefix, rel))
++			}
++		}
++		paths, truncated = appendWorkspaceFilesWithCap(paths, repoPaths, truncated || repoTruncated, limit)
++	}
++	sort.Strings(paths)
++	return paths, truncated, nil
++}
++
++func workspacePathSourceFor(sources []workspacePathSource, path string) (workspacePathSource, string, bool) {
++	best := -1
++	for i, source := range sources {
++		if source.prefix != "" && !strings.HasPrefix(path, source.prefix+"/") {
++			continue
++		}
++		if best < 0 || len(source.prefix) > len(sources[best].prefix) {
++			best = i
++		}
++	}
++	if best < 0 {
++		return workspacePathSource{}, "", false
++	}
++	source := sources[best]
++	if source.prefix == "" {
++		return source, path, true
++	}
++	return source, strings.TrimPrefix(path, source.prefix+"/"), true
++}
++
++func (s *Service) workspaceSourceFileSummary(ctx context.Context, id domain.SessionID, sources []workspacePathSource, path string) (WorkspaceFileSummary, error) {
++	source, rel, ok := workspacePathSourceFor(sources, path)
++	if !ok {
++		return WorkspaceFileSummary{}, fmt.Errorf("no worktree owns workspace path %q", path)
++	}
++	_, changes, err := s.resolveWorkspaceChanges(ctx, id, source.root, source.resolve)
++	if err != nil {
++		return WorkspaceFileSummary{}, err
++	}
++	status := changes.statuses[rel]
++	if status == "" {
++		status = WorkspaceFileUnmodified
++	}
++	size, binary := workspaceFileSizeAndBinary(source.root, rel, status)
++	file := WorkspaceFileSummary{
++		Path:         path,
++		PreviousPath: joinWorkspaceRelative(source.prefix, changes.previous[rel]),
++		Status:       status,
++		Additions:    changes.counts[rel][0],
++		Deletions:    changes.counts[rel][1],
++		Size:         size,
++		Binary:       binary,
++	}
++	file.FileFingerprint = summaryFingerprint(file)
++	return file, nil
++}
+diff --git a/backend/internal/service/session/workspace_file_paths_test.go b/backend/internal/service/session/workspace_file_paths_test.go
+new file mode 100644
+index 0000000000..c9aaabbc76
+--- /dev/null
++++ b/backend/internal/service/session/workspace_file_paths_test.go
+@@ -0,0 +1,186 @@
++package session
++
++import (
++	"context"
++	"fmt"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++)
++
++func listedPaths(t *testing.T, svc *Service, id domain.SessionID) ([]string, map[string]WorkspaceFileSummary, bool) {
++	t.Helper()
++	files, err := svc.ListWorkspaceFiles(context.Background(), id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var paths []string
++	byPath := map[string]WorkspaceFileSummary{}
++	for _, file := range files.Files {
++		byPath[file.Path] = file
++		if file.Status != WorkspaceFileDeleted {
++			paths = append(paths, file.Path)
++		}
++	}
++	slices.Sort(paths)
++	return paths, byPath, files.Truncated
++}
++
++func TestListWorkspaceFilePathsMatchesFullListWithoutDeletions(t *testing.T) {
++	repo := newWorkspaceRepo(t)
++	writeWorkspaceFile(t, repo, "README.md", "changed\n")
++	writeWorkspaceFile(t, repo, "notes/new.txt", "untracked\n")
++	writeWorkspaceFile(t, repo, "node_modules/pkg/index.js", "ignored\n")
++	runGit(t, repo, "rm", "-q", "src/app.go")
++	svc := workspaceReviewService(t, repo)
++
++	got, err := svc.ListWorkspaceFilePaths(context.Background(), "ao-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	want, _, truncated := listedPaths(t, svc, "ao-1")
++	if !slices.Equal(got.Paths, want) || got.Truncated != truncated {
++		t.Fatalf("paths = %v truncated=%v, want %v truncated=%v", got.Paths, got.Truncated, want, truncated)
++	}
++	if !slices.Contains(got.Paths, "notes/new.txt") || slices.Contains(got.Paths, "src/app.go") || slices.Contains(got.Paths, "node_modules/pkg/index.js") {
++		t.Fatalf("paths = %v, want the untracked file and neither the deleted nor the ignored one", got.Paths)
++	}
++}
++
++func TestListWorkspaceFilePathsListsPastTheFileBrowserCap(t *testing.T) {
++	repo := newWorkspaceRepo(t)
++	for i := 0; i < maxWorkspaceFiles+20; i++ {
++		writeWorkspaceFile(t, repo, fmt.Sprintf("many/file-%05d.txt", i), "x\n")
++	}
++	writeWorkspaceFile(t, repo, "zz/late.txt", "x\n")
++	svc := workspaceReviewService(t, repo)
++
++	got, err := svc.ListWorkspaceFilePaths(context.Background(), "ao-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got.Truncated || len(got.Paths) != maxWorkspaceFiles+24 || !slices.Contains(got.Paths, "zz/late.txt") {
++		t.Fatalf("truncated=%v len=%d, want every visible file", got.Truncated, len(got.Paths))
++	}
++	search, err := svc.SearchWorkspaceFiles(context.Background(), "ao-1", "zz/late", "", 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(search.Results) != 1 || search.Truncated {
++		t.Fatalf("search = %#v, want the file past the file browser cap", search)
++	}
++}
++
++func TestWorkspaceSourcePathsKeepsChangedFilesWhenCapped(t *testing.T) {
++	repo := newWorkspaceRepo(t)
++	for i := 0; i < 20; i++ {
++		writeWorkspaceFile(t, repo, fmt.Sprintf("many/file-%02d.txt", i), "x\n")
++	}
++	writeWorkspaceFile(t, repo, "zz/late.txt", "before\n")
++	runGit(t, repo, "add", ".")
++	runGit(t, repo, "commit", "-q", "-m", "many")
++	writeWorkspaceFile(t, repo, "zz/late.txt", "after\n")
++	svc := workspaceReviewService(t, repo)
++	_, sources, _, err := svc.workspacePathSources(context.Background(), "ao-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	paths, truncated, err := svc.workspaceSourcePaths(context.Background(), "ao-1", sources, 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !truncated || len(paths) != 10 || !slices.Contains(paths, "zz/late.txt") {
++		t.Fatalf("paths = %v truncated=%v, want 10 paths that keep the changed file", paths, truncated)
++	}
++}
++
++func TestListWorkspaceFilePathsPrefixesWorkspaceChildRepos(t *testing.T) {
++	root := newWorkspaceRepo(t)
++	rootBase := strings.TrimSpace(runGit(t, root, "rev-parse", "HEAD"))
++	alpha := workspaceChildRepo(t, root, "alpha", "package alpha\n")
++	alphaBase := strings.TrimSpace(runGit(t, alpha, "rev-parse", "HEAD"))
++	writeWorkspaceFile(t, alpha, "service.go", "package alpha\n\nfunc Changed() {}\n")
++	writeWorkspaceFile(t, alpha, "added.txt", "new\n")
++	st := newFakeStore()
++	st.projects["ws"] = domain.ProjectRecord{ID: "ws", Kind: domain.ProjectKindWorkspace}
++	st.sessions["ws-1"] = domain.SessionRecord{ID: "ws-1", ProjectID: "ws", Metadata: domain.SessionMetadata{WorkspacePath: root}}
++	st.worktrees["ws-1"] = []domain.SessionWorktreeRecord{
++		{SessionID: "ws-1", RepoName: domain.RootWorkspaceRepoName, WorktreePath: root, BaseSHA: rootBase},
++		{SessionID: "ws-1", RepoName: "alpha", WorktreePath: alpha, BaseSHA: alphaBase},
++	}
++	svc := &Service{store: st}
++
++	got, err := svc.ListWorkspaceFilePaths(context.Background(), "ws-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	want, byPath, _ := listedPaths(t, svc, "ws-1")
++	if !slices.Equal(got.Paths, want) || !slices.Contains(got.Paths, "alpha/service.go") || !slices.Contains(got.Paths, "README.md") {
++		t.Fatalf("paths = %v, want %v", got.Paths, want)
++	}
++
++	search, err := svc.SearchWorkspaceFiles(context.Background(), "ws-1", "alpha/", "", 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(search.Results) != 2 {
++		t.Fatalf("search results = %#v, want both alpha files", search.Results)
++	}
++	for _, result := range search.Results {
++		full := byPath[result.Path]
++		if result.Status != full.Status || result.Size != full.Size || result.Binary != full.Binary || result.FileFingerprint != full.FileFingerprint {
++			t.Fatalf("search result %#v differs from the full list row %#v", result, full)
++		}
++	}
++}
++
++func TestSearchWorkspaceFilesMatchesFullListDetails(t *testing.T) {
++	repo := newWorkspaceRepo(t)
++	writeWorkspaceFile(t, repo, "src/app.go", "package main\n\nfunc main() {}\n")
++	writeWorkspaceFile(t, repo, "src/image.bin", "\x00\x01\x02")
++	writeWorkspaceFile(t, repo, "src/new.go", "package main\n")
++	svc := workspaceReviewService(t, repo)
++
++	search, err := svc.SearchWorkspaceFiles(context.Background(), "ao-1", "src/", "", 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, byPath, _ := listedPaths(t, svc, "ao-1")
++	if len(search.Results) != 3 {
++		t.Fatalf("search results = %#v, want three src files", search.Results)
++	}
++	for _, result := range search.Results {
++		full := byPath[result.Path]
++		if result.Status != full.Status || result.Size != full.Size || result.Binary != full.Binary || result.FileFingerprint != full.FileFingerprint {
++			t.Fatalf("search result %#v differs from the full list row %#v", result, full)
++		}
++	}
++}
++
++func TestListWorkspaceFilePathsScratch(t *testing.T) {
++	root := t.TempDir()
++	writeWorkspaceFile(t, root, "a.txt", "a\n")
++	writeWorkspaceFile(t, root, "nested/b.txt", "b\n")
++	st := newFakeStore()
++	st.projects["scratch"] = domain.ProjectRecord{ID: "scratch", Kind: domain.ProjectKindScratch}
++	st.sessions["scratch-1"] = domain.SessionRecord{ID: "scratch-1", ProjectID: "scratch", Metadata: domain.SessionMetadata{WorkspacePath: root}}
++	svc := &Service{store: st}
++
++	got, err := svc.ListWorkspaceFilePaths(context.Background(), "scratch-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := []string{"a.txt", "nested/b.txt"}; !slices.Equal(got.Paths, want) {
++		t.Fatalf("paths = %v, want %v", got.Paths, want)
++	}
++	search, err := svc.SearchWorkspaceFiles(context.Background(), "scratch-1", "b.txt", "", 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(search.Results) != 1 || search.Results[0].Path != "nested/b.txt" || search.Results[0].FileFingerprint == "" {
++		t.Fatalf("scratch search = %#v", search.Results)
++	}
++}
+diff --git a/backend/internal/service/session/workspace_files.go b/backend/internal/service/session/workspace_files.go
+index 367c821c35..bbfffdc777 100644
+--- a/backend/internal/service/session/workspace_files.go
++++ b/backend/internal/service/session/workspace_files.go
+@@ -1098,7 +1098,7 @@ func (s *Service) listWorkspaceProjectFiles(ctx context.Context, rec domain.Sess
+ 			return WorkspaceFiles{}, err
+ 		}
+ 		compares = append(compares, compare)
+-		files, truncated = appendWorkspaceFilesWithCap(files, repoFiles, truncated)
++		files, truncated = appendWorkspaceFilesWithCap(files, repoFiles, truncated, maxWorkspaceFiles)
+ 		truncated = truncated || repoTruncated
+ 		if uncommittedErr == nil {
+ 			var repoUncommitted []WorkspaceFileSummary
+@@ -1173,8 +1173,8 @@ func (s *Service) resolveWorkspaceProjectFileTarget(ctx context.Context, rec dom
+ 	return workspaceFileTarget{root: row.WorktreePath, prefix: prefix, rel: repoRel, compare: compare, changes: changes}, nil
+ }
+ 
+-func appendWorkspaceFilesWithCap(files, repoFiles []WorkspaceFileSummary, truncated bool) ([]WorkspaceFileSummary, bool) {
+-	remaining := maxWorkspaceFiles - len(files)
++func appendWorkspaceFilesWithCap[T any](files, repoFiles []T, truncated bool, limit int) ([]T, bool) {
++	remaining := limit - len(files)
+ 	if remaining <= 0 {
+ 		if len(repoFiles) > 0 {
+ 			truncated = true
+@@ -1213,7 +1213,7 @@ func (s *Service) workspaceFileSummariesCached(
+ 	if err := g.Wait(); err != nil {
+ 		return nil, false, workspaceCompareTarget{}, err
+ 	}
+-	paths, truncated := mergeWorkspaceFilePaths(lsParts, changes.changedPaths())
++	paths, truncated := mergeWorkspaceFilePaths(lsParts, changes.changedPaths(), maxWorkspaceFiles)
+ 	files := buildWorkspaceFileSummaries(root, prefix, excludePrefixes, paths, changes)
+ 	return files, truncated, compare, nil
+ }
+@@ -1810,7 +1810,7 @@ func gitLsFilesParts(ctx context.Context, root string) ([]string, error) {
+ 	return splitNUL(out), nil
+ }
+ 
+-func mergeWorkspaceFilePaths(parts []string, extraPaths map[string]struct{}) ([]string, bool) {
++func mergeWorkspaceFilePaths(parts []string, extraPaths map[string]struct{}, limit int) ([]string, bool) {
+ 	paths := make([]string, 0, len(parts))
+ 	seen := map[string]struct{}{}
+ 	truncated := false
+@@ -1823,7 +1823,7 @@ func mergeWorkspaceFilePaths(parts []string, extraPaths map[string]struct{}) ([]
+ 			return
+ 		}
+ 		seen[rel] = struct{}{}
+-		if len(paths) >= maxWorkspaceFiles {
++		if len(paths) >= limit {
+ 			truncated = true
+ 			return
+ 		}
+diff --git a/backend/internal/service/session/workspace_manifest.go b/backend/internal/service/session/workspace_manifest.go
+index 91e386c171..8f96b940a2 100644
+--- a/backend/internal/service/session/workspace_manifest.go
++++ b/backend/internal/service/session/workspace_manifest.go
+@@ -73,7 +73,7 @@ func (s *Service) gitWorkspaceManifest(
+ 	if err != nil {
+ 		return WorkspaceManifest{}, err
+ 	}
+-	paths, truncated := mergeWorkspaceFilePaths(nil, changes.changedPaths())
++	paths, truncated := mergeWorkspaceFilePaths(nil, changes.changedPaths(), maxWorkspaceFiles)
+ 	files := buildWorkspaceFileSummaries(root, prefix, excludePrefixes, paths, changes)
+ 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+ 	manifest := WorkspaceManifest{
+@@ -158,10 +158,10 @@ func (s *Service) workspaceProjectManifest(ctx context.Context, rec domain.Sessi
+ 		if err != nil {
+ 			return WorkspaceManifest{}, err
+ 		}
+-		paths, repoTruncated := mergeWorkspaceFilePaths(nil, changes.changedPaths())
++		paths, repoTruncated := mergeWorkspaceFilePaths(nil, changes.changedPaths(), maxWorkspaceFiles)
+ 		repoFiles := buildWorkspaceFileSummaries(row.WorktreePath, prefix, exclude, paths, changes)
+ 		compares = append(compares, compare)
+-		files, truncated = appendWorkspaceFilesWithCap(files, repoFiles, truncated)
++		files, truncated = appendWorkspaceFilesWithCap(files, repoFiles, truncated, maxWorkspaceFiles)
+ 		truncated = truncated || repoTruncated
+ 		if uncommittedErr == nil {
+ 			var repoUncommitted []WorkspaceFileSummary
+diff --git a/backend/internal/service/session/workspace_review.go b/backend/internal/service/session/workspace_review.go
+index fe0e56ef70..847ca803a4 100644
+--- a/backend/internal/service/session/workspace_review.go
++++ b/backend/internal/service/session/workspace_review.go
+@@ -646,17 +646,33 @@ func (s *Service) SearchWorkspaceFiles(ctx context.Context, id domain.SessionID,
+ 		}
+ 		offset = parsed
+ 	}
+-	files, err := s.ListWorkspaceFiles(ctx, id)
++	rec, sources, scratch, err := s.workspacePathSources(ctx, id)
+ 	if err != nil {
+ 		return WorkspaceFileSearch{}, err
+ 	}
++	var paths []string
++	var truncated bool
++	var scratchFiles map[string]WorkspaceFileSummary
++	if scratch {
++		files, scratchTruncated, err := scratchWorkspaceFiles(rec.Metadata.WorkspacePath)
++		if err != nil {
++			return WorkspaceFileSearch{}, err
++		}
++		scratchFiles = make(map[string]WorkspaceFileSummary, len(files))
++		for _, file := range finalizeWorkspaceFiles(WorkspaceFiles{Files: files}).Files {
++			scratchFiles[file.Path] = file
++			paths = append(paths, file.Path)
++		}
++		truncated = scratchTruncated
++	} else if paths, truncated, err = s.workspaceSourcePaths(ctx, id, sources, maxWorkspaceFilePaths); err != nil {
++		return WorkspaceFileSearch{}, err
++	}
+ 	needle := strings.ToLower(query)
+-	matches := make([]WorkspaceFileSearchResult, 0)
+-	for _, file := range files.Files {
+-		if !strings.Contains(strings.ToLower(file.Path), needle) {
+-			continue
++	matches := make([]string, 0)
++	for _, path := range paths {
++		if strings.Contains(strings.ToLower(path), needle) {
++			matches = append(matches, path)
+ 		}
+-		matches = append(matches, WorkspaceFileSearchResult{Path: file.Path, Status: file.Status, Size: file.Size, Binary: file.Binary, FileFingerprint: file.FileFingerprint})
+ 	}
+ 	if offset > len(matches) {
+ 		offset = len(matches)
+@@ -665,7 +681,17 @@ func (s *Service) SearchWorkspaceFiles(ctx context.Context, id domain.SessionID,
+ 	if end > len(matches) {
+ 		end = len(matches)
+ 	}
+-	result := WorkspaceFileSearch{SessionID: id, Query: query, Results: matches[offset:end], Truncated: files.Truncated}
++	results := make([]WorkspaceFileSearchResult, 0, end-offset)
++	for _, path := range matches[offset:end] {
++		file, ok := scratchFiles[path]
++		if !ok {
++			if file, err = s.workspaceSourceFileSummary(ctx, id, sources, path); err != nil {
++				return WorkspaceFileSearch{}, err
++			}
++		}
++		results = append(results, WorkspaceFileSearchResult{Path: file.Path, Status: file.Status, Size: file.Size, Binary: file.Binary, FileFingerprint: file.FileFingerprint})
++	}
++	result := WorkspaceFileSearch{SessionID: id, Query: query, Results: results, Truncated: truncated}
+ 	if end < len(matches) {
+ 		result.NextCursor = strconv.Itoa(end)
+ 	}
+diff --git a/backend/internal/service/session/workspace_tree.go b/backend/internal/service/session/workspace_tree.go
+index 8e77a8b178..e817eb50f5 100644
+--- a/backend/internal/service/session/workspace_tree.go
++++ b/backend/internal/service/session/workspace_tree.go
+@@ -123,7 +123,7 @@ func (s *Service) workspaceTreeChildrenCached(
+ 	if err := g.Wait(); err != nil {
+ 		return nil, false, err
+ 	}
+-	paths, truncated := mergeWorkspaceFilePaths(lsParts, changes.changedPaths())
++	paths, truncated := mergeWorkspaceFilePaths(lsParts, changes.changedPaths(), maxWorkspaceFiles)
+ 	entries := buildWorkspaceTreeEntries(root, prefix, excludePrefixes, dir, paths, changes)
+ 	return entries, truncated, nil
+ }
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 4d125bf6da..9c003a1cc6 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -4676,6 +4676,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/sessions/{sessionId}/workspace/paths": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** List the visible file paths in a session workspace, without per-file status */
++        get: operations["listSessionWorkspaceFilePaths"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/sessions/{sessionId}/workspace/resolve": {
+         parameters: {
+             query?: never;
+@@ -7599,6 +7616,11 @@ export interface components {
+         ListShellTerminalsResponse: {
+             shellTerminals: components["schemas"]["ShellTerminalResponse"][];
+         };
++        ListWorkspaceFilePathsResponse: {
++            paths: string[];
++            sessionId: string;
++            truncated: boolean;
++        };
+         ListWorkspaceFilesResponse: {
+             ahead?: null | number;
+             behind?: null | number;
+@@ -27459,6 +27481,56 @@ export interface operations {
+             };
+         };
+     };
++    listSessionWorkspaceFilePaths: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description Session identifier, e.g. project-1. */
++                sessionId: string;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ListWorkspaceFilePathsResponse"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     resolveSessionWorkspacePath: {
+         parameters: {
+             query: {
+diff --git a/frontend/src/renderer/components/NewChatPage.tsx b/frontend/src/renderer/components/NewChatPage.tsx
+index 0cac476525..7b776cc9f1 100644
+--- a/frontend/src/renderer/components/NewChatPage.tsx
++++ b/frontend/src/renderer/components/NewChatPage.tsx
+@@ -5,13 +5,13 @@ import { Cloud, Folder, Plus, Smartphone, StickyNote } from "@/components/app-ic
+ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+ import { useTranslation } from "react-i18next";
+ import { useRemoteWorkspaces, useWorkspaceQuery, workspaceQueryKeyForHost } from "../hooks/useWorkspaceQuery";
+-import { seedOpeningLocalEcho, useStageAttachments, type ConversationLocalEcho } from "../hooks/useConversation";
++import { fetchWorkspaceFilePaths, seedOpeningLocalEcho, useStageAttachments, type ConversationLocalEcho } from "../hooks/useConversation";
+ import { purgeFileAttachments, type FileAttachmentPayload } from "../hooks/useFileAttachments";
+-import { apiClient, apiErrorMessage } from "../lib/api-client";
++import { apiErrorMessage } from "../lib/api-client";
+ import { PLAN_REFUSAL_CODES } from "../lib/cloud-cp/client";
+ import { dropReportPrompt, sessionNameFromBrief } from "../lib/report-problem";
+ import { chatDraftScopeKey, newChatDraftScope, readChatSessionDraft, writeChatAttachments, writeChatComposerText } from "../lib/chat-drafts";
+-import { clientForHost, labelForHost } from "../lib/host-clients";
++import { labelForHost } from "../lib/host-clients";
+ import { sessionNavigateTarget } from "../lib/navigate-to-session";
+ import { openComposerModelPicker, toggleComposerDictation } from "../lib/composer-shortcuts";
+ import { useSessionShortcut } from "../hooks/useAppShortcut";
+@@ -124,15 +124,9 @@ export function NewChatPage({ projectId, hostId, report }: { projectId: string;
+ 		queryFn: async () => {
+ 			// The host restarts the expiry as the read arrives, so time it from its start.
+ 			const readAt = Date.now();
+-			const { data, error } = await (hostId ? clientForHost(hostId) : apiClient).GET("/api/v1/sessions/{sessionId}/workspace/files", {
+-				params: { path: { sessionId: preparedId as string } },
+-			});
++			const { data, error } = await fetchWorkspaceFilePaths(preparedId as string, hostId);
+ 			if (error) throw error;
+-			return {
+-				paths: (data?.files ?? []).filter((file) => file.status !== "deleted").map((file) => file.path),
+-				truncated: Boolean(data?.truncated),
+-				readAt,
+-			};
++			return { paths: data?.paths ?? [], truncated: Boolean(data?.truncated), readAt };
+ 		},
+ 	});
+ 	// A read that answered restarted the host's expiry; the next visit offers a
+diff --git a/frontend/src/renderer/components/SessionView.test.tsx b/frontend/src/renderer/components/SessionView.test.tsx
+index d39c2b3938..415ec78405 100644
+--- a/frontend/src/renderer/components/SessionView.test.tsx
++++ b/frontend/src/renderer/components/SessionView.test.tsx
+@@ -1868,9 +1868,9 @@ describe("SessionView", () => {
+ 			const invalidate = vi.spyOn(view.client, "invalidateQueries");
+ 			await waitFor(() => expect(chatViewPostMock).toHaveBeenCalledTimes(1));
+ 			await act(async () => { finishView({ error: undefined }); });
+-			await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["workspaces"] }));
+-			const conversationReloads = invalidate.mock.calls.filter(([filters]) => JSON.stringify(filters?.queryKey) === '["conversation","sess-1"]');
+-			expect(conversationReloads, state).toHaveLength(reloads);
++			const conversationReloads = () => invalidate.mock.calls.filter(([filters]) => JSON.stringify(filters?.queryKey) === '["conversation","sess-1"]');
++			await waitFor(() => expect(conversationReloads(), state).toHaveLength(reloads));
++			expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["workspaces"] });
+ 			view.unmount();
+ 			chatViewPostMock.mockClear();
+ 		}
+diff --git a/frontend/src/renderer/components/SessionView.tsx b/frontend/src/renderer/components/SessionView.tsx
+index e3176c768c..fb0e004083 100644
+--- a/frontend/src/renderer/components/SessionView.tsx
++++ b/frontend/src/renderer/components/SessionView.tsx
+@@ -2324,15 +2324,15 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
+ 				if (error) throw error;
+ 				if (active) renewedAt = Date.now();
+ 				// Remote conversations already refresh every two seconds. A ready or
+-				// working chat hears every change through events, and a wake emits
+-				// one, so only a chat still waking or stopped is refreshed here;
+-				// refreshing a settled one reloaded every page it had on each return.
++				// working chat hears every change through events, but clearing the
++				// sleep marker on wake emits none, so a chat still waking or stopped
++				// is refreshed here; refreshing a settled one reloaded every page it
++				// had on each return.
+ 				if (active && !left && !refreshed && !hostId) {
+ 					refreshed = true;
+ 					if (!conversationSettled(queryClient, sessionId)) {
+ 						void queryClient.invalidateQueries({ queryKey: conversationQueryKey(sessionId, hostId) });
+ 					}
+-					void queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost(hostId) });
+ 				}
+ 			} finally {
+ 				// Release a late registration too; leaving must not wait on wake.
+diff --git a/frontend/src/renderer/components/chat/SessionChatSurface.tsx b/frontend/src/renderer/components/chat/SessionChatSurface.tsx
+index 90bf8cb243..443c03fabd 100644
+--- a/frontend/src/renderer/components/chat/SessionChatSurface.tsx
++++ b/frontend/src/renderer/components/chat/SessionChatSurface.tsx
+@@ -432,7 +432,9 @@ export const SessionChatSurface = memo(function SessionChatSurface({
+ 		if (session.kind !== "worker" || !snapshot?.harness || !skillsSettled) return;
+ 		rememberChatSkills(snapshot.harness, hostId, skills, session.workspaceId);
+ 	}, [hostId, session.kind, session.workspaceId, skills, skillsSettled, snapshot?.harness]);
+-	const { paths, truncated } = useWorkspaceFilePaths(session.id, Boolean(snapshot) && !session.needsResume, hostId);
++	const [fileMenuAsked, setFileMenuAsked] = useState(false);
++	const askFileMenu = useCallback(() => setFileMenuAsked(true), []);
++	const { paths, truncated } = useWorkspaceFilePaths(session.id, fileMenuAsked && Boolean(snapshot) && !session.needsResume, hostId);
+ 	const stageAttachments = useStageAttachments(session.id, hostId);
+ 	// Applied once: the chat below unmounts while the conversation reloads, and
+ 	// a request still held would scroll it back to the same message on return.
+@@ -923,6 +925,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
+ 				skillsLoading={skillsLoading}
+ 				filePaths={paths}
+ 				filePathsTruncated={truncated}
++				onFileQuery={askFileMenu}
+ 				localEchos={localEchos}
+ 				onStageAttachments={stageAttachments}
+ 				nativeImages={can(renderSnapshot, "images")}
+diff --git a/frontend/src/renderer/hooks/useConversation.file-paths.test.ts b/frontend/src/renderer/hooks/useConversation.file-paths.test.ts
+new file mode 100644
+index 0000000000..5dae5e622c
+--- /dev/null
++++ b/frontend/src/renderer/hooks/useConversation.file-paths.test.ts
+@@ -0,0 +1,56 @@
++import { afterEach, expect, it, vi } from "vitest";
++import { connectHost, disconnectHost } from "../lib/host-clients";
++import { fetchWorkspaceFilePaths } from "./useConversation";
++
++const { remoteConnect } = vi.hoisted(() => ({ remoteConnect: vi.fn() }));
++vi.mock("../lib/bridge", async (importOriginal) => {
++	const actual = await importOriginal<typeof import("../lib/bridge")>();
++	return { ...actual, aoBridge: { ...actual.aoBridge, remotes: { connect: remoteConnect, disconnect: vi.fn() } } };
++});
++vi.mock("../lib/telemetry", () => ({ captureRendererEvent: vi.fn() }));
++
++afterEach(async () => {
++	await disconnectHost("box-a");
++	vi.unstubAllGlobals();
++});
++
++async function hostAnswering(hasPathsRoute: boolean) {
++	remoteConnect.mockImplementation(async (url: string) => ({ hostId: "box-a", label: "Box A", url, base: "http://127.0.0.1:4000" }));
++	const requested: string[] = [];
++	vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
++		const url = new URL(input instanceof Request ? input.url : String(input));
++		requested.push(url.pathname);
++		if (hasPathsRoute && url.pathname.endsWith("/workspace/paths")) {
++			return Response.json({ sessionId: "s-1", paths: ["README.md", "src/app.ts"], truncated: false });
++		}
++		if (url.pathname.endsWith("/workspace/files")) {
++			return Response.json({
++				sessionId: "s-1",
++				files: [{ path: "README.md", status: "modified" }, { path: "gone.ts", status: "deleted" }],
++				truncated: true,
++			});
++		}
++		return Response.json({ code: "ROUTE_NOT_FOUND", error: "not_found", message: "GET has no handler" }, { status: 404 });
++	}));
++	await connectHost("http://box-a:3001");
++	return requested;
++}
++
++it("reads paths from the paths route", async () => {
++	const requested = await hostAnswering(true);
++
++	const { data, error } = await fetchWorkspaceFilePaths("s-1", "box-a");
++
++	expect(error).toBeUndefined();
++	expect(data).toMatchObject({ paths: ["README.md", "src/app.ts"], truncated: false });
++	expect(requested.some((path) => path.endsWith("/workspace/files"))).toBe(false);
++});
++
++it("lists paths through the file list on a host whose daemon has no paths route", async () => {
++	await hostAnswering(false);
++
++	const { data, error } = await fetchWorkspaceFilePaths("s-1", "box-a");
++
++	expect(error).toBeUndefined();
++	expect(data).toMatchObject({ paths: ["README.md"], truncated: true });
++});
+diff --git a/frontend/src/renderer/hooks/useConversation.ts b/frontend/src/renderer/hooks/useConversation.ts
+index 2b71c174f0..eeb25b171f 100644
+--- a/frontend/src/renderer/hooks/useConversation.ts
++++ b/frontend/src/renderer/hooks/useConversation.ts
+@@ -2222,6 +2222,21 @@ export function emptySkillsSettled(firstEmptyAt: number | undefined, updatedAt:
+  * The endpoint caps itself, and `truncated` is respected rather than presented as a
+  * complete list.
+  */
++export async function fetchWorkspaceFilePaths(sessionId: string, hostId?: string, signal?: AbortSignal) {
++	const client = clientForSessionHost(hostId);
++	const result = await client.GET("/api/v1/sessions/{sessionId}/workspace/paths", { params: { path: { sessionId } }, signal });
++	if (apiErrorCode(result.error) !== "ROUTE_NOT_FOUND") return result;
++	const files = await client.GET("/api/v1/sessions/{sessionId}/workspace/files", { params: { path: { sessionId } }, signal });
++	return {
++		...files,
++		data: files.data && {
++			sessionId: files.data.sessionId,
++			paths: files.data.files.filter((file) => file.status !== "deleted").map((file) => file.path),
++			truncated: files.data.truncated,
++		},
++	};
++}
++
+ export function useWorkspaceFilePaths(sessionId: string | undefined, enabled: boolean, hostId?: string) {
+ 	const queryClient = useQueryClient();
+ 	const query = useQuery({
+@@ -2235,22 +2250,13 @@ export function useWorkspaceFilePaths(sessionId: string | undefined, enabled: bo
+ 		// Remote sessions use their owning daemon instead of the local event stream.
+ 		refetchInterval: (query) => hostId && !isMissingWorkspaceError(query.state.error) ? 30 * 1000 : false,
+ 		retry: false,
+-		queryFn: async () => {
++		queryFn: async ({ signal }: { signal: AbortSignal }): Promise<{ paths: string[]; truncated: boolean }> => {
+ 			const missing = knownMissingWorkspace(sessionId as string, hostId);
+ 			if (missing) throw missing;
+ 			const epoch = workspaceRecoveryEpoch(sessionId as string, hostId);
+-			const { data, error, response } = await clientForSessionHost(hostId).GET("/api/v1/sessions/{sessionId}/workspace/files", {
+-				params: { path: { sessionId: sessionId as string } },
+-			});
++			const { data, error, response } = await fetchWorkspaceFilePaths(sessionId as string, hostId, signal);
+ 			if (error) throw recordWorkspaceResult(sessionId as string, hostId, error, response, "Unable to load workspace files", epoch);
+-			return {
+-				// A deleted path cannot be read, so offering it would insert a
+-				// reference the agent then fails to resolve.
+-				paths: (data?.files ?? [])
+-					.filter((file) => file.status !== "deleted")
+-					.map((file) => file.path),
+-				truncated: Boolean(data?.truncated),
+-			};
++			return { paths: data?.paths ?? [], truncated: Boolean(data?.truncated) };
+ 		},
+ 	});
+ 	useEffect(() => {
+diff --git a/frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts b/frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts
+index 2372a7b2b9..7086785de9 100644
+--- a/frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts
++++ b/frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts
+@@ -214,12 +214,13 @@ export const sessionWorkspaceFilesQueryKey = (sessionId: string, hostId?: string
+ const WORKSPACE_FILES_DEGRADED_REFETCH_MS = 30_000;
+ const MAX_ARTIFACT_TEXT_BYTES = 256 * 1024;
+ 
+-async function fetchSessionWorkspaceFiles(sessionId: string, errorMessage: string, hostId?: string): Promise<WorkspaceFilesResponse> {
++async function fetchSessionWorkspaceFiles(sessionId: string, errorMessage: string, hostId?: string, signal?: AbortSignal): Promise<WorkspaceFilesResponse> {
+ 	const missing = knownMissingWorkspace(sessionId, hostId);
+ 	if (missing) throw missing;
+ 	const epoch = workspaceRecoveryEpoch(sessionId, hostId);
+ 	const { data, error, response: httpResponse } = await clientForSessionHost(hostId).GET("/api/v1/sessions/{sessionId}/workspace/manifest", {
+ 		params: { path: { sessionId } },
++		signal,
+ 	});
+ 	if (error) throw recordWorkspaceResult(sessionId, hostId, error, httpResponse, errorMessage, epoch);
+ 	const response = (data ? { ...data, commits: [] } : {
+@@ -238,7 +239,7 @@ async function fetchSessionWorkspaceFiles(sessionId: string, errorMessage: strin
+ 	};
+ }
+ 
+-async function fetchSessionWorkspaceHistory(sessionId: string, errorMessage: string, hostId?: string, branch: FilesBranchTarget = CHECKED_OUT_BRANCH): Promise<WorkspaceHistoryResponse> {
++async function fetchSessionWorkspaceHistory(sessionId: string, errorMessage: string, hostId?: string, branch: FilesBranchTarget = CHECKED_OUT_BRANCH, signal?: AbortSignal): Promise<WorkspaceHistoryResponse> {
+ 	const missing = knownMissingWorkspace(sessionId, hostId);
+ 	if (missing) throw missing;
+ 	const epoch = workspaceRecoveryEpoch(sessionId, hostId);
+@@ -247,6 +248,7 @@ async function fetchSessionWorkspaceHistory(sessionId: string, errorMessage: str
+ 		: undefined;
+ 	const { data, error, response } = await clientForSessionHost(hostId).GET("/api/v1/sessions/{sessionId}/workspace/history", {
+ 		params: query ? { path: { sessionId }, query } : { path: { sessionId } },
++		signal,
+ 	});
+ 	if (error) throw recordWorkspaceResult(sessionId, hostId, error, response, errorMessage, epoch);
+ 	if (!data) throw new Error(errorMessage);
+@@ -813,7 +815,7 @@ export function sessionWorkspaceSearchQueryOptions(
+ export function sessionWorkspaceFilesQueryOptions(sessionId: string, errorMessage = "Unable to load workspace files", hostId?: string) {
+ 	return {
+ 		queryKey: sessionWorkspaceFilesQueryKey(sessionId, hostId),
+-		queryFn: () => fetchSessionWorkspaceFiles(sessionId, errorMessage, hostId),
++		queryFn: ({ signal }: { signal?: AbortSignal } = {}) => fetchSessionWorkspaceFiles(sessionId, errorMessage, hostId, signal),
+ 		retry: retryWorkspaceRead,
+ 		refetchOnWindowFocus: false,
+ 	};
+@@ -835,7 +837,7 @@ export function sessionWorkspaceHistoryQueryOptions(sessionId: string, errorMess
+ 		queryKey: branch.kind === "branch" ? [...prefix, "branch", branch.name, branch.tipSha ?? ""] as const
+ 			: branch.kind === "pull_request" ? [...prefix, "pr", branch.url, branch.tipSha ?? ""] as const
+ 			: prefix,
+-		queryFn: () => fetchSessionWorkspaceHistory(sessionId, errorMessage, hostId, branch),
++		queryFn: ({ signal }: { signal?: AbortSignal } = {}) => fetchSessionWorkspaceHistory(sessionId, errorMessage, hostId, branch, signal),
+ 		staleTime: Infinity,
+ 		retry: retryWorkspaceRead,
+ 	};
+diff --git a/frontend/src/renderer/routes/_shell.projects.$projectId_.sessions.$sessionId.tsx b/frontend/src/renderer/routes/_shell.projects.$projectId_.sessions.$sessionId.tsx
+index b16da5055d..290653c1ce 100644
+--- a/frontend/src/renderer/routes/_shell.projects.$projectId_.sessions.$sessionId.tsx
++++ b/frontend/src/renderer/routes/_shell.projects.$projectId_.sessions.$sessionId.tsx
+@@ -1,13 +1,28 @@
++import type { QueryClient } from "@tanstack/react-query";
+ import { createFileRoute } from "@tanstack/react-router";
+ import { loadSessionView } from "../lib/session-view-chunk";
+ import { RouteErrorCapture } from "../components/RouteErrorCapture";
++import { conversationQueryKey, conversationQueryOptions } from "../hooks/useConversation";
++import { workspaceQueryKey } from "../hooks/useWorkspaceQuery";
++import { hasTrustedApiBaseUrl } from "../lib/api-client";
++import type { WorkspaceSummary } from "../types/workspace";
++
++function prefetchChat(queryClient: QueryClient, sessionId: string) {
++	if (!hasTrustedApiBaseUrl() || queryClient.getQueryData(conversationQueryKey(sessionId))) return;
++	const session = queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey)
++		?.flatMap((workspace) => workspace.sessions)
++		.find((candidate) => candidate.id === sessionId);
++	if (!session || session.mode !== "chat" || session.cloud || session.needsResume) return;
++	void queryClient.prefetchInfiniteQuery(conversationQueryOptions(sessionId));
++}
+ 
+ // SessionView renders from LocalSessionHost in the shell so switching between
+ // project sessions and scratchpads reuses one mounted instance. The route only
+ // loads its chunk: with no pending screen the previous page stays up until the
+ // session can paint, and the host owns the error panel if the chunk fails.
+ export const Route = createFileRoute("/_shell/projects/$projectId_/sessions/$sessionId")({
+-	loader: async () => {
++	loader: async ({ context, params }) => {
++		prefetchChat(context.queryClient, params.sessionId);
+ 		await loadSessionView();
+ 	},
+ 	pendingMs: Number.POSITIVE_INFINITY,
