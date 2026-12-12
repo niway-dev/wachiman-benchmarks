@@ -77,18 +77,26 @@ export function sanitizeForBlindJudge(raw: string): string {
   // Remove HTML comments (metadata blocks, fingerprint markers, dividers).
   s = s.replace(/<!--[\s\S]*?-->/g, "");
 
-  // Remove Pullfrog / Greptile / Cubic badge images and footer <sup> blocks.
+  // Remove Pullfrog / Greptile / Cubic / CodeRabbit badge images, <picture> tags, and footer <sup> blocks.
   s = s.replace(/<sup[\s\S]*?<\/sup>/gi, "");
+  s = s.replace(/<picture[\s\S]*?<\/picture>/gi, "");
   s = s.replace(/<a[^>]*>\s*<img[^>]*>\s*<\/a>/gi, "");
   s = s.replace(/<img[^>]*>/gi, "");
 
-  // Remove "Prompt for AI Agents" / "Prompt To Fix With AI" / "Committable suggestion" / "Tools" boilerplate <details> blocks.
+  // Remove "Prompt for AI Agents" / "Prompt To Fix With AI" / "Supported by static analysis" / "Tools" boilerplate blocks
+  // in both <details><summary>...</summary>...</details> and CodeRabbit's newer `<dl><dd>...</dd></dl>` format.
   s = s.replace(
-    /<details>\s*<summary>[^<]*(?:Prompt\s+(?:for|to)\s+(?:AI|Fix)|AI Agents|Tools|Fingerprinting|Metadata|Fix With AI|Suggestion)[^<]*<\/summary>[\s\S]*?<\/details>/gi,
+    /<details>\s*<summary>[^<]*(?:Prompt\s+(?:for|to)\s+(?:AI|Fix)|AI Agents|Tools|Fingerprinting|Metadata|Fix With AI|Suggestion|Supported by static analysis|Analysis chain)[^<]*<\/summary>[\s\S]*?<\/details>/gi,
     "",
   );
-  // Strip remaining <details>/<summary> tags while keeping inner technical content if any.
-  s = s.replace(/<\/?(?:details|summary)>/gi, "");
+  s = s.replace(
+    /^[^\n]*(?:Prompt\s+(?:for|to)\s+(?:AI|Fix)|Supported by static analysis|Analysis chain)[^\n]*\n\s*<dl>[\s\S]*?<\/dl>/gim,
+    "",
+  );
+  s = s.replace(/<\/?(?:details|summary|dl|dd|br\s*\/?)>/gi, "");
+
+  // Remove newer CodeRabbit severity/category header lines like `**Minor** · **Functional Correctness** · **Quick win**`.
+  s = s.replace(/^\s*\*\*\s*(?:Critical|Blocker|Major|High|Medium|Minor|Low|Trivial|Nitpick)\s*\*\*(?:\s*·\s*\*\*[^*\n]+\*\*)*\s*$/gim, "");
 
   // Remove Greptile `**Rule Used:** ...`, `app.greptile.com/...` links, and `**[Low/Medium/High impact]**` tags.
   s = s.replace(/^\*\*Rule Used:\*\*.*$/gim, "");
