@@ -73,12 +73,21 @@ and outputs structured JSON for every anonymized finding:
 - **`actionability`**: `must-fix-before-merge` | `should-fix` | `nice-to-have` | `noise`
 - **`cluster_id`**: shared ID across arms when two findings describe the same root cause (`null` for FPs/nits)
 
-From those structured verdicts, `scripts/report.ts` produces **five core analytics**:
-1. **Important+Critical bug clusters caught** (distinct root causes, not raw comment count)
-2. **Head-to-head advantage matrix** (`Shared`, `Wachiman-Only`, `Rival-Only` on PRs where both ran)
-3. **Precision, FP/PR, and Clean-PR 0-FP rate** (share of clean PRs where the reviewer stayed silent)
-4. **Wachiman economics & speed** (`$/PR` mean/median, `$/important-bug`, Patrol/Squad/Verifier split, turns/PR, wall-clock seconds/PR, tier counts, verifier drops)
-5. **Engineering diagnostic matrix** (catch rate broken down by `defect_class`, `evidence_location`, and `difficulty`, plus the top 15 missed high-difficulty bugs ready for the next iteration)
+From those structured verdicts, `scripts/report.ts` produces **five core analytics** — always
+separating **Signal vs Noise** so raw finding volume never hides quality (e.g., 5 findings = 5 High / 0 Noise
+vs 20 findings = 3 High / 17 Noise):
+1. **Signal vs Noise per tool:** `Total Findings` split into **High (`real-critical + real-important`)**, **Mid-Low (`real-minor`)**, and **Noise (`style-nit + false-positive`)**, plus **High Signal %**.
+2. **Head-to-head High vs Mid-Low advantage matrix:** separately tracks `Shared / Wachiman-Only / Rival-Only` for **High** bugs AND **Mid-Low** bugs on paired PRs — immediately answering whether Wachiman wins on high-severity defects or only on minor/mid-low items.
+3. **Precision, FP/PR, and Clean-PR 0-FP rate** (share of clean PRs where the reviewer stayed silent) + a **per-PR transparent ledger** listing every finding's verdict and mechanism.
+4. **Wachiman economics & speed** (`$/PR` mean/median, `$/important-bug`, Patrol/Squad/Verifier split, turns/PR, wall-clock seconds/PR, tier counts, verifier drops).
+5. **Engineering diagnostic matrix** (catch rate broken down by `defect_class`, `evidence_location`, and `difficulty`, plus the top 15 missed high-difficulty bugs ready for the next iteration).
+
+### Persistent Reporting Rules (for every future baseline / comparison run)
+
+When presenting results from this harness to the owner:
+1. **Default model:** run Wachiman and the blind judge on **Claude Sonnet 5.5 (`high`)** (`--verifier-model claude-sonnet-5-5 --judge-model claude-sonnet-5-5`) unless explicitly comparing models.
+2. **Never headline raw finding counts:** always display `High (Critical+Important)` vs `Mid-Low (Minor)` vs `Noise (Style + FP)` side by side so noise inflation is impossible to miss.
+3. **Explicitly answer the product differentiation question:** state where Wachiman beats rivals (High vs Mid-Low, precision, cross-file depth, cost/bug), where rivals still beat Wachiman, and how the data should drive the next engineering decision.
 
 ---
 

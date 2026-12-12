@@ -61,7 +61,7 @@ export interface ModeAnalytics {
   clean_pr_count: number;
   total_important_clusters: number;
   tools: Record<string, ToolStats>;
-  /** Wachiman vs each rival on shared PRs (only PRs where BOTH ran). */
+    /** Wachiman vs each rival on shared PRs (only PRs where BOTH ran), split by High vs Mid-Low vs Noise. */
   head_to_head: Array<{
     rival: ArmTool;
     rival_models: string[];
@@ -69,8 +69,32 @@ export interface ModeAnalytics {
     shared_important_clusters: number;
     wachiman_only_important: number;
     rival_only_important: number;
+    shared_minor_clusters: number;
+    wachiman_only_minor: number;
+    rival_only_minor: number;
+    wachiman_total_findings: number;
+    rival_total_findings: number;
+    wachiman_noise: number;
+    rival_noise: number;
     wachiman_fp: number;
     rival_fp: number;
+  }>;
+  /** Per-PR side-by-side breakdown so every finding is transparent and auditable. */
+  per_pr_ledger: Array<{
+    case_id: string;
+    repo: string;
+    pr: number;
+    by_tool: Record<
+      string,
+      {
+        total: number;
+        high: number;
+        minor: number;
+        noise: number;
+        fp: number;
+        highlights: string[];
+      }
+    >;
   }>;
   /** Diagnostic breakdown of all important clusters: caught by Wachiman vs missed by Wachiman. */
   by_defect_class: Record<string, { total: number; wachiman_caught: number; wachiman_missed: number }>;
@@ -246,6 +270,17 @@ export function computeModeAnalytics(
     };
   }
 
+  // Also track minor (mid-low) clusters separately so we can see High vs Mid-Low advantage clearly.
+  const minorClusters = new Map<string, { case_id: string; tools: Set<ArmTool> }>();
+  for (const f of unblinded) {
+    if (f.verdict !== "real-minor" || !f.cluster_id) continue;
+    const ck = `${f.case_id}::${f.cluster_id}`;
+    if (importantClusters.has(ck)) continue;
+    const existing = minorClusters.get(ck);
+    if (!existing) minorClusters.set(ck, { case_id: f.case_id, tools: new Set([f.tool]) });
+    else existing.tools.add(f.tool);
+  }
+
   // Head-to-head: Wachiman vs each rival on PRs where BOTH ran
   const head_to_head: ModeAnalytics["head_to_head"] = [];
   for (const rival of allTools) {
@@ -269,12 +304,21 @@ export function computeModeAnalytics(
       else if (hasR) rOnly++;
     }
 
-    const wFp = unblinded.filter(
-      (f) => sharedCaseIds.has(f.case_id) && f.tool === "wachiman" && f.verdict === "false-positive",
-    ).length;
-    const rFp = unblinded.filter(
-      (f) => sharedCaseIds.has(f.case_id) && f.tool === rival && f.verdict === "false-positive",
-    ).length;
+    let sharedMin = 0;
+    let wOnlyMin = 0;
+    let rOnlyMin = 0;
+    for (const c of minorClusters.values()) {
+      if (!sharedCaseIds.has(c.case_id)) continue;
+      const hasW = c.tools.has("wachiman");
+      const hasR = c.tools.has(rival);
+      if (hasW && hasR) sharedMin++;
+      else if (hasW) wOnlyMin++;
+      else if (hasR) rOnlyMin++;
+    }
+
+    const wShared = unblinded.filter((f) => sharedCaseIds.has(f.case_id) && f.tool === "wachiman");
+    const rShared = unblinded.filter((f) => sharedCaseIds.has(f.case_id) && f.tool === rival);
+    const isNoise = (v: JudgedFinding["verdict"]) => v === "style-nit" || v === "false-positive";
 
     head_to_head.push({
       rival,
@@ -283,10 +327,35 @@ export function computeModeAnalytics(
       shared_important_clusters: sharedImp,
       wachiman_only_important: wOnly,
       rival_only_important: rOnly,
-      wachiman_fp: wFp,
-      rival_fp: rFp,
+      shared_minor_clusters: sharedMin,
+      wachiman_only_minor: wOnlyMin,
+      rival_only_minor: rOnlyMin,
+      wachiman_total_findings: wShared.length,
+      rival_total_findings: rShared.length,
+      wachiman_noise: wShared.filter((f) => isNoise(f.verdict)).length,
+      rival_noise: rShared.filter((f) => isNoise(f.verdict)).length,
+      wachiman_fp: wShared.filter((f) => f.verdict === "false-positive").length,
+      rival_fp: rShared.filter((f) => f.verdict === "false-positive").length,
     });
   }
+
+  // Per-PR transparent ledger
+  const per_pr_ledger: ModeAnalytics["per_pr_ledger"] = modeKeys.map((k) => {
+    const by_tool: ModeAnalytics["per_pr_ledger"][number]["by_tool"] = {};
+    const armTools = [...(toolsPerCase.get(k.id)?.keys() ?? [])];
+    for (const tool of armTools) {
+      const fs = unblinded.filter((f) => f.case_id === k.id && f.tool === tool);
+      const high = fs.filter((f) => isImportant(f.verdict)).length;
+      const minor = fs.filter((f) => f.verdict === "real-minor").length;
+      const fp = fs.filter((f) => f.verdict === "false-positive").length;
+      const noise = fs.filter((f) => f.verdict === "style-nit" || f.verdict === "false-positive").length;
+      const highlights = fs.map(
+        (f) => `[${f.verdict}${f.cluster_id ? `:${f.cluster_id}` : ""}|d${f.difficulty}|${f.defect_class}] ${f.rationale.slice(0, 110)}`,
+      );
+      by_tool[tool] = { total: fs.length, high, minor, noise, fp, highlights };
+    }
+    return { case_id: k.id, repo: k.repo, pr: k.pr, by_tool };
+  });
 
   // Diagnostic breakdowns across all important clusters
   const by_defect_class: ModeAnalytics["by_defect_class"] = {};
@@ -363,6 +432,7 @@ export function computeModeAnalytics(
     total_important_clusters: importantClusters.size,
     tools,
     head_to_head,
+    per_pr_ledger,
     by_defect_class,
     by_evidence_location,
     by_difficulty,
@@ -395,29 +465,46 @@ export function renderMarkdownReport(sections: ModeAnalytics[]): string {
     out.push(`- **Blind judge spend:** $${s.judge_cost_usd.toFixed(2)}`);
     out.push("");
 
-    out.push("### Tool summary");
+    out.push("### Signal vs Noise breakdown (never compare raw finding counts)");
     out.push("");
-    out.push("| Tool | Disclosed Model / Plan | PRs | Important+Crit Clusters | Exclusive Imp. | Total Findings | Precision (Real) | FP / PR | Clean-PR 0-FP |");
-    out.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    out.push("| Tool | Disclosed Model / Plan | PRs | Total Findings | **High (Crit+Imp)** | Mid-Low (Minor) | Noise (Style+FP) | High Signal % | FP / PR | Clean-PR 0-FP |");
+    out.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (const t of Object.values(s.tools)) {
       const cleanStr = t.clean_pr_zero_fp_rate == null ? "n/a" : pct(t.clean_pr_zero_fp_rate);
+      const highCount = t.critical + t.important;
+      const noiseCount = t.style_nit + t.false_positive;
       out.push(
-        `| ${t.tool} | ${t.models.join(", ") || "unknown"} | ${t.prs_reviewed} | **${t.important_clusters}** | ${t.exclusive_important_clusters} | ${t.total_findings} | ${pct(t.precision_all_real)} | ${t.fp_per_pr.toFixed(2)} | ${cleanStr} |`,
+        `| ${t.tool} | ${t.models.join(", ") || "unknown"} | ${t.prs_reviewed} | ${t.total_findings} | **${highCount}** (${t.important_clusters} clusters) | ${t.minor} | ${noiseCount} (${t.false_positive} FP) | **${pct(t.precision_important)}** | ${t.fp_per_pr.toFixed(2)} | ${cleanStr} |`,
       );
     }
     out.push("");
 
     if (s.head_to_head.length > 0) {
-      out.push("### Head-to-head advantage matrix (paired on shared PRs)");
+      out.push("### Head-to-head: High vs Mid-Low vs Noise (paired on shared PRs)");
       out.push("");
-      out.push("| Rival | Rival Model / Plan | Shared PRs | Shared Imp. | Wachiman-Only Imp. | Rival-Only Imp. | Wachiman FP | Rival FP |");
-      out.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+      out.push("| Rival | Rival Model / Plan | Shared PRs | High (Shared / W-Only / R-Only) | Mid-Low (Shared / W-Only / R-Only) | Total Findings (W vs R) | Noise: Style+FP (W vs R) |");
+      out.push("| --- | --- | ---: | --- | --- | --- | --- |");
       for (const h of s.head_to_head) {
         out.push(
-          `| ${h.rival} | ${h.rival_models.join(", ") || "unknown"} | ${h.shared_prs} | ${h.shared_important_clusters} | **${h.wachiman_only_important}** | ${h.rival_only_important} | ${h.wachiman_fp} | ${h.rival_fp} |`,
+          `| ${h.rival} | ${h.rival_models.join(", ") || "unknown"} | ${h.shared_prs} | ${h.shared_important_clusters} / **+${h.wachiman_only_important}** / -${h.rival_only_important} | ${h.shared_minor_clusters} / +${h.wachiman_only_minor} / -${h.rival_only_minor} | ${h.wachiman_total_findings} vs ${h.rival_total_findings} | ${h.wachiman_noise} (${h.wachiman_fp} FP) vs ${h.rival_noise} (${h.rival_fp} FP) |`,
         );
       }
       out.push("");
+    }
+
+    if (s.per_pr_ledger.length > 0) {
+      out.push("### Per-PR transparent ledger");
+      out.push("");
+      for (const pr of s.per_pr_ledger) {
+        out.push(`#### \`${pr.case_id}\` (${pr.repo}#${pr.pr})`);
+        for (const [tool, info] of Object.entries(pr.by_tool)) {
+          out.push(
+            `- **${tool}:** ${info.total} total (**${info.high} High**, ${info.minor} Minor, ${info.noise} Noise / ${info.fp} FP)`,
+          );
+          for (const h of info.highlights) out.push(`  - ${h}`);
+        }
+        out.push("");
+      }
     }
 
     if (s.wachiman_economics) {
