@@ -10,7 +10,7 @@
  *    `actionability`, `cluster_id`, `rationale`) and enforces a hard cumulative `--max-spend-usd` cap.
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseManifestTsv } from "./packets.ts";
 import { buildZeroLeakFixture, ensureRepoCommits } from "./run.ts";
@@ -22,6 +22,68 @@ import type {
   JudgeVerdict,
   JudgedFinding,
 } from "./types.ts";
+
+const JUDGE_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["case_id", "findings"],
+  properties: {
+    case_id: { type: "string" },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "finding_id",
+          "arm_label",
+          "verdict",
+          "defect_class",
+          "evidence_location",
+          "difficulty",
+          "actionability",
+          "cluster_id",
+          "rationale",
+        ],
+        properties: {
+          finding_id: { type: "string" },
+          arm_label: { type: "string" },
+          verdict: {
+            type: "string",
+            enum: ["real-critical", "real-important", "real-minor", "style-nit", "false-positive", "unverifiable"],
+          },
+          defect_class: {
+            type: "string",
+            enum: [
+              "cross-file-contract",
+              "async-concurrency",
+              "state-transition",
+              "error-handling",
+              "security-auth",
+              "data-integrity",
+              "api-spec-misuse",
+              "logic-edge-case",
+              "resource-leak",
+              "test-gap",
+              "other",
+            ],
+          },
+          evidence_location: {
+            type: "string",
+            enum: ["in-diff", "same-file-outside-diff", "cross-file", "external-api-or-runtime"],
+          },
+          difficulty: { type: "integer", minimum: 1, maximum: 5 },
+          actionability: {
+            type: "string",
+            enum: ["must-fix-before-merge", "should-fix", "nice-to-have", "noise"],
+          },
+          cluster_id: { type: ["string", "null"] },
+          rationale: { type: "string" },
+        },
+      },
+    },
+  },
+} as const;
 
 const VALID_VERDICTS = new Set<JudgeVerdict>([
   "real-critical",
@@ -210,7 +272,11 @@ export async function runBlindJudge(opts: {
         "Open any cited or related files needed to verify each claim, then return ONLY the JSON object.",
       ].join("\n");
 
-      const childEnv: Record<string, string | undefined> = { ...process.env };
+      const childEnv: Record<string, string | undefined> = {
+        ...process.env,
+        CLAUDE_CONFIG_DIR:
+          process.env.BENCH_CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude-personal"),
+      };
       if (!opts.allowApiKey) delete childEnv.ANTHROPIC_API_KEY;
 
       const t0 = Date.now();
@@ -232,6 +298,8 @@ export async function runBlindJudge(opts: {
           String(perCaseBudget),
           "--output-format",
           "json",
+          "--json-schema",
+          JSON.stringify(JUDGE_OUTPUT_SCHEMA),
         ],
         {
           cwd: fixtureDir,
@@ -250,10 +318,21 @@ export async function runBlindJudge(opts: {
 
       const cliEnvelope = JSON.parse(proc.stdout.toString("utf8")) as {
         result?: string;
+        structured_output?: unknown;
         total_cost_usd?: number;
       };
       const costUsd = Number(cliEnvelope.total_cost_usd ?? 0);
-      const findings = parseJudgeJsonResponse(cliEnvelope.result ?? "", row.id);
+      let findings: JudgedFinding[];
+      try {
+        const rawPayload =
+          cliEnvelope.structured_output !== undefined
+            ? JSON.stringify(cliEnvelope.structured_output)
+            : (cliEnvelope.result ?? "");
+        findings = parseJudgeJsonResponse(rawPayload, row.id);
+      } catch (err) {
+        console.error(`[fail-judge-parse] ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
 
       const result: JudgePacketResult = {
         case_id: row.id,
