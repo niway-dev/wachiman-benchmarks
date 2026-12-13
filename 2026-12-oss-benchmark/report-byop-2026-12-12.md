@@ -23,7 +23,7 @@
   - Primary judge: `claude-sonnet-5-5 (high)` (`$2.83`)
   - Cross-family judge: `gpt-6.2-sol (high)` (`codex exec --sandbox read-only`, all 21 PRs, 0 skipped)
   - Cross-judge agreement: **87.4% Real-vs-Noise**, **75.6% High-binary**, **62.2% exact 6-way**.
-- **Raw runs (local only, outside git):** `~/Documents/Workspace/Personal/wachiman-data/oss-bench-byop-2026-12-12/`
+- **Raw runs:** kept local, outside git; only compact aggregates ship in `results-byop-2026-12-12.json`.
 
 ---
 
