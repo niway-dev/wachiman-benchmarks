@@ -13,7 +13,7 @@ import { parseJudgeJsonResponse, shouldRunCrossJudge } from "./judge.ts";
 import { formatManifestTsv, isEligibleRepresentativePr } from "./mine.ts";
 import { buildPacketMarkdown, deterministicShuffle, parseManifestTsv } from "./packets.ts";
 import { computeCrossJudgeAgreement, computeModeAnalytics, renderMarkdownReport } from "./report.ts";
-import { parseWachimanLogMetrics } from "./run.ts";
+import { parsePromptOnlyEnvelope, parseWachimanLogMetrics } from "./run.ts";
 import type { BlindKeyEntry, JudgePacketResult, ManifestRow, WachimanRunSummary } from "./types.ts";
 
 describe("bots detection & strict blinding", () => {
@@ -495,5 +495,41 @@ describe("judge parsing & strict mode-separated analytics", () => {
     expect(md).toContain("Mode 2a: Target — Post-Merge Escaped Bugs");
     expect(md).toContain("Mode 2b: Target — Rival-Challenge P0/P1 Stress Tests");
     expect(md).toContain("Cross-Family Judge Verification");
+  });
+
+  test("parsePromptOnlyEnvelope extracts structured_output and falls back to fenced JSON in result", () => {
+    const structured = JSON.stringify({
+      total_cost_usd: 0.19,
+      duration_ms: 32000,
+      num_turns: 6,
+      is_error: false,
+      structured_output: {
+        findings: [
+          {
+            severity: "high",
+            path: "./src/auth.ts",
+            line: 42,
+            title: "Bypass on empty token",
+            body: "Passing an empty bearer header skips validation.",
+          },
+        ],
+      },
+    });
+    const r1 = parsePromptOnlyEnvelope(structured);
+    expect(r1.costUsd).toBeCloseTo(0.19, 4);
+    expect(r1.turns).toBe(6);
+    expect(r1.findings).toHaveLength(1);
+    expect(r1.findings[0]!.path).toBe("src/auth.ts");
+    expect(r1.findings[0]!.line).toBe(42);
+
+    const fenced = JSON.stringify({
+      total_cost_usd: 0.11,
+      duration_ms: 15000,
+      num_turns: 3,
+      result: 'Here you go:\n```json\n{"findings": []}\n```',
+    });
+    const r2 = parsePromptOnlyEnvelope(fenced);
+    expect(r2.findings).toHaveLength(0);
+    expect(r2.costUsd).toBeCloseTo(0.11, 4);
   });
 });

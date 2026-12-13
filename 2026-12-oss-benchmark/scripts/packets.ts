@@ -204,15 +204,17 @@ export function buildAllPackets(opts: {
     }
     if (!hasAnyWachiman) continue;
 
-    const botReviewPath = join(opts.botReviewsDir, `${row.id}.json`);
-    if (existsSync(botReviewPath)) {
-      const reviews = JSON.parse(readFileSync(botReviewPath, "utf8")) as CapturedBotReview[];
-      for (const rev of reviews) {
-        arms.push({
-          tool: rev.bot,
-          model_disclosed: rev.model_disclosed,
-          findings: rev.findings,
-        });
+    if (opts.botReviewsDir) {
+      const botReviewPath = join(opts.botReviewsDir, `${row.id}.json`);
+      if (existsSync(botReviewPath)) {
+        const reviews = JSON.parse(readFileSync(botReviewPath, "utf8")) as CapturedBotReview[];
+        for (const rev of reviews) {
+          arms.push({
+            tool: rev.bot,
+            model_disclosed: rev.model_disclosed,
+            findings: rev.findings,
+          });
+        }
       }
     }
 

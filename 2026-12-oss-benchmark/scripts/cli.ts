@@ -17,7 +17,7 @@ import { runBlindJudge, runCrossFamilyJudge } from "./judge.ts";
 import { formatManifestTsv, mineRepresentativeRepo, mineTargetPr } from "./mine.ts";
 import { buildAllPackets, parseManifestTsv, type WachimanArmSpec } from "./packets.ts";
 import { generateReport } from "./report.ts";
-import { runWachimanBenchmark } from "./run.ts";
+import { runPromptOnlyBenchmark, runWachimanBenchmark } from "./run.ts";
 import type { BenchmarkMode, ManifestRow, TargetKind } from "./types.ts";
 
 function parseArgs(argv: string[]): {
@@ -72,8 +72,9 @@ const HELP = `OSS Benchmark Harness (2026-12-oss-benchmark)
 Commands:
   mine         Mine consecutive eligible PRs (--repos owner/repo:lang,... --per-repo 5 --out <dir>)
   mine-target  Append one target PR (--repo owner/repo --pr <n> --lang <l> --kind escaped|rival-challenge [--fix-sha <sha>] --out <dir>)
-  run          Run Wachiman locally in zero-leak fixtures (--manifest <tsv> --out <dir> --wachiman-bin <bin> [--runs-subdir wachiman-runs] [--max-spend-usd 20] [--verifier-model claude-sonnet-5-5] [--dry-run])
-  packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--wachiman-arm tool=dir[=label]]... [--seed 2026-12-12])
+  run          Run Wachiman locally in zero-leak fixtures (--manifest <tsv> --out <dir> --wachiman-bin <bin> [--runs-subdir wachiman-runs] [--prompt <file> --prompt-runs beside|instead] [--max-spend-usd 20] [--verifier-model claude-sonnet-5-5] [--dry-run])
+  run-prompt   Run a standalone prompt in isolated claude -p (--manifest <tsv> --out <dir> --prompt <file> [--runs-subdir prompt-only-runs] [--max-spend-usd 15] [--dry-run])
+  packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--wachiman-arm tool=dir[=label]]... [--no-bots] [--seed 2026-12-12])
   judge        Run automated structured blind judge (--manifest <tsv> --out <dir> [--model claude-sonnet-5-5] [--max-spend-usd 15] [--dry-run])
   judge-cross  Run cross-family blind second judge via Codex (--manifest <tsv> --out <dir> [--model gpt-6.2-sol] [--effort high] [--filter high-and-disagreements|all] [--dry-run])
   report       Unblind and generate report.md + analytics.json (--out <dir> [--wachiman-arm tool=dir]... [--primary-arm <tool>])
@@ -147,6 +148,11 @@ async function main() {
     const outDir = need(flags, "out");
     const manifestPath = flags.get("manifest") ?? join(outDir, "manifest.tsv");
     const wachimanBin = need(flags, "wachiman-bin");
+    const extraArgs: string[] = [];
+    const promptFile = flags.get("prompt");
+    const promptRuns = flags.get("prompt-runs");
+    if (promptFile) extraArgs.push("--prompt", promptFile);
+    if (promptRuns) extraArgs.push("--prompt-runs", promptRuns);
     const res = await runWachimanBenchmark({
       manifestPath,
       outDir,
@@ -157,6 +163,29 @@ async function main() {
       perPrBudgetUsd: Number(flags.get("per-pr-budget-usd") ?? 3.0),
       maxSpendUsd: Number(flags.get("max-spend-usd") ?? 25.0),
       verifierModel: flags.get("verifier-model"),
+      extraArgs: extraArgs.length > 0 ? extraArgs : undefined,
+      allowApiKey: bools.has("allow-api-key"),
+      dryRun: bools.has("dry-run"),
+      keepExisting: !bools.has("rerun"),
+    });
+    console.log(`Done: ${res.summaries.length} PRs, total=$${res.totalSpentUsd.toFixed(2)}, capped=${res.stoppedByCap}`);
+    return;
+  }
+
+  if (cmd === "run-prompt") {
+    const outDir = need(flags, "out");
+    const manifestPath = flags.get("manifest") ?? join(outDir, "manifest.tsv");
+    const promptPath = need(flags, "prompt");
+    const res = await runPromptOnlyBenchmark({
+      manifestPath,
+      outDir,
+      promptPath,
+      runsSubdir: flags.get("runs-subdir"),
+      modeFilter: flags.get("mode") as BenchmarkMode | undefined,
+      model: flags.get("model") ?? "claude-sonnet-5-5",
+      effort: flags.get("effort") ?? "high",
+      perPrBudgetUsd: Number(flags.get("per-pr-budget-usd") ?? 3.0),
+      maxSpendUsd: Number(flags.get("max-spend-usd") ?? 15.0),
       allowApiKey: bools.has("allow-api-key"),
       dryRun: bools.has("dry-run"),
       keepExisting: !bools.has("rerun"),
@@ -174,7 +203,7 @@ async function main() {
       manifestPath,
       wachimanRunsDir: join(outDir, "wachiman-runs"),
       wachimanArms,
-      botReviewsDir: join(outDir, "bot-reviews"),
+      botReviewsDir: bools.has("no-bots") ? "" : join(outDir, "bot-reviews"),
       outDir,
       seed,
     });
