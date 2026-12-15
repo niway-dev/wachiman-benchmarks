@@ -9,6 +9,13 @@ import {
   normalizeWachimanFinding,
   sanitizeForBlindJudge,
 } from "./bots.ts";
+import {
+  computeCostDistribution,
+  evaluateReleaseGates,
+  renderComparisonScorecard,
+  runVersionComparison,
+  scoreComparisonFromOutDir,
+} from "./compare.ts";
 import { parseJudgeJsonResponse, shouldRunCrossJudge } from "./judge.ts";
 import { formatManifestTsv, isEligibleRepresentativePr } from "./mine.ts";
 import { buildAllPackets, buildPacketMarkdown, deterministicShuffle, parseManifestTsv } from "./packets.ts";
@@ -1017,5 +1024,248 @@ describe("pullfrog-byok as an anonymized arm: packets + report", () => {
 
     // No BYOK summaries -> no section.
     expect(computeModeAnalytics("representative", keys, judged, [wRun("c1", 0.5)]).byok_head_to_head).toBeUndefined();
+  });
+});
+
+describe("version comparison scorecard & release gates (compare.ts)", () => {
+  const mkSummary = (id: string, cost: number, tier = "light", partial = false): WachimanRunSummary => ({
+    id,
+    mode: "representative",
+    repo: "acme/widget",
+    pr: 1,
+    engine_version: "2.0.0",
+    model: "claude-sonnet-5-5",
+    verifier_model: "claude-sonnet-5-5",
+    tier,
+    cost_usd: cost,
+    stage_costs: { patrol_usd: cost * 0.7, lead_usd: cost * 0.1, specialists_usd: cost * 0.1, verifier_usd: cost * 0.1, other_usd: 0 },
+    calls: 2,
+    turns: 15,
+    wall_seconds: 60,
+    findings_count: 1,
+    verifier_dropped: 0,
+    partial,
+    output_json: "",
+    log_file: "",
+  });
+
+  const mkFinding = (
+    finding_id: string,
+    arm_label: string,
+    verdict: JudgePacketResult["findings"][number]["verdict"],
+    cluster_id: string | null,
+    rationale = "verified mechanism",
+  ): JudgePacketResult["findings"][number] => ({
+    finding_id,
+    arm_label,
+    verdict,
+    defect_class: "cross-file-contract",
+    evidence_location: "cross-file",
+    difficulty: 4,
+    actionability: "must-fix-before-merge",
+    cluster_id,
+    rationale,
+  });
+
+  test("computeCostDistribution calculates mean, median, p95, max, stage split, and tiers", () => {
+    const dist = computeCostDistribution([
+      mkSummary("p1", 0.10, "light"),
+      mkSummary("p2", 0.20, "light"),
+      mkSummary("p3", 0.30, "standard"),
+      mkSummary("p4", 0.40, "standard"),
+      mkSummary("p5", 1.00, "exhaustive", true),
+    ])!;
+    expect(dist.prs).toBe(5);
+    expect(dist.total_usd).toBeCloseTo(2.0, 4);
+    expect(dist.mean_usd).toBeCloseTo(0.4, 4);
+    expect(dist.median_usd).toBeCloseTo(0.3, 4);
+    expect(dist.p95_usd).toBeCloseTo(1.0, 4);
+    expect(dist.max_usd).toBeCloseTo(1.0, 4);
+    expect(dist.partial_runs).toBe(1);
+    expect(dist.tiers).toEqual({ light: 2, standard: 2, exhaustive: 1 });
+  });
+
+  test("evaluateReleaseGates separates Mode 1 and Mode 2, passes when gates are met, and catches regressions/FPs/cost", () => {
+    const keyMap: Record<string, BlindKeyEntry> = {
+      "ctrl-1": {
+        id: "ctrl-1",
+        mode: "representative",
+        target_kind: "",
+        repo: "acme/a",
+        pr: 1,
+        seed: "s",
+        arms: {
+          "Arm A": { tool: "wachiman-beta4", model_disclosed: "beta4" },
+          "Arm B": { tool: "wachiman-w1w3", model_disclosed: "w1w3" },
+        },
+      },
+      "rep-2": {
+        id: "rep-2",
+        mode: "representative",
+        target_kind: "",
+        repo: "acme/b",
+        pr: 2,
+        seed: "s",
+        arms: {
+          "Arm A": { tool: "wachiman-beta4", model_disclosed: "beta4" },
+          "Arm B": { tool: "wachiman-w1w3", model_disclosed: "w1w3" },
+        },
+      },
+      "esc-3": {
+        id: "esc-3",
+        mode: "target",
+        target_kind: "escaped",
+        repo: "acme/c",
+        pr: 3,
+        seed: "s",
+        arms: {
+          "Arm A": { tool: "wachiman-beta4", model_disclosed: "beta4" },
+          "Arm B": { tool: "wachiman-w1w3", model_disclosed: "w1w3" },
+        },
+      },
+    };
+
+    // PASS case: candidate retains ctrl-1, gains rep-2 (Mode 1) and esc-3 (Mode 2), 0 FP on both judges, $0.38/PR <= $0.45
+    const primaryPass: JudgePacketResult[] = [
+      { case_id: "ctrl-1", judge_model: "claude-sonnet-5-5(high)", cost_usd: 0.1, duration_ms: 1, findings: [mkFinding("A-f01", "Arm A", "real-important", "c01"), mkFinding("B-f01", "Arm B", "real-important", "c01")] },
+      { case_id: "rep-2", judge_model: "claude-sonnet-5-5(high)", cost_usd: 0.1, duration_ms: 1, findings: [mkFinding("B-f01", "Arm B", "real-important", "c01", "gained regex bug")] },
+      { case_id: "esc-3", judge_model: "claude-sonnet-5-5(high)", cost_usd: 0.1, duration_ms: 1, findings: [mkFinding("B-f01", "Arm B", "real-critical", "c01", "gained escaped bug")] },
+    ];
+    const crossPass: JudgePacketResult[] = primaryPass.map((p) => ({ ...p, judge_model: "gpt-6.3-astra(medium)" }));
+
+    const passSc = evaluateReleaseGates({
+      keyMap,
+      primaryJudged: primaryPass,
+      crossJudged: crossPass,
+      baselineTool: "wachiman-beta4",
+      candidateTool: "wachiman-w1w3",
+      baselineSummaries: [mkSummary("ctrl-1", 0.30), mkSummary("rep-2", 0.35), mkSummary("esc-3", 0.40)],
+      candidateSummaries: [mkSummary("ctrl-1", 0.32), mkSummary("rep-2", 0.38), mkSummary("esc-3", 0.44)],
+      thresholds: { maxMeanCostUsd: 0.45, maxFp: 0, requiredCases: ["ctrl-1"] },
+    });
+    expect(passSc.overall_status).toBe("PASS");
+    expect(passSc.sections.map((s) => s.mode)).toEqual(["representative", "target"]);
+    expect(passSc.sections[0]!.primary.high_delta).toBe(1);
+    expect(passSc.sections[0]!.primary.gained_high.map((e) => e.case_id)).toEqual(["rep-2"]);
+    expect(passSc.sections[0]!.primary.lost_high).toEqual([]);
+    expect(passSc.sections[1]!.primary.high_delta).toBe(1);
+
+    const md = renderComparisonScorecard(passSc);
+    expect(md).toContain("Release Gate Verdict:** **PASS**");
+    expect(md).toContain("## Mode 1: Representative (2 PRs)");
+    expect(md).toContain("## Mode 2: Target Stress-Tests (1 PRs — diagnostic, not blended)");
+    expect(md).toContain("gained regex bug");
+    expect(md).toContain("2026-12-pub-heldout-51.tsv");
+
+    // FAIL case: candidate drops ctrl-1, adds 1 FP on cross-judge, and exceeds $0.45/PR
+    const primaryFail: JudgePacketResult[] = [
+      { case_id: "ctrl-1", judge_model: "claude-sonnet-5-5(high)", cost_usd: 0.1, duration_ms: 1, findings: [mkFinding("A-f01", "Arm A", "real-important", "c01")] },
+      { case_id: "rep-2", judge_model: "claude-sonnet-5-5(high)", cost_usd: 0.1, duration_ms: 1, findings: [] },
+    ];
+    const crossFail: JudgePacketResult[] = [
+      { case_id: "ctrl-1", judge_model: "gpt-6.3-astra(medium)", cost_usd: 0.1, duration_ms: 1, findings: [mkFinding("A-f01", "Arm A", "real-important", "c01")] },
+      { case_id: "rep-2", judge_model: "gpt-6.3-astra(medium)", cost_usd: 0.1, duration_ms: 1, findings: [mkFinding("B-f01", "Arm B", "false-positive", null)] },
+    ];
+    const failSc = evaluateReleaseGates({
+      keyMap,
+      primaryJudged: primaryFail,
+      crossJudged: crossFail,
+      baselineTool: "wachiman-beta4",
+      candidateTool: "wachiman-w1w3",
+      candidateSummaries: [mkSummary("ctrl-1", 0.60), mkSummary("rep-2", 0.50)],
+      thresholds: { maxMeanCostUsd: 0.45, maxFp: 0, requiredCases: ["ctrl-1"] },
+    });
+    expect(failSc.overall_status).toBe("FAIL");
+    const byId = Object.fromEntries(failSc.gates.map((g) => [g.id, g.status]));
+    expect(byId.zero_fp_primary).toBe("PASS");
+    expect(byId.zero_fp_cross).toBe("FAIL");
+    expect(byId.cost_ceiling).toBe("FAIL");
+    expect(byId.no_control_regression).toBe("FAIL");
+    expect(byId.no_mode1_high_regression).toBe("FAIL");
+  });
+
+  test("scoreComparisonFromOutDir and runVersionComparison --dry-run operate cleanly on disk", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "compare-test-"));
+    try {
+      const baseDir = join(tmp, "base-runs");
+      const outDir = join(tmp, "out");
+      mkdirSync(baseDir, { recursive: true });
+      mkdirSync(join(outDir, "key"), { recursive: true });
+      mkdirSync(join(outDir, "judged"), { recursive: true });
+      const manifestPath = join(tmp, "manifest.tsv");
+      writeFileSync(
+        manifestPath,
+        formatManifestTsv([
+          {
+            id: "case-1", mode: "representative", target_kind: "", repo: "acme/r", pr: 1, language: "ts",
+            base_sha: "aaa", head_sha: "bbb", additions: 50, deletions: 10, changed_files: 2,
+            rivals_present: "coderabbit", rival_models: "coderabbit:oss", fix_sha: "", pr_url: "https://example.com/1", notes: "",
+          },
+        ]),
+      );
+
+      // Dry-run plans all 6 steps without creating candidate subdir
+      const dry = await runVersionComparison({
+        manifestPath,
+        outDir: join(tmp, "dry-out"),
+        baseline: { tool: "wachiman-beta4", runsDir: baseDir },
+        candidateTool: "wachiman-vnext",
+        wachimanBin: "/fake/wachiman.js",
+        thresholds: { maxMeanCostUsd: 0.45, maxFp: 0, requiredCases: ["case-1"] },
+        dryRun: true,
+      });
+      expect(dry.plannedSteps).toHaveLength(6);
+      expect(dry.plannedSteps[4]).toContain("gpt-6.3-astra (medium)");
+      expect(existsSync(join(tmp, "dry-out"))).toBe(false);
+
+      // Re-score on disk writes scorecard.md and scorecard.json
+      writeFileSync(
+        join(outDir, "key", "key.json"),
+        JSON.stringify({
+          "case-1": {
+            id: "case-1", mode: "representative", target_kind: "", repo: "acme/r", pr: 1, seed: "s",
+            arms: {
+              "Arm A": { tool: "wachiman-beta4", model_disclosed: "beta4" },
+              "Arm B": { tool: "wachiman-vnext", model_disclosed: "vnext" },
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        join(outDir, "judged", "case-1.json"),
+        JSON.stringify({ case_id: "case-1", judge_model: "claude-sonnet-5-5(high)", cost_usd: 0.05, duration_ms: 10, findings: [] }),
+      );
+      writeFileSync(join(baseDir, "summary.json"), JSON.stringify([mkSummary("case-1", 0.30)]));
+
+      const res = scoreComparisonFromOutDir({
+        outDir,
+        baselineTool: "wachiman-beta4",
+        candidateTool: "wachiman-vnext",
+        baselineRunsDir: baseDir,
+      });
+      expect(res.scorecard.overall_status).toBe("PASS");
+      expect(existsSync(res.markdownPath)).toBe(true);
+      expect(existsSync(res.jsonPath)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("frozen publication manifests partition 66 PRs cleanly into 15 dev + 51 held-out with zero overlap", () => {
+    const manDir = join(import.meta.dir, "..", "manifests");
+    const master = parseManifestTsv(join(manDir, "2026-12-pub-master-66.tsv"));
+    const dev15 = parseManifestTsv(join(manDir, "2026-12-pub-track3-pullfrog-byok.tsv"));
+    const heldout51 = parseManifestTsv(join(manDir, "2026-12-pub-heldout-51.tsv"));
+
+    expect(master).toHaveLength(66);
+    expect(dev15).toHaveLength(15);
+    expect(heldout51).toHaveLength(51);
+
+    const devIds = new Set(dev15.map((r) => r.id));
+    const heldoutIds = new Set(heldout51.map((r) => r.id));
+    const masterIds = new Set(master.map((r) => r.id));
+    for (const id of devIds) expect(heldoutIds.has(id)).toBe(false);
+    expect(devIds.size + heldoutIds.size).toBe(masterIds.size);
+    for (const id of masterIds) expect(devIds.has(id) || heldoutIds.has(id)).toBe(true);
   });
 });

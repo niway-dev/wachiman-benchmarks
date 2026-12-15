@@ -1,5 +1,7 @@
 # Two-Mode OSS Benchmark Harness (`2026-12-oss-benchmark`)
 
+> **Testing a new Wachiman version?** Start at **[`BENCHMARK-PLAYBOOK.md`](BENCHMARK-PLAYBOOK.md)** for the frozen **15-PR Dev / 51-PR Held-Out** sample map, one-command `cli.ts compare` recipes, and automated `PASS / FAIL` Release Gates.
+
 Automated, zero-leak, blind-judged benchmark harness for measuring **Wachiman** against live OSS
 reviews from **CodeRabbit**, **Greptile**, **Cubic**, and **Pullfrog** on public repositories with
 non-trivial production logic.
@@ -172,7 +174,7 @@ outputs are kept by default so interrupted runs resume cleanly without re-spendi
 
 ## Pullfrog BYOK arm (same Claude model, billed API key)
 
-Frozen publication manifests live in [`manifests/`](manifests/) (`2026-12-pub-*.tsv`). Track 3 runs Pullfrog on the
+Frozen publication manifests live in [`manifests/`](manifests/) (`2026-12-pub-master-66.tsv` = `2026-12-pub-track3-pullfrog-byok.tsv` [15 dev PRs] + `2026-12-pub-heldout-51.tsv` [51 clean held-out PRs], `0` overlap). Track 3 runs Pullfrog on the
 manifest's 15 stratified PRs with the owner's own Anthropic key, one isolated replay repo per source repo
 (`<owner>/<prefix><repo>`), so cost and findings compare directly with Wachiman.
 
