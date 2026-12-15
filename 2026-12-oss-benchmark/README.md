@@ -198,6 +198,7 @@ Pullfrog bot and only receives the Anthropic credentials. `pullfrog-byok` is a s
 - [`report-mode2-2026-12-12.md`](report-mode2-2026-12-12.md) — 21-PR Go/Rust + Mode 2 (`escaped` + `rival-challenge`) High-severity benchmark (`v2.0.0-beta.3` vs Wave 1 `61c657e1`, dual-judged by `claude-sonnet-5-5` + `gpt-6.2-sol`)
 - [`report-beta4-2026-12-12.md`](report-beta4-2026-12-12.md) — Combined 21-PR validation of `main` (`f96568d1` / `v2.0.0-beta.4` RC: Wave 1 + WS1–WS3, out-of-the-box defaults) vs `v2.0.0-beta.3`, dual-judged (`0 FP` across all 21 PRs on both judges)
 - [`report-byop-2026-12-12.md`](report-byop-2026-12-12.md) + [`results-byop-2026-12-12.json`](results-byop-2026-12-12.json) — Bring Your Own Prompt, 21 PRs: Your prompt alone (`$0.08/PR`) vs Your prompt + Wachiman engine (`instead`, `$0.33/PR`) vs Wachiman built-in prompt (`$0.34/PR`) vs Both prompts in parallel (`beside`, `$0.47/PR`), dual-judged, with the independent forensic audit disclosures
+- [`report-byok-3way-2026-12-15.md`](report-byok-3way-2026-12-15.md) + [`results-byok-3way-2026-12-15.json`](results-byok-3way-2026-12-15.json) — 15-PR public GitHub Actions BYOK head-to-head (5 Small / 5 Medium / 5 Heavy across 8 OSI repos, 24 public replay repos): Wachiman `v2.0.0-beta.4` Sonnet 5.5 (`$5.21`, `$0.35/PR`) vs Wachiman `v2.0.0-beta.4` Opus 5.5 (`$11.13`, `$0.74/PR`) vs Pullfrog BYOK Opus 5.5 (`$11.66`, `$0.78/PR`), dual-judged (`claude-sonnet-5-5` + `gpt-6.3-astra`, 92% High agreement)
 
 ## Tests
 
