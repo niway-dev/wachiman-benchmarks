@@ -562,9 +562,9 @@ describe("judge parsing & strict mode-separated analytics", () => {
 const PULLFROG_LOG_FIXTURE = [
   "build\tRun agent\t2026-12-14T10:00:01.1234567Z ##[group]Run pullfrog/pullfrog@v0",
   "build\tRun agent\t2026-12-14T10:00:02.0000000Z \u001b[36mPullfrog\u001b[0m starting",
-  "build\tRun agent\t2026-12-14T10:00:02.5000000Z   model:   anthropic/claude-opus-5-5",
-  "build\tRun agent\t2026-12-14T10:00:02.5100000Z   effort:  high",
-  "build\tRun agent\t2026-12-14T10:00:02.5200000Z   routed:  standard (118 changed lines across 4 files)",
+  "build\tRun agent\t2026-12-14T10:00:02.5000000Z » model:   anthropic/claude-opus-5-5 (resolved from anthropic/claude-opus)",
+  "build\tRun agent\t2026-12-14T10:00:02.5100000Z » effort:  high",
+  "build\tRun agent\t2026-12-14T10:00:02.5200000Z » routed:  standard (jev: stakes 54, workload 73)",
   "build\tRun agent\t2026-12-14T10:03:33.0000000Z ╔═══════╤════════════╤═════════════╤════════╤═════════╤══════════╗",
   "build\tRun agent\t2026-12-14T10:03:33.0000001Z ║ Input │ Cache Read │ Cache Write │ Output │ Total   │ Cost ($) ║",
   "build\tRun agent\t2026-12-14T10:03:33.0000002Z ╟───────┼────────────┼─────────────┼────────┼─────────┼──────────╢",

@@ -125,11 +125,11 @@ export function parsePullfrogActionsLog(logText: string): PullfrogLogMetrics {
     if (turns) out.turns = Number(turns[1]);
     const wall = /Pullfrog completed in (\d+)\s*ms/i.exec(line);
     if (wall) out.wall_seconds = Number(wall[1]) / 1000;
-    const model = /^\s*model:\s+(\S+)/i.exec(line);
+    const model = /^\s*(?:»\s*)?model:\s+(\S+)/i.exec(line);
     if (model) out.model = model[1]!;
-    const effort = /^\s*effort:\s+(\S+)/i.exec(line);
+    const effort = /^\s*(?:»\s*)?effort:\s+(\S+)/i.exec(line);
     if (effort) out.effort = effort[1]!;
-    const tier = /^\s*routed:\s+([A-Za-z][\w-]*)/i.exec(line);
+    const tier = /^\s*(?:»\s*)?routed:\s+([A-Za-z][\w-]*)/i.exec(line);
     if (tier) out.tier = tier[1]!;
   }
   return out;
@@ -180,18 +180,16 @@ on:
         description: Run name
 
 permissions:
-  id-token: write
-  contents: write
-  pull-requests: write
-  issues: write
-  actions: read
-  checks: read
+  contents: read
 
 jobs:
   pullfrog:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     if: github.actor == '${allowedOwner}' || github.actor == 'pullfrog[bot]'
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
