@@ -170,6 +170,28 @@ outputs are kept by default so interrupted runs resume cleanly without re-spendi
 - `$OUT/report.md` — full Markdown analytics report (mode-separated tables + `escaped` vs `rival-challenge` split + cross-family judge verification + missed-bug backlog)
 - `$OUT/analytics.json` — machine-readable JSON for dashboards or trend charts
 
+## Pullfrog BYOK arm (same Claude model, billed API key)
+
+Frozen publication manifests live in [`manifests/`](manifests/) (`2026-12-pub-*.tsv`). Track 3 runs Pullfrog on the
+manifest's 15 stratified PRs with the owner's own Anthropic key, one isolated replay repo per source repo
+(`<owner>/<prefix><repo>`), so cost and findings compare directly with Wachiman.
+
+```sh
+M=2026-12-oss-benchmark/manifests/2026-12-pub-track3-pullfrog-byok.tsv
+CLI="bun 2026-12-oss-benchmark/scripts/cli.ts"
+$CLI pullfrog-setup --manifest $M --owner <gh-owner> --prefix bench-pf- --out <dir> --public --dry-run   # plan only
+$CLI pullfrog-setup --manifest $M --owner <gh-owner> --prefix bench-pf- --out <dir> --public --set-secret ANTHROPIC_API_KEY
+$CLI pullfrog-trigger --map <dir>/pullfrog-byok-map.json --mode comment --model anthropic/claude-opus-5-5 --effort high
+$CLI pullfrog-harvest --map <dir>/pullfrog-byok-map.json --out <dir>
+$CLI packets --manifest $M --out <dir> --extra-bot-dir pullfrog-byok-reviews
+$CLI report --out <dir>            # picks up <dir>/pullfrog-byok-runs/summary.json
+$CLI pullfrog-cleanup-secrets --map <dir>/pullfrog-byok-map.json
+```
+
+Replay repos carry no upstream CI and no commit after `head_sha`; the injected workflow only runs for the owner and the
+Pullfrog bot and only receives the Anthropic credentials. `pullfrog-byok` is a separate arm from the live OSS
+`pullfrog` (DeepSeek Flash) one.
+
 ## Published Baselines & Reports
 
 - [`baseline-2026-12-12.md`](baseline-2026-12-12.md) — Early 8-PR Mode 1 pilot (`v2.0.0-beta.3`) + [`workstreams.md`](workstreams.md)

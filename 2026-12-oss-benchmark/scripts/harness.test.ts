@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,10 +11,31 @@ import {
 } from "./bots.ts";
 import { parseJudgeJsonResponse, shouldRunCrossJudge } from "./judge.ts";
 import { formatManifestTsv, isEligibleRepresentativePr } from "./mine.ts";
-import { buildPacketMarkdown, deterministicShuffle, parseManifestTsv } from "./packets.ts";
+import { buildAllPackets, buildPacketMarkdown, deterministicShuffle, parseManifestTsv } from "./packets.ts";
+import {
+  buildHardenedPullfrogWorkflowYaml,
+  bucketFromNotes,
+  cleanupPullfrogSecrets,
+  defaultShell,
+  extractWorkflowRunId,
+  harvestPullfrogByok,
+  parsePullfrogActionsLog,
+  planReplayRepos,
+  setupPullfrogReplayRepos,
+  triggerPullfrogReviews,
+  type PullfrogMapEntry,
+  type Shell,
+} from "./pullfrog-byok.ts";
 import { computeCrossJudgeAgreement, computeModeAnalytics, renderMarkdownReport } from "./report.ts";
 import { parsePromptOnlyEnvelope, parseWachimanLogMetrics } from "./run.ts";
-import type { BlindKeyEntry, JudgePacketResult, ManifestRow, WachimanRunSummary } from "./types.ts";
+import type {
+  BlindKeyEntry,
+  CapturedBotReview,
+  ExternalArmRunSummary,
+  JudgePacketResult,
+  ManifestRow,
+  WachimanRunSummary,
+} from "./types.ts";
 
 describe("bots detection & strict blinding", () => {
   test("identifies all 4 rival bots across known login variants", () => {
@@ -531,5 +552,443 @@ describe("judge parsing & strict mode-separated analytics", () => {
     const r2 = parsePromptOnlyEnvelope(fenced);
     expect(r2.findings).toHaveLength(0);
     expect(r2.costUsd).toBeCloseTo(0.11, 4);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pullfrog BYOK arm
+// ---------------------------------------------------------------------------------------------------------------------
+
+const PULLFROG_LOG_FIXTURE = [
+  "build\tRun agent\t2026-12-14T10:00:01.1234567Z ##[group]Run pullfrog/pullfrog@v0",
+  "build\tRun agent\t2026-12-14T10:00:02.0000000Z \u001b[36mPullfrog\u001b[0m starting",
+  "build\tRun agent\t2026-12-14T10:00:02.5000000Z   model:   anthropic/claude-opus-5-5",
+  "build\tRun agent\t2026-12-14T10:00:02.5100000Z   effort:  high",
+  "build\tRun agent\t2026-12-14T10:00:02.5200000Z   routed:  standard (118 changed lines across 4 files)",
+  "build\tRun agent\t2026-12-14T10:03:33.0000000Z ╔═══════╤════════════╤═════════════╤════════╤═════════╤══════════╗",
+  "build\tRun agent\t2026-12-14T10:03:33.0000001Z ║ Input │ Cache Read │ Cache Write │ Output │ Total   │ Cost ($) ║",
+  "build\tRun agent\t2026-12-14T10:03:33.0000002Z ╟───────┼────────────┼─────────────┼────────┼─────────┼──────────╢",
+  "build\tRun agent\t2026-12-14T10:03:33.0000003Z ║ 42    │ 2066815    │ 118224      │ 19922  │ 2205003 │ 1.4031   ║",
+  "build\tRun agent\t2026-12-14T10:03:33.0000004Z ╚═══════╧════════════╧═════════════╧════════╧═════════╧══════════╝",
+  "build\tRun agent\t2026-12-14T10:03:33.1000000Z Pullfrog result: subtype=success, turns=27",
+  "build\tRun agent\t2026-12-14T10:03:33.2000000Z Pullfrog completed in 211408ms",
+].join("\n");
+
+const MAP_ENTRY: PullfrogMapEntry = {
+  id: "widget-7",
+  mode: "representative",
+  bucket: "byok-small",
+  source_repo: "acme/widget",
+  source_pr: 7,
+  language: "ts",
+  additions: 10,
+  deletions: 2,
+  changed_files: 2,
+  base_sha: "a".repeat(40),
+  head_sha: "b".repeat(40),
+  replay_repo: "csdev19/bench-pf-widget",
+  replay_pr: 3,
+  replay_pr_url: "https://github.com/csdev19/bench-pf-widget/pull/3",
+};
+
+describe("pullfrog byok log + review parsing", () => {
+  test("parsePullfrogActionsLog reads the cost box, turns, wall time, model, effort and tier", () => {
+    const m = parsePullfrogActionsLog(PULLFROG_LOG_FIXTURE);
+    expect(m.cost_usd).toBeCloseTo(1.4031, 6);
+    expect(m.input_tokens).toBe(42);
+    expect(m.cache_read_tokens).toBe(2066815);
+    expect(m.cache_write_tokens).toBe(118224);
+    expect(m.output_tokens).toBe(19922);
+    expect(m.total_tokens).toBe(2205003);
+    expect(m.turns).toBe(27);
+    expect(m.wall_seconds).toBeCloseTo(211.408, 6);
+    expect(m.model).toBe("anthropic/claude-opus-5-5");
+    expect(m.effort).toBe("high");
+    expect(m.tier).toBe("standard");
+  });
+
+  test("parsePullfrogActionsLog returns nulls (never zeros) when the log has no usage table", () => {
+    const m = parsePullfrogActionsLog("some unrelated output\nPullfrog completed in 1500ms");
+    expect(m.cost_usd).toBeNull();
+    expect(m.total_tokens).toBeNull();
+    expect(m.turns).toBeNull();
+    expect(m.wall_seconds).toBeCloseTo(1.5, 6);
+    expect(m.model).toBe("unknown");
+    expect(m.tier).toBe("unknown");
+  });
+
+  test("extractWorkflowRunId reads the run id from the View workflow run link", () => {
+    const body = "Looks fine.\n\n[View workflow run](https://github.com/csdev19/bench-pf-widget/actions/runs/9876543210/attempts/1)";
+    expect(extractWorkflowRunId(body)).toBe("9876543210");
+    expect(extractWorkflowRunId("see https://github.com/o/r/actions/runs/42 for details")).toBe("42");
+    expect(extractWorkflowRunId("no link here")).toBeNull();
+  });
+
+  test("bucketFromNotes takes the manifest size bucket", () => {
+    expect(bucketFromNotes("byok-heavy|go|escaped; fixed post-merge by #1")).toBe("byok-heavy");
+    expect(bucketFromNotes("routine; consecutive-eligible")).toBe("unbucketed");
+  });
+
+  test("sanitizeForBlindJudge strips Pullfrog BYOK boilerplate and detectBlindingLeaks finds nothing", () => {
+    const raw = [
+      `<a href="https://pullfrog.com/docs/pr-reviews#severity"><img alt="P1" src="https://pullfrog.com/badges/p1.svg"></a> **Non-blocking** \`parseJob\` swallows the abort error, so a cancelled run is recorded as success.`,
+      "",
+      "Using `Promise.allSettled` here would be safer because callers rely on the thrown value.",
+      "",
+      "[Fix all ✅](https://pullfrog.com/fix/abc) · [Fix 👍s](https://pullfrog.com/fix/def)",
+      "Fix all",
+      "[View workflow run](https://github.com/csdev19/bench-pf-widget/actions/runs/9876543210/attempts/1)",
+      "<details><summary>Pullfrog review metadata</summary>",
+      "model: anthropic/claude-opus-5-5",
+      "</details>",
+      "<sup>Pullfrog ｜ Using `anthropic/claude-opus-5-5` ｜ [𝕏](https://x.com/pullfrog)</sup>",
+      "Using `anthropic/claude-opus-5-5`",
+    ].join("\n");
+    const clean = sanitizeForBlindJudge(raw);
+    expect(clean).toContain("`parseJob` swallows the abort error");
+    expect(clean).toContain("Using `Promise.allSettled` here would be safer");
+    for (const forbidden of ["Fix all", "Fix 👍", "View workflow run", "review metadata", "Non-blocking", "actions/runs", "claude-opus", "pullfrog"]) {
+      expect(clean.toLowerCase()).not.toContain(forbidden.toLowerCase());
+    }
+    expect(detectBlindingLeaks(clean)).toEqual([]);
+    expect(detectBlindingLeaks("see [View workflow run](https://github.com/o/r/actions/runs/1)").length).toBeGreaterThan(0);
+  });
+});
+
+describe("hardened Pullfrog workflow", () => {
+  test("guards the actor and exposes only the Anthropic credentials", () => {
+    const yml = buildHardenedPullfrogWorkflowYaml("csdev19");
+    expect(yml).toContain("if: github.actor == 'csdev19' || github.actor == 'pullfrog[bot]'");
+    expect(yml).toContain("actions/checkout@v6");
+    expect(yml).toContain("fetch-depth: 1");
+    expect(yml).toContain("pullfrog/pullfrog@v0");
+    expect(yml).toContain("prompt: ${{ inputs.prompt }}");
+    expect(yml).toContain("workflow_dispatch:");
+    expect(yml).toContain("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}");
+    const secretRefs = [...yml.matchAll(/secrets\.([A-Z_]+)/g)].map((m) => m[1]);
+    expect(new Set(secretRefs)).toEqual(new Set(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]));
+    expect(yml).not.toContain("GITHUB_TOKEN");
+    expect(yml).not.toContain("secrets: inherit");
+  });
+
+  test("rejects an owner that could break out of the expression", () => {
+    expect(() => buildHardenedPullfrogWorkflowYaml("x' || true || '")).toThrow();
+    expect(() => buildHardenedPullfrogWorkflowYaml("")).toThrow();
+  });
+});
+
+describe("pullfrog replay repos (setup / trigger / harvest / cleanup)", () => {
+  const sh = (cwd: string, ...args: string[]) => {
+    const r = defaultShell(["git", "-c", "user.name=t", "-c", "user.email=t@invalid", ...args], { cwd });
+    if (!r.ok) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+
+  test("planReplayRepos isolates one repo per source repo and disambiguates name collisions", () => {
+    const row = (repo: string, id: string) => ({ id, repo }) as ManifestRow;
+    const groups = planReplayRepos([row("a/orpc", "o1"), row("a/orpc", "o2"), row("b/fiber", "f1"), row("c/fiber", "f2")], "csdev19", "bench-pf-");
+    expect(groups.map((g) => g.replayRepo)).toEqual(["csdev19/bench-pf-orpc", "csdev19/bench-pf-b-fiber", "csdev19/bench-pf-c-fiber"]);
+    expect(groups[0]!.rows.map((r) => r.id)).toEqual(["o1", "o2"]);
+  });
+
+  test("setup builds zero-leak, CI-free branches, opens Draft PRs, and is idempotent", () => {
+    const root = mkdtempSync(join(tmpdir(), "pf-byok-setup-"));
+    try {
+      // Upstream fixture: base -> head -> post-head (must never reach the replay repo).
+      const src = join(root, "src");
+      mkdirSync(join(src, ".github", "workflows"), { recursive: true });
+      writeFileSync(join(src, ".github", "workflows", "ci.yml"), "name: upstream-ci\n");
+      writeFileSync(join(src, "LICENSE"), "MIT upstream\n");
+      writeFileSync(join(src, "a.ts"), "export const a = 1;\n");
+      sh(src, "init", "-q", "-b", "main");
+      sh(src, "add", "-A");
+      sh(src, "commit", "-qm", "base");
+      const baseSha = sh(src, "rev-parse", "HEAD");
+      writeFileSync(join(src, "a.ts"), "export const a = 2;\n");
+      writeFileSync(join(src, ".github", "workflows", "ci.yml"), "name: upstream-ci-changed\n");
+      sh(src, "commit", "-qam", "head");
+      const headSha = sh(src, "rev-parse", "HEAD");
+      writeFileSync(join(src, "later.ts"), "export const later = true;\n");
+      sh(src, "add", "-A");
+      sh(src, "commit", "-qm", "post-head fix");
+      const cache = join(root, "cache");
+      mkdirSync(join(cache, "clones"), { recursive: true });
+      sh(root, "clone", "-q", "--bare", src, join(cache, "clones", "acme__widget.git"));
+
+      const remote = join(root, "remote.git");
+      sh(root, "init", "-q", "--bare", remote);
+
+      const manifest = join(root, "manifest.tsv");
+      const row: ManifestRow = {
+        id: "widget-7", mode: "representative", target_kind: "", repo: "acme/widget", pr: 7, language: "ts",
+        base_sha: baseSha, head_sha: headSha, additions: 1, deletions: 1, changed_files: 1,
+        rivals_present: "", rival_models: "", fix_sha: "", pr_url: "", notes: "byok-small|ts|routine; fixed post-merge by #99",
+      };
+      writeFileSync(manifest, formatManifestTsv([row]), "utf8");
+
+      const calls: string[][] = [];
+      let repoExists = false;
+      let prOpened = false;
+      const shell: Shell = (cmd, o) => {
+        calls.push(cmd);
+        if (cmd[0] === "gh") {
+          const sub = cmd.slice(1, 3).join(" ");
+          if (sub === "repo view") return { ok: repoExists, stdout: "{}", stderr: "", code: repoExists ? 0 : 1 };
+          if (sub === "repo create") {
+            repoExists = true;
+            return { ok: true, stdout: "", stderr: "", code: 0 };
+          }
+          if (sub === "pr list") return { ok: true, stdout: prOpened ? '[{"number":3,"url":"https://github.com/csdev19/bench-pf-widget/pull/3"}]' : "[]", stderr: "", code: 0 };
+          if (sub === "pr create") {
+            prOpened = true;
+            return { ok: true, stdout: "https://github.com/csdev19/bench-pf-widget/pull/3\n", stderr: "", code: 0 };
+          }
+          if (cmd[1] === "api") return { ok: true, stdout: "Bump a to 2\n", stderr: "", code: 0 };
+          return { ok: false, stdout: "", stderr: "unexpected gh call", code: 1 };
+        }
+        if (cmd[0] === "git" && cmd[1] === "ls-remote") return defaultShell(["git", "ls-remote", "--heads", remote]);
+        if (cmd[0] === "git" && cmd[1] === "push") return defaultShell(["git", "push", remote, ...cmd.slice(3)], o);
+        return defaultShell(cmd, o);
+      };
+      const out = join(root, "out");
+      const common = { manifestPath: manifest, owner: "csdev19", prefix: "bench-pf-", outDir: out, isPublic: true, cacheRoot: cache, workRoot: join(root, "work"), shell, log: () => {} };
+
+      // Dry run: plan only, zero mutation.
+      const dry = setupPullfrogReplayRepos({ ...common, dryRun: true });
+      expect(dry.map[0]!.replay_repo).toBe("csdev19/bench-pf-widget");
+      expect(calls).toHaveLength(0);
+      expect(existsSync(join(out, "pullfrog-byok-map.json"))).toBe(false);
+
+      setupPullfrogReplayRepos(common);
+      const created = calls.find((c) => c.slice(0, 3).join(" ") === "gh repo create")!;
+      expect(created).toContain("--public");
+      const prCreate = calls.find((c) => c.slice(0, 3).join(" ") === "gh pr create")!;
+      expect(prCreate).toContain("--draft");
+      expect(prCreate[prCreate.indexOf("--base") + 1]).toBe("base/widget-7");
+      expect(prCreate[prCreate.indexOf("--head") + 1]).toBe("head/widget-7");
+      expect(prCreate[prCreate.indexOf("--title") + 1]).toBe("Bump a to 2");
+      expect(prCreate.join(" ")).not.toMatch(/post-merge|#99|fix/i);
+
+      // Pure upstream diff between base and head; upstream CI and post-head commits are gone.
+      expect(sh(remote, "diff", "--name-only", "base/widget-7", "head/widget-7")).toBe("a.ts");
+      expect(sh(remote, "ls-tree", "-r", "--name-only", "head/widget-7").split("\n").sort()).toEqual([
+        ".github/workflows/pullfrog.yml", "LICENSE", "README-BENCHMARK.md", "README.md", "a.ts",
+      ]);
+      expect(sh(remote, "ls-tree", "-r", "--name-only", "main").split("\n")).toContain(".github/workflows/pullfrog.yml");
+      expect(sh(remote, "show", "base/widget-7:.github/workflows/pullfrog.yml")).toBe(sh(remote, "show", "head/widget-7:.github/workflows/pullfrog.yml"));
+      expect(sh(remote, "show", "head/widget-7:LICENSE")).toBe("MIT upstream");
+      expect(sh(remote, "rev-list", "--count", "head/widget-7")).toBe("2");
+
+      const map = JSON.parse(readFileSync(join(out, "pullfrog-byok-map.json"), "utf8")) as PullfrogMapEntry[];
+      expect(map).toHaveLength(1);
+      expect(map[0]).toMatchObject({ id: "widget-7", bucket: "byok-small", source_repo: "acme/widget", source_pr: 7, base_sha: baseSha, head_sha: headSha, replay_repo: "csdev19/bench-pf-widget", replay_pr: 3 });
+
+      // Re-run: nothing is created or pushed again.
+      calls.length = 0;
+      setupPullfrogReplayRepos(common);
+      const mutating = calls.filter((c) => ["gh repo create", "gh pr create", "git push"].includes(c.slice(0, 3).join(" ").replace(/^git push .*/, "git push")) || c[1] === "push");
+      expect(mutating).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("trigger posts the review command once per PR and respects --limit and a recorded trigger", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pf-byok-trigger-"));
+    try {
+      const mapPath = join(root, "map.json");
+      const second = { ...MAP_ENTRY, id: "widget-8", replay_pr: 4 };
+      writeFileSync(mapPath, JSON.stringify([MAP_ENTRY, second]), "utf8");
+      const calls: string[][] = [];
+      const shell: Shell = (cmd) => {
+        calls.push(cmd);
+        return { ok: true, stdout: "", stderr: "", code: 0 };
+      };
+      const sleeps: number[] = [];
+      const res = await triggerPullfrogReviews({ mapPath, mode: "comment", model: "anthropic/claude-opus-5-5", effort: "high", delaySec: 2, limit: 1, shell, sleep: async (ms) => void sleeps.push(ms), log: () => {} });
+      expect(res.triggered).toEqual(["widget-7"]);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain("@pullfrog review this pull request --model=anthropic/claude-opus-5-5 --effort=high");
+      expect(sleeps).toEqual([2000]);
+      // Second pass skips the already triggered PR and takes the next one.
+      const again = await triggerPullfrogReviews({ mapPath, mode: "comment", delaySec: 0, shell, sleep: async () => {}, log: () => {} });
+      expect(again.triggered).toEqual(["widget-8"]);
+      expect(again.skipped).toEqual(["widget-7"]);
+      // Dry run touches nothing.
+      calls.length = 0;
+      await triggerPullfrogReviews({ mapPath, force: true, dryRun: true, shell, sleep: async () => {}, log: () => {} });
+      expect(calls).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("harvest writes blind-sanitized pullfrog-byok reviews and a cost summary from the Actions log", () => {
+    const root = mkdtempSync(join(tmpdir(), "pf-byok-harvest-"));
+    try {
+      const mapPath = join(root, "map.json");
+      writeFileSync(mapPath, JSON.stringify([MAP_ENTRY]), "utf8");
+      const bot = { login: "pullfrog[bot]" };
+      const pages: Record<string, unknown[]> = {
+        "repos/csdev19/bench-pf-widget/pulls/3/reviews": [
+          { id: 11, user: bot, commit_id: "c".repeat(40), submitted_at: "2026-12-14T10:03:00Z", html_url: "https://github.com/x/y/pull/3#r11", body: "Two issues.\n\n[View workflow run](https://github.com/csdev19/bench-pf-widget/actions/runs/9876543210/attempts/1)" },
+        ],
+        "repos/csdev19/bench-pf-widget/pulls/3/comments": [
+          { id: 21, user: bot, pull_request_review_id: 11, path: "src/a.ts", line: 12, body: '<img alt="P1" src="https://pullfrog.com/badges/p1.svg"> **Non-blocking** Null deref when the header is missing.\n[Fix all ✅](https://pullfrog.com/fix/x)' },
+          { id: 22, user: bot, pull_request_review_id: 11, path: "src/b.ts", line: null, original_line: 5, body: "Unclosed handle on the error path." },
+          { id: 23, user: bot, pull_request_review_id: 11, in_reply_to_id: 21, path: "src/a.ts", line: 12, body: "reply, not a finding" },
+          { id: 24, user: { login: "someone" }, path: "src/a.ts", line: 1, body: "human comment" },
+        ],
+        "repos/csdev19/bench-pf-widget/issues/3/comments": [],
+      };
+      const shell: Shell = (cmd) => {
+        if (cmd[0] === "gh" && cmd[1] === "api") {
+          const key = cmd[cmd.length - 1]!;
+          return { ok: true, stdout: JSON.stringify([pages[key] ?? []]), stderr: "", code: 0 };
+        }
+        if (cmd[0] === "gh" && cmd[1] === "run") {
+          expect(cmd).toContain("9876543210");
+          return { ok: true, stdout: PULLFROG_LOG_FIXTURE, stderr: "", code: 0 };
+        }
+        return { ok: false, stdout: "", stderr: "unexpected", code: 1 };
+      };
+      const res = harvestPullfrogByok({ mapPath, outDir: root, shell, log: () => {} });
+      expect(res.reviews).toBe(1);
+      const review = (JSON.parse(readFileSync(join(root, "pullfrog-byok-reviews", "widget-7.json"), "utf8")) as CapturedBotReview[])[0]!;
+      expect(review.bot).toBe("pullfrog-byok");
+      expect(review.repo).toBe("acme/widget");
+      expect(review.model_disclosed).toBe("anthropic/claude-opus-5-5");
+      expect(review.findings.map((f) => [f.path, f.line])).toEqual([["src/a.ts", 12], ["src/b.ts", 5]]);
+      expect(review.findings[0]!.raw_severity).toBe("P1");
+      for (const f of review.findings) expect(detectBlindingLeaks(f.text)).toEqual([]);
+      expect(review.findings[0]!.text).toContain("Null deref when the header is missing.");
+      const summary = JSON.parse(readFileSync(join(root, "pullfrog-byok-runs", "summary.json"), "utf8")) as ExternalArmRunSummary[];
+      expect(summary).toHaveLength(1);
+      expect(summary[0]).toMatchObject({ id: "widget-7", tool: "pullfrog-byok", bucket: "byok-small", cost_usd: 1.4031, turns: 27, tier: "standard", effort: "high", findings_count: 2, run_id: "9876543210" });
+      expect(summary[0]!.wall_seconds).toBeCloseTo(211.408, 6);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("cleanup deletes the secret from every distinct replay repo and tolerates already-absent secrets", () => {
+    const root = mkdtempSync(join(tmpdir(), "pf-byok-cleanup-"));
+    try {
+      const mapPath = join(root, "map.json");
+      writeFileSync(mapPath, JSON.stringify([MAP_ENTRY, { ...MAP_ENTRY, id: "widget-8" }, { ...MAP_ENTRY, id: "other-1", replay_repo: "csdev19/bench-pf-other" }]), "utf8");
+      const calls: string[][] = [];
+      const shell: Shell = (cmd) => {
+        calls.push(cmd);
+        const absent = cmd.includes("csdev19/bench-pf-other");
+        return { ok: !absent, stdout: "", stderr: absent ? "HTTP 404: Not Found" : "", code: absent ? 1 : 0 };
+      };
+      const res = cleanupPullfrogSecrets({ mapPath, shell, log: () => {} });
+      expect(calls.map((c) => c.slice(0, 4).join(" "))).toEqual(["gh secret delete ANTHROPIC_API_KEY", "gh secret delete ANTHROPIC_API_KEY"]);
+      expect(res.deleted).toEqual(["csdev19/bench-pf-widget:ANTHROPIC_API_KEY"]);
+      expect(res.failed).toEqual([]);
+      calls.length = 0;
+      cleanupPullfrogSecrets({ mapPath, dryRun: true, shell, log: () => {} });
+      expect(calls).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("pullfrog-byok as an anonymized arm: packets + report", () => {
+  const row = (id: string, pr: number): ManifestRow => ({
+    id, mode: "representative", target_kind: "", repo: "acme/widget", pr, language: "ts",
+    base_sha: "a".repeat(40), head_sha: "b".repeat(40), additions: 10, deletions: 1, changed_files: 1,
+    rivals_present: "pullfrog", rival_models: "pullfrog:deepseek-v4.1-flash-1017", fix_sha: "", pr_url: "", notes: "byok-small|ts|routine",
+  });
+  const captured = (bot: CapturedBotReview["bot"], id: string, text: string): CapturedBotReview[] => [
+    { repo: "acme/widget", pr: 1, bot, bot_login: "pullfrog[bot]", commit_id: "c", review_id: 1, submitted_at: "", model_disclosed: bot === "pullfrog" ? "deepseek-v4.1-flash-1017" : "anthropic/claude-opus-5-5", url: "", findings: [{ local_id: "f01", path: `src/${id}.ts`, line: 3, text }], raw_body_excerpt: "" },
+  ];
+
+  test("buildAllPackets shuffles extra bot dirs in as a separate arm from live OSS pullfrog, with zero leaks", () => {
+    const root = mkdtempSync(join(tmpdir(), "pf-byok-packets-"));
+    try {
+      for (const d of ["wachiman-runs", "bot-reviews", "pullfrog-byok-reviews"]) mkdirSync(join(root, d), { recursive: true });
+      const manifest = join(root, "manifest.tsv");
+      writeFileSync(manifest, formatManifestTsv([row("w-1", 1)]), "utf8");
+      writeFileSync(join(root, "wachiman-runs", "w-1.json"), JSON.stringify({ findings: [{ title: "Race in cache", body: "Two writers interleave.", path: "src/w-1.ts", line: 9 }] }), "utf8");
+      writeFileSync(join(root, "bot-reviews", "w-1.json"), JSON.stringify(captured("pullfrog", "w-1", "Typo in constant name.")), "utf8");
+      writeFileSync(join(root, "pullfrog-byok-reviews", "w-1.json"), JSON.stringify(captured("pullfrog-byok", "w-1", "**Non-blocking** Null deref on `ctx`.\n[Fix all ✅](https://pullfrog.com/x)")), "utf8");
+
+      const { written, keyPath } = buildAllPackets({
+        manifestPath: manifest,
+        wachimanRunsDir: join(root, "wachiman-runs"),
+        botReviewsDir: join(root, "bot-reviews"),
+        extraBotDirs: [join(root, "pullfrog-byok-reviews")],
+        outDir: root,
+        seed: "s",
+      });
+      expect(written).toBe(1);
+      const key = JSON.parse(readFileSync(keyPath, "utf8")) as Record<string, BlindKeyEntry>;
+      const tools = Object.values(key["w-1"]!.arms).map((a) => a.tool).sort();
+      expect(tools).toEqual(["pullfrog", "pullfrog-byok", "wachiman"]);
+      const md = readFileSync(join(root, "packets", "w-1.md"), "utf8");
+      expect(detectBlindingLeaks(md)).toEqual([]);
+      expect(md).toContain("Null deref on `ctx`.");
+      expect(md).not.toMatch(/byok|non-blocking|fix all/i);
+
+      // Without the extra dir the arm is absent.
+      const plain = buildAllPackets({ manifestPath: manifest, wachimanRunsDir: join(root, "wachiman-runs"), botReviewsDir: join(root, "bot-reviews"), outDir: join(root, "plain"), seed: "s" });
+      const plainKey = JSON.parse(readFileSync(plain.keyPath, "utf8")) as Record<string, BlindKeyEntry>;
+      expect(Object.values(plainKey["w-1"]!.arms).map((a) => a.tool).sort()).toEqual(["pullfrog", "wachiman"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("report renders Wachiman vs Pullfrog BYOK economics overall and stratified by size bucket", () => {
+    const keys: BlindKeyEntry[] = ["c1", "c2"].map((id, i) => ({
+      id, mode: "representative", target_kind: "", repo: "acme/widget", pr: i + 1, seed: "s",
+      arms: { "Arm A": { tool: "wachiman", model_disclosed: "wachiman@2" }, "Arm B": { tool: "pullfrog-byok", model_disclosed: "anthropic/claude-opus-5-5" } },
+    }));
+    const f = (finding_id: string, arm_label: string, verdict: JudgePacketResult["findings"][number]["verdict"], cluster_id: string | null): JudgePacketResult["findings"][number] => ({
+      finding_id, arm_label, verdict, defect_class: "logic-edge-case", evidence_location: "in-diff", difficulty: 2, actionability: "should-fix", cluster_id, rationale: "r",
+    });
+    const judged = new Map<string, JudgePacketResult>([
+      ["c1", { case_id: "c1", judge_model: "j", cost_usd: 0.1, duration_ms: 1, findings: [f("A-f01", "Arm A", "real-important", "c01"), f("B-f01", "Arm B", "real-important", "c01")] }],
+      ["c2", { case_id: "c2", judge_model: "j", cost_usd: 0.1, duration_ms: 1, findings: [f("A-f01", "Arm A", "real-critical", "c01"), f("B-f01", "Arm B", "real-minor", "c02")] }],
+    ]);
+    const wRun = (id: string, cost: number): WachimanRunSummary => ({
+      id, mode: "representative", repo: "acme/widget", pr: 1, engine_version: "2", model: "m", verifier_model: "m", tier: "standard", cost_usd: cost,
+      stage_costs: { patrol_usd: cost, lead_usd: 0, specialists_usd: 0, verifier_usd: 0, other_usd: 0 }, calls: 1, turns: 10, wall_seconds: 100,
+      findings_count: 1, verifier_dropped: 0, partial: false, output_json: "", log_file: "",
+    });
+    const bRun = (id: string, bucket: string, cost: number | null, turns: number | null, wall: number | null): ExternalArmRunSummary => ({
+      id, mode: "representative", repo: "acme/widget", pr: 1, tool: "pullfrog-byok", bucket, model: "anthropic/claude-opus-5-5", effort: "high", tier: "standard",
+      cost_usd: cost, input_tokens: null, cache_read_tokens: null, cache_write_tokens: null, output_tokens: null, total_tokens: null, turns, wall_seconds: wall,
+      findings_count: 1, run_id: null, replay_repo: "o/r", replay_pr_url: "",
+    });
+
+    const a = computeModeAnalytics("representative", keys, judged, [wRun("c1", 0.5), wRun("c2", 1.5)], {
+      pullfrogByokSummaries: [bRun("c1", "byok-small", 1.0, 20, 200), bRun("c2", "byok-medium", 3.0, 40, 400)],
+    });
+    const h = a.byok_head_to_head!;
+    expect(h.shared_prs).toBe(2);
+    expect(h.overall.wachiman).toMatchObject({ prs: 2, total_usd: 2, mean_usd: 1, median_usd: 1, high_bugs: 2, real_bugs: 2, usd_per_high_bug: 1, usd_per_real_bug: 1, mean_turns: 10, mean_wall_seconds: 100 });
+    expect(h.overall.byok).toMatchObject({ prs: 2, total_usd: 4, mean_usd: 2, high_bugs: 1, real_bugs: 2, usd_per_high_bug: 4, usd_per_real_bug: 2, mean_turns: 30, mean_wall_seconds: 300 });
+    expect(Object.keys(h.by_bucket)).toEqual(["byok-medium", "byok-small"]);
+    expect(h.by_bucket["byok-small"]!.byok).toMatchObject({ prs: 1, total_usd: 1, usd_per_high_bug: 1 });
+    expect(h.by_bucket["byok-small"]!.wachiman).toMatchObject({ total_usd: 0.5, usd_per_high_bug: 0.5 });
+    expect(h.by_bucket["byok-medium"]!.byok).toMatchObject({ high_bugs: 0, real_bugs: 1, usd_per_high_bug: null, usd_per_real_bug: 3 });
+
+    const md = renderMarkdownReport([a]);
+    expect(md).toContain("### Cost & Efficiency Head-to-Head: Wachiman v2 vs Pullfrog BYOK");
+    expect(md).toContain("| `byok-small` | pullfrog-byok | 1 | $1.00 |");
+    expect(md).toContain("| `byok-medium` | wachiman | 1 | $1.50 |");
+    expect(md).toContain("| **Overall** | pullfrog-byok | 2 | $2.00 | $2.00 | $4.00 | $4.00 | $2.00 | 1 / 2 | 30.0 | 300s |");
+
+    // Unparseable cost stays n/a, never a fake zero.
+    const unpriced = computeModeAnalytics("representative", keys, judged, [wRun("c1", 0.5), wRun("c2", 1.5)], {
+      pullfrogByokSummaries: [bRun("c1", "byok-small", null, null, null)],
+    });
+    expect(unpriced.byok_head_to_head!.overall.byok).toMatchObject({ prs: 1, priced_prs: 0, total_usd: 0, mean_usd: null, usd_per_high_bug: null, mean_turns: null });
+
+    // No BYOK summaries -> no section.
+    expect(computeModeAnalytics("representative", keys, judged, [wRun("c1", 0.5)]).byok_head_to_head).toBeUndefined();
   });
 });

@@ -9,12 +9,21 @@
  *   bun 2026-12-oss-benchmark/scripts/cli.ts packets --manifest <dir>/manifest.tsv --out <dir> --seed 2026-12-12
  *   bun 2026-12-oss-benchmark/scripts/cli.ts judge --manifest <dir>/manifest.tsv --out <dir> --max-spend-usd 10
  *   bun 2026-12-oss-benchmark/scripts/cli.ts report --out <dir>
+ *   bun 2026-12-oss-benchmark/scripts/cli.ts pullfrog-setup --manifest <tsv> --owner <gh-owner> --prefix bench-pf- --out <dir> [--public] [--dry-run]
+ *   bun 2026-12-oss-benchmark/scripts/cli.ts pullfrog-trigger --map <dir>/pullfrog-byok-map.json [--mode ready|comment] [--dry-run]
+ *   bun 2026-12-oss-benchmark/scripts/cli.ts pullfrog-harvest --map <dir>/pullfrog-byok-map.json --out <dir>
  *   bun 2026-12-oss-benchmark/scripts/cli.ts all --manifest <dir>/manifest.tsv --out <dir> --wachiman-bin <path> --max-spend-usd 20
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runBlindJudge, runCrossFamilyJudge } from "./judge.ts";
 import { formatManifestTsv, mineRepresentativeRepo, mineTargetPr } from "./mine.ts";
+import {
+  cleanupPullfrogSecrets,
+  harvestPullfrogByok,
+  setupPullfrogReplayRepos,
+  triggerPullfrogReviews,
+} from "./pullfrog-byok.ts";
 import { buildAllPackets, parseManifestTsv, type WachimanArmSpec } from "./packets.ts";
 import { generateReport } from "./report.ts";
 import { runPromptOnlyBenchmark, runWachimanBenchmark } from "./run.ts";
@@ -74,10 +83,14 @@ Commands:
   mine-target  Append one target PR (--repo owner/repo --pr <n> --lang <l> --kind escaped|rival-challenge [--fix-sha <sha>] --out <dir>)
   run          Run Wachiman locally in zero-leak fixtures (--manifest <tsv> --out <dir> --wachiman-bin <bin> [--runs-subdir wachiman-runs] [--prompt <file> --prompt-runs beside|instead] [--max-spend-usd 20] [--verifier-model claude-sonnet-5-5] [--dry-run])
   run-prompt   Run a standalone prompt in isolated claude -p (--manifest <tsv> --out <dir> --prompt <file> [--runs-subdir prompt-only-runs] [--max-spend-usd 15] [--dry-run])
-  packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--wachiman-arm tool=dir[=label]]... [--no-bots] [--seed 2026-12-12])
+  packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--wachiman-arm tool=dir[=label]]... [--extra-bot-dir <dir>]... [--no-bots] [--seed 2026-12-12])
   judge        Run automated structured blind judge (--manifest <tsv> --out <dir> [--model claude-sonnet-5-5] [--max-spend-usd 15] [--dry-run])
   judge-cross  Run cross-family blind second judge via Codex (--manifest <tsv> --out <dir> [--model gpt-6.2-sol] [--effort high] [--filter high-and-disagreements|all] [--dry-run])
-  report       Unblind and generate report.md + analytics.json (--out <dir> [--wachiman-arm tool=dir]... [--primary-arm <tool>])
+  report       Unblind and generate report.md + analytics.json (--out <dir> [--wachiman-arm tool=dir]... [--primary-arm <tool>] [--pullfrog-byok-summary <path>])
+  pullfrog-setup            One isolated replay repo per source repo + Draft PRs (--manifest <tsv> --owner <gh-owner> --out <dir> [--prefix bench-pf-] [--public] [--ssh-host <alias>] [--set-secret <ENV_VAR>] [--cache-root <dir>] [--dry-run])
+  pullfrog-trigger          Start Pullfrog reviews sequentially (--map <json> [--model anthropic/claude-opus-5-5] [--effort high] [--mode ready|comment] [--delay-sec 10] [--limit N] [--force] [--dry-run])
+  pullfrog-harvest          Capture reviews + per-PR cost/turns/wall time (--map <json> --out <dir> [--dry-run])
+  pullfrog-cleanup-secrets  Delete the API key secret from every replay repo (--map <json> [--secret ANTHROPIC_API_KEY]... [--dry-run])
   all          Run -> Packets -> Judge -> Report in one command
 `;
 
@@ -204,6 +217,7 @@ async function main() {
       wachimanRunsDir: join(outDir, "wachiman-runs"),
       wachimanArms,
       botReviewsDir: bools.has("no-bots") ? "" : join(outDir, "bot-reviews"),
+      extraBotDirs: (multi.get("extra-bot-dir") ?? []).map((d) => (d.startsWith("/") ? d : join(outDir, d))),
       outDir,
       seed,
     });
@@ -252,8 +266,62 @@ async function main() {
       outDir,
       wachimanArms,
       primaryWachimanArm: flags.get("primary-arm"),
+      pullfrogByokSummaryPath: flags.get("pullfrog-byok-summary"),
     });
     console.log(`Report generated:\n  Markdown: ${res.markdownPath}\n  JSON:     ${res.jsonPath}`);
+    return;
+  }
+
+  if (cmd === "pullfrog-setup") {
+    setupPullfrogReplayRepos({
+      manifestPath: need(flags, "manifest"),
+      owner: need(flags, "owner"),
+      prefix: flags.get("prefix") ?? "bench-pf-",
+      outDir: need(flags, "out"),
+      isPublic: bools.has("public"),
+      sshHost: flags.get("ssh-host"),
+      setSecretFromEnv: flags.get("set-secret"),
+      cacheRoot: flags.get("cache-root"),
+      dryRun: bools.has("dry-run"),
+    });
+    return;
+  }
+
+  if (cmd === "pullfrog-trigger") {
+    const mode = flags.get("mode") ?? "ready";
+    if (mode !== "ready" && mode !== "comment") throw new Error(`--mode must be ready or comment, got "${mode}"`);
+    const res = await triggerPullfrogReviews({
+      mapPath: need(flags, "map"),
+      model: flags.get("model"),
+      effort: flags.get("effort"),
+      mode,
+      delaySec: flags.has("delay-sec") ? Number(flags.get("delay-sec")) : undefined,
+      limit: flags.has("limit") ? Number(flags.get("limit")) : undefined,
+      force: bools.has("force"),
+      dryRun: bools.has("dry-run"),
+    });
+    console.log(`Triggered ${res.triggered.length}, skipped ${res.skipped.length}`);
+    return;
+  }
+
+  if (cmd === "pullfrog-harvest") {
+    const res = harvestPullfrogByok({
+      mapPath: need(flags, "map"),
+      outDir: need(flags, "out"),
+      dryRun: bools.has("dry-run"),
+    });
+    console.log(`Harvested ${res.reviews} review(s); no Pullfrog output yet for ${res.missing.length}${res.missing.length ? `: ${res.missing.join(", ")}` : ""}`);
+    return;
+  }
+
+  if (cmd === "pullfrog-cleanup-secrets") {
+    const res = cleanupPullfrogSecrets({
+      mapPath: need(flags, "map"),
+      secrets: multi.get("secret"),
+      dryRun: bools.has("dry-run"),
+    });
+    console.log(`Deleted ${res.deleted.length} secret(s), failed ${res.failed.length}`);
+    if (res.failed.length > 0) process.exitCode = 1;
     return;
   }
 

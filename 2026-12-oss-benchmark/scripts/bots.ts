@@ -60,6 +60,8 @@ export const FORBIDDEN_LEAK_PATTERNS: readonly RegExp[] = [
   /app\.greptile\.com/i,
   /prompt\s+to\s+fix\s+with\s+ai/i,
   /prompt\s+for\s+ai\s+agents/i,
+  /view\s+workflow\s+run/i,
+  /github\.com\/\S+\/actions\/runs\/\d+/i,
   /shadow\s+auto-approve/i,
   /<!--\s*(?:wachi|coderabbit|pullfrog|greptile|cubic|metadata:|summary by)/i,
   /\b(?:patrol-v2|squad:specialist|exhaustive|tier=)\b/i,
@@ -82,6 +84,20 @@ export function sanitizeForBlindJudge(raw: string): string {
   s = s.replace(/<picture[\s\S]*?<\/picture>/gi, "");
   s = s.replace(/<a[^>]*>\s*<img[^>]*>\s*<\/a>/gi, "");
   s = s.replace(/<img[^>]*>/gi, "");
+
+  // Remove Pullfrog boilerplate: `[Fix all ✅](url)` / `[Fix 👍s](url)` action links (and bare lines made only of them),
+  // `[View workflow run](...)` footers and raw Actions run URLs, "Pullfrog review metadata" lines, and
+  // `Using \`model\`` footer lines. Only whole-line forms are removed so prose like "Using `x` here" survives.
+  s = s.replace(/\[\s*Fix\s+(?:all|👍s?)[^\]\n]*\]\([^)\n]*\)/gi, "");
+  s = s.replace(/^[\s>*_|·\-–—✅✔\uFE0F]*(?:Fix\s+(?:all|👍s?)[\s>*_|·\-–—✅✔\uFE0F]*)+$/gim, "");
+  s = s.replace(/^.*\[?\s*View workflow run\s*\]?.*$/gim, "");
+  s = s.replace(/https?:\/\/github\.com\/\S+\/actions\/runs\/\d+\S*/gi, "");
+  s = s.replace(/<details>\s*<summary>[^<]*Pullfrog review metadata[^<]*<\/summary>[\s\S]*?<\/details>/gi, "");
+  s = s.replace(/^.*Pullfrog review metadata.*$/gim, "");
+  s = s.replace(/^[\s>*_|｜·\-–—]*Using\s+`[^`\n]+`(?:\s*[｜|·][^\n]*)?\s*$/gim, "");
+  // Pullfrog's `Non-blocking` label (line prefix or parenthetical) is a severity tag.
+  s = s.replace(/^\s*(?:\*\*|_)?Non-blocking(?:\*\*|_)?\s*[:·\-–—]?\s*/gim, "");
+  s = s.replace(/\(\s*non-blocking\s*\)\s*/gi, "");
 
   // Remove "Prompt for AI Agents" / "Prompt To Fix With AI" / "Supported by static analysis" / "Tools" boilerplate blocks
   // in both <details><summary>...</summary>...</details> and CodeRabbit's newer `<dl><dd>...</dd></dl>` format.

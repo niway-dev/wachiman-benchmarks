@@ -163,6 +163,8 @@ export function buildAllPackets(opts: {
   wachimanRunsDir?: string;
   wachimanArms?: WachimanArmSpec[];
   botReviewsDir: string;
+  /** Extra directories of `<id>.json` captured reviews (e.g. `pullfrog-byok-reviews`), shuffled as anonymized arms. */
+  extraBotDirs?: string[];
   outDir: string;
   seed: string;
 }): { written: number; keyPath: string } {
@@ -215,6 +217,15 @@ export function buildAllPackets(opts: {
             findings: rev.findings,
           });
         }
+      }
+    }
+
+    for (const dir of opts.extraBotDirs ?? []) {
+      const extraPath = join(dir, `${row.id}.json`);
+      if (!existsSync(extraPath)) continue;
+      const reviews = JSON.parse(readFileSync(extraPath, "utf8")) as CapturedBotReview[];
+      for (const rev of reviews) {
+        arms.push({ tool: rev.bot, model_disclosed: rev.model_disclosed, findings: rev.findings });
       }
     }
 

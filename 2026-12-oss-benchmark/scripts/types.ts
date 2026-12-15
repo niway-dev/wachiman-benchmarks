@@ -14,7 +14,10 @@ export type TargetKind = "escaped" | "rival-challenge";
 
 export type RivalBot = "coderabbit" | "pullfrog" | "greptile" | "cubic";
 
-export type ArmTool = "wachiman" | RivalBot | (string & {});
+/** Pullfrog run with the benchmark owner's own Anthropic key (BYOK), distinct from the live OSS `pullfrog` arm. */
+export type ExternalArm = RivalBot | "pullfrog-byok";
+
+export type ArmTool = "wachiman" | ExternalArm | (string & {});
 
 export function isWachimanTool(tool: ArmTool): boolean {
   return tool === "wachiman" || tool.startsWith("wachiman-") || tool.startsWith("wachiman@");
@@ -72,7 +75,7 @@ export interface NormalizedFinding {
 export interface CapturedBotReview {
   repo: string;
   pr: number;
-  bot: RivalBot;
+  bot: ExternalArm;
   bot_login: string;
   commit_id: string;
   review_id: number;
@@ -111,6 +114,35 @@ export interface WachimanRunSummary {
   partial: boolean;
   output_json: string;
   log_file: string;
+}
+
+/**
+ * Per-PR cost/latency of an externally run arm (Pullfrog BYOK) parsed from its GitHub Actions log.
+ * Numeric fields are `null` when the log did not expose them, never guessed.
+ */
+export interface ExternalArmRunSummary {
+  id: string;
+  mode: BenchmarkMode;
+  repo: string;
+  pr: number;
+  tool: ArmTool;
+  /** Size bucket from the manifest notes, e.g. `byok-small`, `byok-medium`, `byok-heavy`. */
+  bucket: string;
+  model: string;
+  effort: string;
+  tier: string;
+  cost_usd: number | null;
+  input_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+  turns: number | null;
+  wall_seconds: number | null;
+  findings_count: number;
+  run_id: string | null;
+  replay_repo: string;
+  replay_pr_url: string;
 }
 
 export interface BlindArm {
