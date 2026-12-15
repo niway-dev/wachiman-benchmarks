@@ -62,6 +62,7 @@ export const FORBIDDEN_LEAK_PATTERNS: readonly RegExp[] = [
   /prompt\s+for\s+ai\s+agents/i,
   /view\s+workflow\s+run/i,
   /github\.com\/\S+\/actions\/runs\/\d+/i,
+  /bench-pf-/i,
   /shadow\s+auto-approve/i,
   /<!--\s*(?:wachi|coderabbit|pullfrog|greptile|cubic|metadata:|summary by)/i,
   /\b(?:patrol-v2|squad:specialist|exhaustive|tier=)\b/i,
@@ -84,6 +85,18 @@ export function sanitizeForBlindJudge(raw: string): string {
   s = s.replace(/<picture[\s\S]*?<\/picture>/gi, "");
   s = s.replace(/<a[^>]*>\s*<img[^>]*>\s*<\/a>/gi, "");
   s = s.replace(/<img[^>]*>/gi, "");
+
+  // Rewrite replay-repo GitHub blob links (`[label](https://github.com/.../bench-pf-.../blob/<sha>/<path>#L<line>)`)
+  // into plain code references so replay-repo names never leak into blind packets.
+  s = s.replace(
+    /\[([^\]]+)\]\(https?:\/\/github\.com\/[^/\s]+\/bench-pf-[^/\s]+\/blob\/[0-9a-f]+\/([^#\s)]+)(?:#L(\d+)(?:-L\d+)?)?\)/gi,
+    (_m, label: string, path: string, line?: string) => {
+      const cleanLabel = label.trim();
+      const loc = line ? `${path}:${line}` : path;
+      return cleanLabel.includes(path) || cleanLabel.includes(":") ? cleanLabel : `${cleanLabel} (\`${loc}\`)`;
+    },
+  );
+  s = s.replace(/https?:\/\/github\.com\/[^/\s]+\/bench-pf-[^)\s]+/gi, "");
 
   // Remove Pullfrog boilerplate: `[Fix all ✅](url)` / `[Fix 👍s](url)` action links (and bare lines made only of them),
   // `[View workflow run](...)` footers and raw Actions run URLs, "Pullfrog review metadata" lines, and

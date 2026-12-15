@@ -17,6 +17,7 @@ import {
   bucketFromNotes,
   cleanupPullfrogSecrets,
   defaultShell,
+  extractPullfrogBodyFindings,
   extractWorkflowRunId,
   harvestPullfrogByok,
   parsePullfrogActionsLog,
@@ -565,6 +566,8 @@ const PULLFROG_LOG_FIXTURE = [
   "build\tRun agent\t2026-12-14T10:00:02.5000000Z » model:   anthropic/claude-opus-5-5 (resolved from anthropic/claude-opus)",
   "build\tRun agent\t2026-12-14T10:00:02.5100000Z » effort:  high",
   "build\tRun agent\t2026-12-14T10:00:02.5200000Z » routed:  standard (jev: stakes 54, workload 73)",
+  "build\tRun agent\t2026-12-14T10:00:02.5300000Z   model: anthropic/claude-opus",
+  "build\tRun agent\t2026-12-14T10:00:02.5400000Z   effort: 0.5",
   "build\tRun agent\t2026-12-14T10:03:33.0000000Z ╔═══════╤════════════╤═════════════╤════════╤═════════╤══════════╗",
   "build\tRun agent\t2026-12-14T10:03:33.0000001Z ║ Input │ Cache Read │ Cache Write │ Output │ Total   │ Cost ($) ║",
   "build\tRun agent\t2026-12-14T10:03:33.0000002Z ╟───────┼────────────┼─────────────┼────────┼─────────┼──────────╢",
@@ -622,6 +625,30 @@ describe("pullfrog byok log + review parsing", () => {
     expect(extractWorkflowRunId(body)).toBe("9876543210");
     expect(extractWorkflowRunId("see https://github.com/o/r/actions/runs/42 for details")).toBe("42");
     expect(extractWorkflowRunId("no link here")).toBeNull();
+  });
+
+  test("extractPullfrogBodyFindings parses ### Non-blocking bullets and strips bench-pf replay links", () => {
+    const body = [
+      "> ℹ️ No blocking issues. Two non-blocking findings below.",
+      "",
+      "**Approach:** sound.",
+      "",
+      "### Non-blocking",
+      "",
+      "- **A late shutdown stops the next Listen.** [`App.beginDraining`](https://github.com/csdev19/bench-pf-fiber/blob/abcdef012345/listen.go#L827-L835) sets `shutdownPending` when empty.",
+      "- **Missing test.** Cover the double shutdown in `listen_test.go:180`.",
+      "",
+      "<sup>Using `claude-opus-5-5`</sup>",
+    ].join("\n");
+    const items = extractPullfrogBodyFindings(body);
+    expect(items).toHaveLength(2);
+    expect(items[0]!.path).toBe("listen.go");
+    expect(items[0]!.line).toBe(827);
+    expect(items[0]!.raw_severity).toBe("non-blocking");
+    expect(items[0]!.text).toContain("listen.go:827");
+    expect(detectBlindingLeaks(items[0]!.text)).toEqual([]);
+    expect(items[1]!.path).toBe("listen_test.go");
+    expect(items[1]!.line).toBe(180);
   });
 
   test("bucketFromNotes takes the manifest size bucket", () => {

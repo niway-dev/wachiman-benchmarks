@@ -109,6 +109,8 @@ export function parsePullfrogActionsLog(logText: string): PullfrogLogMetrics {
     tier: "unknown",
   };
 
+  let sawResolvedModel = false;
+  let sawResolvedEffort = false;
   for (const line of lines) {
     // The last usage table wins: it is the run total.
     const box = BOX_ROW_RE.exec(line);
@@ -125,10 +127,20 @@ export function parsePullfrogActionsLog(logText: string): PullfrogLogMetrics {
     if (turns) out.turns = Number(turns[1]);
     const wall = /Pullfrog completed in (\d+)\s*ms/i.exec(line);
     if (wall) out.wall_seconds = Number(wall[1]) / 1000;
-    const model = /^\s*(?:»\s*)?model:\s+(\S+)/i.exec(line);
-    if (model) out.model = model[1]!;
-    const effort = /^\s*(?:»\s*)?effort:\s+(\S+)/i.exec(line);
-    if (effort) out.effort = effort[1]!;
+    const model = /^\s*(»\s*)?model:\s+(\S+)/i.exec(line);
+    if (model) {
+      if (model[1] || !sawResolvedModel) {
+        out.model = model[2]!;
+        if (model[1]) sawResolvedModel = true;
+      }
+    }
+    const effort = /^\s*(»\s*)?effort:\s+(\S+)/i.exec(line);
+    if (effort) {
+      if (effort[1] || !sawResolvedEffort) {
+        out.effort = effort[2]!;
+        if (effort[1]) sawResolvedEffort = true;
+      }
+    }
     const tier = /^\s*(?:»\s*)?routed:\s+([A-Za-z][\w-]*)/i.exec(line);
     if (tier) out.tier = tier[1]!;
   }
@@ -141,6 +153,74 @@ export function extractWorkflowRunId(reviewBody: string): string | null {
   if (link) return link[1]!;
   const any = /https?:\/\/github\.com\/[^\s)]*?\/actions\/runs\/(\d+)/i.exec(reviewBody);
   return any ? any[1]! : null;
+}
+
+const BODY_FINDING_HEADING_RE = /^###\s+(Blocking|Non-blocking|Findings)\s*$/i;
+const BLOB_LOC_RE = /https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/blob\/[0-9a-f]+\/([^#\s)]+)(?:#L(\d+)(?:-L\d+)?)?/i;
+const INLINE_LOC_RE = /`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)(?:-\d+)?`/;
+
+/**
+ * Extracts structured bullet findings from Pullfrog's PR review body (`### Blocking`, `### Non-blocking`,
+ * `### Findings`). Pullfrog posts non-blocking findings as top-level bullets in the review body rather than
+ * inline diff comments; harvesting them keeps the blind comparison complete and fair.
+ */
+export function extractPullfrogBodyFindings(reviewBody: string): Array<{
+  path: string;
+  line: number;
+  raw_severity: string;
+  text: string;
+}> {
+  if (!reviewBody) return [];
+  // Strip HTML comments (metadata block) and trailing <sup> footer before parsing sections.
+  const cleaned = reviewBody
+    .replace(/\r\n/g, "\n")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<sup[\s\S]*?<\/sup>/gi, "");
+
+  const lines = cleaned.split("\n");
+  const out: Array<{ path: string; line: number; raw_severity: string; text: string }> = [];
+
+  let activeSeverity: string | null = null;
+  let currentBullet: string[] | null = null;
+
+  const flush = () => {
+    if (!currentBullet || !activeSeverity) return;
+    const rawItem = currentBullet.join("\n").trim();
+    currentBullet = null;
+    if (!rawItem) return;
+    const blob = BLOB_LOC_RE.exec(rawItem);
+    const inlineLoc = blob ? null : INLINE_LOC_RE.exec(rawItem);
+    const path = blob?.[1] ?? inlineLoc?.[1] ?? "(review-body)";
+    const line = Number(blob?.[2] ?? inlineLoc?.[2] ?? 0);
+    const text = sanitizeForBlindJudge(rawItem);
+    if (!text) return;
+    out.push({ path, line, raw_severity: activeSeverity, text });
+  };
+
+  for (const line of lines) {
+    const heading = BODY_FINDING_HEADING_RE.exec(line.trim());
+    if (heading) {
+      flush();
+      activeSeverity = heading[1]!.toLowerCase();
+      continue;
+    }
+    if (/^#{1,3}\s+/.test(line)) {
+      flush();
+      activeSeverity = null;
+      continue;
+    }
+    if (!activeSeverity) continue;
+
+    const bulletStart = /^-\s+(.*)$/.exec(line);
+    if (bulletStart) {
+      flush();
+      currentBullet = [bulletStart[1]!];
+    } else if (currentBullet) {
+      currentBullet.push(line);
+    }
+  }
+  flush();
+  return out;
 }
 
 /** `byok-small|ts|routine; ...` -> `byok-small`. */
@@ -694,6 +774,18 @@ export function harvestPullfrogByok(opts: HarvestOptions): { reviews: number; su
         text,
         raw_severity: /alt="(P[0-4])"/i.exec(raw)?.[1] ?? "",
         ...(c.html_url ? { url: c.html_url } : {}),
+      });
+    }
+
+    // Also harvest findings Pullfrog placed in its review body (`### Non-blocking` / `### Blocking`).
+    for (const bf of extractPullfrogBodyFindings(latest?.body ?? "")) {
+      findings.push({
+        local_id: `f${String(findings.length + 1).padStart(2, "0")}`,
+        path: bf.path,
+        line: bf.line,
+        text: bf.text,
+        raw_severity: bf.raw_severity,
+        ...(latest?.html_url ? { url: latest.html_url } : {}),
       });
     }
 
