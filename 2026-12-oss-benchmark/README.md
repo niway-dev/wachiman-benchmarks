@@ -1,5 +1,7 @@
 # Two-Mode OSS Benchmark Harness (`2026-12-oss-benchmark`)
 
+> **Testing a new Wachiman version?** Start at **[`BENCHMARK-PLAYBOOK.md`](BENCHMARK-PLAYBOOK.md)** for the frozen **15-PR Dev / 51-PR Held-Out** sample map, one-command `cli.ts compare` recipes, and automated `PASS / FAIL` Release Gates.
+
 Automated, zero-leak, blind-judged benchmark harness for measuring **Wachiman** against live OSS
 reviews from **CodeRabbit**, **Greptile**, **Cubic**, and **Pullfrog** on public repositories with
 non-trivial production logic.
@@ -170,12 +172,35 @@ outputs are kept by default so interrupted runs resume cleanly without re-spendi
 - `$OUT/report.md` — full Markdown analytics report (mode-separated tables + `escaped` vs `rival-challenge` split + cross-family judge verification + missed-bug backlog)
 - `$OUT/analytics.json` — machine-readable JSON for dashboards or trend charts
 
+## Pullfrog BYOK arm (same Claude model, billed API key)
+
+Frozen publication manifests live in [`manifests/`](manifests/) (`2026-12-pub-master-66.tsv` = `2026-12-pub-track3-pullfrog-byok.tsv` [15 dev PRs] + `2026-12-pub-heldout-51.tsv` [51 clean held-out PRs], `0` overlap). Track 3 runs Pullfrog on the
+manifest's 15 stratified PRs with the owner's own Anthropic key, one isolated replay repo per source repo
+(`<owner>/<prefix><repo>`), so cost and findings compare directly with Wachiman.
+
+```sh
+M=2026-12-oss-benchmark/manifests/2026-12-pub-track3-pullfrog-byok.tsv
+CLI="bun 2026-12-oss-benchmark/scripts/cli.ts"
+$CLI pullfrog-setup --manifest $M --owner <gh-owner> --prefix bench-pf- --out <dir> --public --dry-run   # plan only
+$CLI pullfrog-setup --manifest $M --owner <gh-owner> --prefix bench-pf- --out <dir> --public --set-secret ANTHROPIC_API_KEY
+$CLI pullfrog-trigger --map <dir>/pullfrog-byok-map.json --mode comment --model anthropic/claude-opus-5-5 --effort high
+$CLI pullfrog-harvest --map <dir>/pullfrog-byok-map.json --out <dir>
+$CLI packets --manifest $M --out <dir> --extra-bot-dir pullfrog-byok-reviews
+$CLI report --out <dir>            # picks up <dir>/pullfrog-byok-runs/summary.json
+$CLI pullfrog-cleanup-secrets --map <dir>/pullfrog-byok-map.json
+```
+
+Replay repos carry no upstream CI and no commit after `head_sha`; the injected workflow only runs for the owner and the
+Pullfrog bot and only receives the Anthropic credentials. `pullfrog-byok` is a separate arm from the live OSS
+`pullfrog` (DeepSeek Flash) one.
+
 ## Published Baselines & Reports
 
 - [`baseline-2026-12-12.md`](baseline-2026-12-12.md) — Early 8-PR Mode 1 pilot (`v2.0.0-beta.3`) + [`workstreams.md`](workstreams.md)
 - [`report-mode2-2026-12-12.md`](report-mode2-2026-12-12.md) — 21-PR Go/Rust + Mode 2 (`escaped` + `rival-challenge`) High-severity benchmark (`v2.0.0-beta.3` vs Wave 1 `61c657e1`, dual-judged by `claude-sonnet-5-5` + `gpt-6.2-sol`)
 - [`report-beta4-2026-12-12.md`](report-beta4-2026-12-12.md) — Combined 21-PR validation of `main` (`f96568d1` / `v2.0.0-beta.4` RC: Wave 1 + WS1–WS3, out-of-the-box defaults) vs `v2.0.0-beta.3`, dual-judged (`0 FP` across all 21 PRs on both judges)
 - [`report-byop-2026-12-12.md`](report-byop-2026-12-12.md) + [`results-byop-2026-12-12.json`](results-byop-2026-12-12.json) — Bring Your Own Prompt, 21 PRs: Your prompt alone (`$0.08/PR`) vs Your prompt + Wachiman engine (`instead`, `$0.33/PR`) vs Wachiman built-in prompt (`$0.34/PR`) vs Both prompts in parallel (`beside`, `$0.47/PR`), dual-judged, with the independent forensic audit disclosures
+- [`report-byok-3way-2026-12-15.md`](report-byok-3way-2026-12-15.md) + [`results-byok-3way-2026-12-15.json`](results-byok-3way-2026-12-15.json) — 15-PR public GitHub Actions BYOK head-to-head (5 Small / 5 Medium / 5 Heavy across 8 OSI repos, 24 public replay repos): Wachiman `v2.0.0-beta.4` Sonnet 5.5 (`$5.21`, `$0.35/PR`) vs Wachiman `v2.0.0-beta.4` Opus 5.5 (`$11.13`, `$0.74/PR`) vs Pullfrog BYOK Opus 5.5 (`$11.66`, `$0.78/PR`), dual-judged (`claude-sonnet-5-5` + `gpt-6.3-astra`, 92% High agreement)
 
 ## Tests
 

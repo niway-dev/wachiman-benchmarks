@@ -9,12 +9,24 @@
  *   bun 2026-12-oss-benchmark/scripts/cli.ts packets --manifest <dir>/manifest.tsv --out <dir> --seed 2026-12-12
  *   bun 2026-12-oss-benchmark/scripts/cli.ts judge --manifest <dir>/manifest.tsv --out <dir> --max-spend-usd 10
  *   bun 2026-12-oss-benchmark/scripts/cli.ts report --out <dir>
+ *   bun 2026-12-oss-benchmark/scripts/cli.ts pullfrog-setup --manifest <tsv> --owner <gh-owner> --prefix bench-pf- --out <dir> [--public] [--dry-run]
+ *   bun 2026-12-oss-benchmark/scripts/cli.ts pullfrog-trigger --map <dir>/pullfrog-byok-map.json [--mode ready|comment] [--dry-run]
+ *   bun 2026-12-oss-benchmark/scripts/cli.ts pullfrog-harvest --map <dir>/pullfrog-byok-map.json --out <dir>
+ *   bun 2026-12-oss-benchmark/scripts/cli.ts compare --manifest <tsv> --out <dir> --baseline beta4=<runsDir> --candidate-name vnext --wachiman-bin <path> [--dry-run]
+ *   bun 2026-12-oss-benchmark/scripts/cli.ts scorecard --out <dir> --baseline beta4=<runsDir> --candidate vnext=<runsDir>
  *   bun 2026-12-oss-benchmark/scripts/cli.ts all --manifest <dir>/manifest.tsv --out <dir> --wachiman-bin <path> --max-spend-usd 20
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runVersionComparison, scoreComparisonFromOutDir } from "./compare.ts";
 import { runBlindJudge, runCrossFamilyJudge } from "./judge.ts";
 import { formatManifestTsv, mineRepresentativeRepo, mineTargetPr } from "./mine.ts";
+import {
+  cleanupPullfrogSecrets,
+  harvestPullfrogByok,
+  setupPullfrogReplayRepos,
+  triggerPullfrogReviews,
+} from "./pullfrog-byok.ts";
 import { buildAllPackets, parseManifestTsv, type WachimanArmSpec } from "./packets.ts";
 import { generateReport } from "./report.ts";
 import { runPromptOnlyBenchmark, runWachimanBenchmark } from "./run.ts";
@@ -74,10 +86,16 @@ Commands:
   mine-target  Append one target PR (--repo owner/repo --pr <n> --lang <l> --kind escaped|rival-challenge [--fix-sha <sha>] --out <dir>)
   run          Run Wachiman locally in zero-leak fixtures (--manifest <tsv> --out <dir> --wachiman-bin <bin> [--runs-subdir wachiman-runs] [--prompt <file> --prompt-runs beside|instead] [--max-spend-usd 20] [--verifier-model claude-sonnet-5-5] [--dry-run])
   run-prompt   Run a standalone prompt in isolated claude -p (--manifest <tsv> --out <dir> --prompt <file> [--runs-subdir prompt-only-runs] [--max-spend-usd 15] [--dry-run])
-  packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--wachiman-arm tool=dir[=label]]... [--no-bots] [--seed 2026-12-12])
+  packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--wachiman-arm tool=dir[=label]]... [--bots-dir <dir>] [--extra-bot-dir <dir>]... [--no-bots] [--seed 2026-12-12])
   judge        Run automated structured blind judge (--manifest <tsv> --out <dir> [--model claude-sonnet-5-5] [--max-spend-usd 15] [--dry-run])
-  judge-cross  Run cross-family blind second judge via Codex (--manifest <tsv> --out <dir> [--model gpt-6.2-sol] [--effort high] [--filter high-and-disagreements|all] [--dry-run])
-  report       Unblind and generate report.md + analytics.json (--out <dir> [--wachiman-arm tool=dir]... [--primary-arm <tool>])
+  judge-cross  Run cross-family blind second judge via Codex (--manifest <tsv> --out <dir> [--model gpt-6.3-astra] [--effort medium] [--filter high-and-disagreements|all] [--dry-run])
+  report       Unblind and generate report.md + analytics.json (--out <dir> [--wachiman-arm tool=dir]... [--primary-arm <tool>] [--pullfrog-byok-summary <path>])
+  compare      One-command vNext vs vPrev regression/ablation run + Release Gate scorecard (--manifest <tsv> --out <dir> --baseline tool=dir[=label] --candidate-name <name> [--wachiman-bin <bin> | --candidate-dir <dir>] [--extra-arm tool=dir]... [--bots-dir <dir>] [--extra-bot-dir <dir>]... [--cross-judge-model gpt-6.3-astra] [--cross-judge-effort medium] [--max-mean-cost-usd 0.45] [--max-fp 0] [--required-case <id>]... [--skip-cross-judge] [--dry-run])
+  scorecard    Re-score an already-judged outDir into scorecard.md + scorecard.json at $0 (--out <dir> --baseline tool=dir --candidate tool=dir [--max-mean-cost-usd 0.45] [--max-fp 0] [--required-case <id>]...)
+  pullfrog-setup            One isolated replay repo per source repo + Draft PRs (--manifest <tsv> --owner <gh-owner> --out <dir> [--prefix bench-pf-] [--public] [--ssh-host <alias>] [--set-secret <ENV_VAR>] [--cache-root <dir>] [--dry-run])
+  pullfrog-trigger          Start Pullfrog reviews sequentially (--map <json> [--model anthropic/claude-opus-5-5] [--effort high] [--mode ready|comment] [--delay-sec 10] [--limit N] [--force] [--dry-run])
+  pullfrog-harvest          Capture reviews + per-PR cost/turns/wall time (--map <json> --out <dir> [--dry-run])
+  pullfrog-cleanup-secrets  Delete the API key secret from every replay repo (--map <json> [--secret ANTHROPIC_API_KEY]... [--dry-run])
   all          Run -> Packets -> Judge -> Report in one command
 `;
 
@@ -199,11 +217,20 @@ async function main() {
     const manifestPath = flags.get("manifest") ?? join(outDir, "manifest.tsv");
     const seed = flags.get("seed") ?? "2026-12-12";
     const wachimanArms = parseWachimanArms(multi.get("wachiman-arm"), outDir);
+    const rawBotsDir = flags.get("bots-dir");
+    const botsDir = bools.has("no-bots")
+      ? ""
+      : rawBotsDir
+        ? rawBotsDir.startsWith("/")
+          ? rawBotsDir
+          : join(outDir, rawBotsDir)
+        : join(outDir, "bot-reviews");
     const res = buildAllPackets({
       manifestPath,
       wachimanRunsDir: join(outDir, "wachiman-runs"),
       wachimanArms,
-      botReviewsDir: bools.has("no-bots") ? "" : join(outDir, "bot-reviews"),
+      botReviewsDir: botsDir,
+      extraBotDirs: (multi.get("extra-bot-dir") ?? []).map((d) => (d.startsWith("/") ? d : join(outDir, d))),
       outDir,
       seed,
     });
@@ -252,8 +279,143 @@ async function main() {
       outDir,
       wachimanArms,
       primaryWachimanArm: flags.get("primary-arm"),
+      pullfrogByokSummaryPath: flags.get("pullfrog-byok-summary"),
     });
     console.log(`Report generated:\n  Markdown: ${res.markdownPath}\n  JSON:     ${res.jsonPath}`);
+    return;
+  }
+
+  if (cmd === "compare") {
+    const outDir = need(flags, "out");
+    const manifestPath = need(flags, "manifest");
+    const baselineSpec = parseWachimanArms([need(flags, "baseline")], outDir)![0]!;
+    const candidateTool = need(flags, "candidate-name");
+    const extraArms = parseWachimanArms(multi.get("extra-arm"), outDir);
+    const extraWachimanArgs: string[] = [];
+    if (flags.has("model")) extraWachimanArgs.push("--model", flags.get("model")!);
+    if (flags.has("effort")) extraWachimanArgs.push("--effort", flags.get("effort")!);
+    const rawBots = flags.get("bots-dir");
+    const res = await runVersionComparison({
+      manifestPath,
+      outDir,
+      baseline: baselineSpec,
+      candidateTool,
+      candidateLabel: flags.get("candidate-label"),
+      wachimanBin: flags.get("wachiman-bin"),
+      candidateRunsDir: flags.get("candidate-dir"),
+      extraArms,
+      botsDir: rawBots ? (rawBots.startsWith("/") ? rawBots : join(outDir, rawBots)) : undefined,
+      noBots: bools.has("no-bots"),
+      extraBotDirs: (multi.get("extra-bot-dir") ?? []).map((d) => (d.startsWith("/") ? d : join(outDir, d))),
+      pullfrogByokSummaryPath: flags.get("pullfrog-byok-summary"),
+      profile: flags.get("profile") ?? "isolated:personal",
+      verifierModel: flags.get("verifier-model"),
+      perPrBudgetUsd: flags.has("per-pr-budget-usd") ? Number(flags.get("per-pr-budget-usd")) : undefined,
+      maxSpendUsd: flags.has("max-spend-usd") ? Number(flags.get("max-spend-usd")) : undefined,
+      allowApiKey: bools.has("allow-api-key"),
+      extraWachimanArgs: extraWachimanArgs.length > 0 ? extraWachimanArgs : undefined,
+      judgeModel: flags.get("judge-model") ?? "claude-sonnet-5-5",
+      judgeEffort: flags.get("judge-effort") ?? "high",
+      judgeMaxSpendUsd: flags.has("judge-max-spend-usd") ? Number(flags.get("judge-max-spend-usd")) : undefined,
+      crossJudgeModel: flags.get("cross-judge-model") ?? "gpt-6.3-astra",
+      crossJudgeEffort: flags.get("cross-judge-effort") ?? "medium",
+      crossJudgeFilter: flags.get("cross-judge-filter") as "high-and-disagreements" | "all" | undefined,
+      skipCrossJudge: bools.has("skip-cross-judge"),
+      seed: flags.get("seed"),
+      thresholds: {
+        maxMeanCostUsd: Number(flags.get("max-mean-cost-usd") ?? 0.45),
+        maxFp: Number(flags.get("max-fp") ?? 0),
+        requiredCases: multi.get("required-case") ?? [],
+      },
+      dryRun: bools.has("dry-run"),
+      keepExisting: !bools.has("rerun"),
+    });
+    if (res.scorecard) {
+      console.log(`\nRelease Gate Verdict: ${res.scorecard.overall_status}`);
+      for (const g of res.scorecard.gates) {
+        console.log(`  [${g.status}] ${g.name}: ${g.detail}`);
+      }
+      console.log(`\nArtifacts:\n  Scorecard: ${res.markdownPath}\n  JSON:      ${res.jsonPath}\n  Report:    ${res.reportPath}`);
+      if (res.scorecard.overall_status === "FAIL") process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (cmd === "scorecard") {
+    const outDir = need(flags, "out");
+    const baseSpec = parseWachimanArms([need(flags, "baseline")], outDir)![0]!;
+    const candSpec = parseWachimanArms([need(flags, "candidate")], outDir)![0]!;
+    const res = scoreComparisonFromOutDir({
+      outDir,
+      baselineTool: baseSpec.tool,
+      candidateTool: candSpec.tool,
+      baselineRunsDir: baseSpec.runsDir,
+      candidateRunsDir: candSpec.runsDir,
+      thresholds: {
+        maxMeanCostUsd: Number(flags.get("max-mean-cost-usd") ?? 0.45),
+        maxFp: Number(flags.get("max-fp") ?? 0),
+        requiredCases: multi.get("required-case") ?? [],
+      },
+    });
+    console.log(`Release Gate Verdict: ${res.scorecard.overall_status}`);
+    for (const g of res.scorecard.gates) {
+      console.log(`  [${g.status}] ${g.name}: ${g.detail}`);
+    }
+    console.log(`Scorecard written:\n  Markdown: ${res.markdownPath}\n  JSON:     ${res.jsonPath}`);
+    if (res.scorecard.overall_status === "FAIL") process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "pullfrog-setup") {
+    setupPullfrogReplayRepos({
+      manifestPath: need(flags, "manifest"),
+      owner: need(flags, "owner"),
+      prefix: flags.get("prefix") ?? "bench-pf-",
+      outDir: need(flags, "out"),
+      isPublic: bools.has("public"),
+      sshHost: flags.get("ssh-host"),
+      setSecretFromEnv: flags.get("set-secret"),
+      cacheRoot: flags.get("cache-root"),
+      dryRun: bools.has("dry-run"),
+    });
+    return;
+  }
+
+  if (cmd === "pullfrog-trigger") {
+    const mode = flags.get("mode") ?? "ready";
+    if (mode !== "ready" && mode !== "comment") throw new Error(`--mode must be ready or comment, got "${mode}"`);
+    const res = await triggerPullfrogReviews({
+      mapPath: need(flags, "map"),
+      model: flags.get("model"),
+      effort: flags.get("effort"),
+      mode,
+      delaySec: flags.has("delay-sec") ? Number(flags.get("delay-sec")) : undefined,
+      limit: flags.has("limit") ? Number(flags.get("limit")) : undefined,
+      force: bools.has("force"),
+      dryRun: bools.has("dry-run"),
+    });
+    console.log(`Triggered ${res.triggered.length}, skipped ${res.skipped.length}`);
+    return;
+  }
+
+  if (cmd === "pullfrog-harvest") {
+    const res = harvestPullfrogByok({
+      mapPath: need(flags, "map"),
+      outDir: need(flags, "out"),
+      dryRun: bools.has("dry-run"),
+    });
+    console.log(`Harvested ${res.reviews} review(s); no Pullfrog output yet for ${res.missing.length}${res.missing.length ? `: ${res.missing.join(", ")}` : ""}`);
+    return;
+  }
+
+  if (cmd === "pullfrog-cleanup-secrets") {
+    const res = cleanupPullfrogSecrets({
+      mapPath: need(flags, "map"),
+      secrets: multi.get("secret"),
+      dryRun: bools.has("dry-run"),
+    });
+    console.log(`Deleted ${res.deleted.length} secret(s), failed ${res.failed.length}`);
+    if (res.failed.length > 0) process.exitCode = 1;
     return;
   }
 

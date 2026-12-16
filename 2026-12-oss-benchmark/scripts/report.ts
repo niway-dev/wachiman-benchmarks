@@ -20,6 +20,7 @@ import {
   type CrossJudgeSummary,
   type DefectClass,
   type EvidenceLocation,
+  type ExternalArmRunSummary,
   type JudgePacketResult,
   type JudgedFinding,
   type TargetKind,
@@ -72,6 +73,31 @@ export interface WachimanEconomics {
   tiers: Record<string, number>;
   verifier_dropped_total: number;
   partial_runs: number;
+}
+
+export interface ArmCostRow {
+  prs: number;
+  /** PRs whose cost was parseable (cost_usd not null). */
+  priced_prs: number;
+  total_usd: number;
+  mean_usd: number | null;
+  median_usd: number | null;
+  /** Distinct Important+Critical clusters this arm found on the shared PRs. */
+  high_bugs: number;
+  /** Distinct clusters with any real verdict (critical, important, minor) on the shared PRs. */
+  real_bugs: number;
+  usd_per_high_bug: number | null;
+  usd_per_real_bug: number | null;
+  mean_turns: number | null;
+  mean_wall_seconds: number | null;
+}
+
+export interface ByokHeadToHead {
+  wachiman_arm: ArmTool;
+  byok_arm: ArmTool;
+  shared_prs: number;
+  overall: { wachiman: ArmCostRow; byok: ArmCostRow };
+  by_bucket: Record<string, { prs: number; wachiman: ArmCostRow; byok: ArmCostRow }>;
 }
 
 export interface ModeAnalytics {
@@ -138,6 +164,8 @@ export interface ModeAnalytics {
   }>;
   wachiman_economics: WachimanEconomics | null;
   wachiman_economics_by_arm?: Record<string, WachimanEconomics>;
+  /** Present only when Pullfrog BYOK run summaries were supplied and share PRs with the primary Wachiman arm. */
+  byok_head_to_head?: ByokHeadToHead;
   judge_cost_usd: number;
 }
 
@@ -181,6 +209,83 @@ function computeEconomicsForRuns(
   };
 }
 
+const BYOK_ARM = "pullfrog-byok";
+
+const meanOrNull = (xs: number[]): number | null =>
+  xs.length === 0 ? null : Number((xs.reduce((a, b) => a + b, 0) / xs.length).toFixed(3));
+
+interface CostPoint {
+  cost: number | null;
+  turns: number | null;
+  wall: number | null;
+}
+
+function buildArmCostRow(points: CostPoint[], highBugs: number, realBugs: number): ArmCostRow {
+  const costs = points.map((p) => p.cost).filter((c): c is number => c !== null);
+  const total = costs.reduce((a, b) => a + b, 0);
+  return {
+    prs: points.length,
+    priced_prs: costs.length,
+    total_usd: Number(total.toFixed(3)),
+    mean_usd: meanOrNull(costs),
+    median_usd: costs.length > 0 ? Number(median(costs).toFixed(3)) : null,
+    high_bugs: highBugs,
+    real_bugs: realBugs,
+    usd_per_high_bug: highBugs > 0 && costs.length > 0 ? Number((total / highBugs).toFixed(3)) : null,
+    usd_per_real_bug: realBugs > 0 && costs.length > 0 ? Number((total / realBugs).toFixed(3)) : null,
+    mean_turns: meanOrNull(points.map((p) => p.turns).filter((t): t is number => t !== null)),
+    mean_wall_seconds: meanOrNull(points.map((p) => p.wall).filter((w): w is number => w !== null)),
+  };
+}
+
+/**
+ * Wachiman vs Pullfrog BYOK economics on the PRs BOTH arms ran, overall and stratified by size bucket.
+ * Bug counts are distinct judged clusters per arm (never raw finding counts), restricted to the same PRs as the cost.
+ */
+export function computeByokHeadToHead(
+  byokRuns: ExternalArmRunSummary[],
+  wachimanRuns: WachimanRunSummary[],
+  unblinded: Array<Pick<UnblindedFinding, "case_id" | "tool" | "verdict" | "cluster_id">>,
+  wachimanArm: ArmTool,
+): ByokHeadToHead | undefined {
+  const wById = new Map(wachimanRuns.map((r) => [r.id, r]));
+  const shared = byokRuns.filter((r) => wById.has(r.id));
+  if (shared.length === 0) return undefined;
+
+  const clusters = (tool: ArmTool, ids: Set<string>, pred: (v: JudgedFinding["verdict"]) => boolean) =>
+    new Set(
+      unblinded
+        .filter((f) => f.tool === tool && ids.has(f.case_id) && pred(f.verdict) && f.cluster_id)
+        .map((f) => `${f.case_id}::${f.cluster_id}`),
+    ).size;
+
+  const rowsFor = (subset: ExternalArmRunSummary[]) => {
+    const ids = new Set(subset.map((r) => r.id));
+    return {
+      wachiman: buildArmCostRow(
+        subset.map((r) => {
+          const w = wById.get(r.id)!;
+          return { cost: w.cost_usd, turns: w.turns, wall: w.wall_seconds };
+        }),
+        clusters(wachimanArm, ids, isImportant),
+        clusters(wachimanArm, ids, isReal),
+      ),
+      byok: buildArmCostRow(
+        subset.map((r) => ({ cost: r.cost_usd, turns: r.turns, wall: r.wall_seconds })),
+        clusters(BYOK_ARM, ids, isImportant),
+        clusters(BYOK_ARM, ids, isReal),
+      ),
+    };
+  };
+
+  const by_bucket: ByokHeadToHead["by_bucket"] = {};
+  for (const bucket of [...new Set(shared.map((r) => r.bucket))].sort()) {
+    const subset = shared.filter((r) => r.bucket === bucket);
+    by_bucket[bucket] = { prs: subset.length, ...rowsFor(subset) };
+  }
+  return { wachiman_arm: wachimanArm, byok_arm: BYOK_ARM, shared_prs: shared.length, overall: rowsFor(shared), by_bucket };
+}
+
 export function computeModeAnalytics(
   mode: BenchmarkMode,
   keys: BlindKeyEntry[],
@@ -190,6 +295,7 @@ export function computeModeAnalytics(
     targetKindFilter?: TargetKind;
     wachimanSummariesByArm?: Record<string, WachimanRunSummary[]>;
     primaryWachimanArm?: ArmTool;
+    pullfrogByokSummaries?: ExternalArmRunSummary[];
   },
 ): ModeAnalytics {
   const modeKeys = keys.filter(
@@ -487,6 +593,15 @@ export function computeModeAnalytics(
     wachimanSummaries.filter((s) => s.mode === mode && modeCaseSet.has(s.id));
   const wachiman_economics = computeEconomicsForRuns(primaryRuns, tools[primaryWachimanArm]?.important_clusters ?? 0);
 
+  const byok_head_to_head = opts?.pullfrogByokSummaries
+    ? computeByokHeadToHead(
+        opts.pullfrogByokSummaries.filter((s) => s.mode === mode && modeCaseSet.has(s.id)),
+        primaryRuns,
+        unblinded,
+        primaryWachimanArm,
+      )
+    : undefined;
+
   return {
     mode,
     target_kind: opts?.targetKindFilter ?? (mode === "target" ? "all" : undefined),
@@ -503,6 +618,7 @@ export function computeModeAnalytics(
     missed_important,
     wachiman_economics,
     wachiman_economics_by_arm,
+    ...(byok_head_to_head ? { byok_head_to_head } : {}),
     judge_cost_usd: Number(judgeCostUsd.toFixed(3)),
   };
 }
@@ -586,6 +702,30 @@ export function computeCrossJudgeAgreement(
 }
 
 const pct = (v: number | null) => (v == null ? "n/a" : `${(v * 100).toFixed(0)}%`);
+
+const usd = (v: number | null) => (v == null ? "n/a" : `$${v.toFixed(2)}`);
+const fixed1 = (v: number | null) => (v == null ? "n/a" : v.toFixed(1));
+
+function renderByokSection(h: ByokHeadToHead): string[] {
+  const out: string[] = [
+    "### Cost & Efficiency Head-to-Head: Wachiman v2 vs Pullfrog BYOK",
+    "",
+    `Same Claude model, billed API keys, paired on the ${h.shared_prs} PR(s) both arms ran. Bug counts are distinct judged clusters on those PRs. \`n/a\` means nothing was parseable or found, never zero.`,
+    "",
+    "| Scope | Arm | PRs | Mean $/PR | Median $/PR | Total $ | $/High Bug | $/Real Bug | High / Real clusters | Mean Turns | Mean Wall Time |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |",
+  ];
+  const row = (scope: string, arm: string, r: ArmCostRow) =>
+    `| ${scope} | ${arm} | ${r.prs} | ${usd(r.mean_usd)} | ${usd(r.median_usd)} | $${r.total_usd.toFixed(2)} | ${usd(r.usd_per_high_bug)} | ${usd(r.usd_per_real_bug)} | ${r.high_bugs} / ${r.real_bugs} | ${fixed1(r.mean_turns)} | ${r.mean_wall_seconds == null ? "n/a" : `${Math.round(r.mean_wall_seconds)}s`} |`;
+  out.push(row("**Overall**", h.wachiman_arm, h.overall.wachiman));
+  out.push(row("**Overall**", h.byok_arm, h.overall.byok));
+  for (const [bucket, b] of Object.entries(h.by_bucket)) {
+    out.push(row(`\`${bucket}\``, h.wachiman_arm, b.wachiman));
+    out.push(row(`\`${bucket}\``, h.byok_arm, b.byok));
+  }
+  out.push("");
+  return out;
+}
 
 export function renderMarkdownReport(sections: ModeAnalytics[], crossJudge?: CrossJudgeSummary | null): string {
   const out: string[] = [
@@ -697,6 +837,8 @@ export function renderMarkdownReport(sections: ModeAnalytics[], crossJudge?: Cro
       out.push("");
     }
 
+    if (s.byok_head_to_head) out.push(...renderByokSection(s.byok_head_to_head));
+
     if (Object.keys(s.by_defect_class).length > 0) {
       out.push(`### Where ${s.primary_wachiman_arm ?? "Wachiman"} catches vs misses (Important+Critical clusters)`);
       out.push("");
@@ -757,6 +899,8 @@ export function generateReport(opts: {
   outDir: string;
   wachimanArms?: Array<{ tool: ArmTool; runsDir: string }>;
   primaryWachimanArm?: ArmTool;
+  /** Pullfrog BYOK run summary; defaults to `<outDir>/pullfrog-byok-runs/summary.json` when that file exists. */
+  pullfrogByokSummaryPath?: string;
 }): { markdownPath: string; jsonPath: string } {
   const keyPath = join(opts.outDir, "key", "key.json");
   const judgedDir = join(opts.outDir, "judged");
@@ -796,7 +940,14 @@ export function generateReport(opts: {
 
   const hasEscaped = keys.some((k) => k.mode === "target" && k.target_kind === "escaped");
   const hasRivalChallenge = keys.some((k) => k.mode === "target" && k.target_kind === "rival-challenge");
-  const commonOpts = { wachimanSummariesByArm, primaryWachimanArm: opts.primaryWachimanArm };
+  const byokPath = opts.pullfrogByokSummaryPath ?? join(opts.outDir, "pullfrog-byok-runs", "summary.json");
+  if (opts.pullfrogByokSummaryPath && !existsSync(byokPath)) {
+    throw new Error(`Pullfrog BYOK summary not found: ${byokPath}`);
+  }
+  const pullfrogByokSummaries = existsSync(byokPath)
+    ? (JSON.parse(readFileSync(byokPath, "utf8")) as ExternalArmRunSummary[])
+    : undefined;
+  const commonOpts = { wachimanSummariesByArm, primaryWachimanArm: opts.primaryWachimanArm, pullfrogByokSummaries };
 
   const sections: ModeAnalytics[] = [
     computeModeAnalytics("representative", keys, judgedByCase, summaries, commonOpts),
