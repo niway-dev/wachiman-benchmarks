@@ -5,12 +5,18 @@
  * Design rules:
  * - Reuses frozen baseline runs (`$0`) and pre-captured rival reviews (`$0`); only the candidate binary runs.
  * - Strictly separates Mode 1 (`representative`) and Mode 2 (`target`) — never blends them.
- * - Evaluates both Primary (`claude-sonnet-5-5`) and Cross-Family (`gpt-6.3-astra`, default `medium`) judges.
+ * - Evaluates both Primary (`claude-sonnet-5-5`, `high`) and Cross-Family (`gpt-6.1-sol`, default `medium`, or a 20-PR `gemini-4-neon` `medium` sample) judges.
  * - Flags every gained High bug AND every regressed/lost High bug PR by PR so nothing hides in averages.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { runBlindJudge, runCrossFamilyJudge } from "./judge.ts";
+import {
+  BENCHMARK_JUDGE_DEFAULTS,
+  resolveCrossJudgeConfig,
+  runBlindJudge,
+  runCrossFamilyJudge,
+  type CrossJudgeProvider,
+} from "./judge.ts";
 import { buildAllPackets, parseManifestTsv, type WachimanArmSpec } from "./packets.ts";
 import { generateReport } from "./report.ts";
 import { runWachimanBenchmark } from "./run.ts";
@@ -635,8 +641,10 @@ export interface CompareVersionsOptions {
   judgeModel?: string;
   judgeEffort?: string;
   judgeMaxSpendUsd?: number;
+  crossJudgeProvider?: CrossJudgeProvider;
   crossJudgeModel?: string;
   crossJudgeEffort?: string;
+  crossJudgeMaxCases?: number;
   crossJudgeFilter?: "high-and-disagreements" | "all";
   skipCrossJudge?: boolean;
   seed?: string;
@@ -664,11 +672,15 @@ export async function runVersionComparison(opts: CompareVersionsOptions): Promis
   const candidateSubdir = `runs-${opts.candidateTool}`;
   const candidateDir = opts.candidateRunsDir ?? join(opts.outDir, candidateSubdir);
   const botsDir = opts.noBots ? "" : (opts.botsDir ?? join(dirname(opts.manifestPath), "bot-reviews"));
-  const crossModel = opts.crossJudgeModel ?? "gpt-6.3-astra";
-  const crossEffort = opts.crossJudgeEffort ?? "medium";
+  const crossCfg = resolveCrossJudgeConfig({
+    provider: opts.crossJudgeProvider,
+    model: opts.crossJudgeModel,
+    effort: opts.crossJudgeEffort,
+    maxCases: opts.crossJudgeMaxCases,
+  });
   const crossFilter = opts.crossJudgeFilter ?? (rows.length <= 20 ? "all" : "high-and-disagreements");
-  const judgeModel = opts.judgeModel ?? "claude-sonnet-5-5";
-  const judgeEffort = opts.judgeEffort ?? "high";
+  const judgeModel = opts.judgeModel ?? BENCHMARK_JUDGE_DEFAULTS.primary.model;
+  const judgeEffort = opts.judgeEffort ?? BENCHMARK_JUDGE_DEFAULTS.primary.effort;
   const seed = opts.seed ?? `compare-${opts.baseline.tool}-vs-${opts.candidateTool}`;
 
   const arms: WachimanArmSpec[] = [
@@ -686,7 +698,7 @@ export async function runVersionComparison(opts: CompareVersionsOptions): Promis
     `4. Primary blind judge: ${judgeModel} (${judgeEffort}), cap $${(opts.judgeMaxSpendUsd ?? 15).toFixed(2)}`,
     opts.skipCrossJudge
       ? `5. Cross-family judge: SKIPPED`
-      : `5. Cross-family blind judge: ${crossModel} (${crossEffort}), filter=${crossFilter}`,
+      : `5. Cross-family blind judge: ${crossCfg.provider}:${crossCfg.model} (${crossCfg.effort}), filter=${crossFilter}${crossCfg.maxCases ? `, sample<=${crossCfg.maxCases}` : ""}`,
     `6. Generate report.md + analytics.json + Release Gate scorecard.md / scorecard.json (gates: FP <= ${opts.thresholds?.maxFp ?? 0}, mean <= $${(opts.thresholds?.maxMeanCostUsd ?? 0.45).toFixed(2)}/PR${opts.thresholds?.requiredCases?.length ? `, controls: ${opts.thresholds.requiredCases.join(", ")}` : ""})`,
   ];
 
@@ -737,13 +749,15 @@ export async function runVersionComparison(opts: CompareVersionsOptions): Promis
     keepExisting: opts.keepExisting ?? true,
   });
 
-  // 4. Cross-family second blind judge (defaults to gpt-6.3-astra medium)
+  // 4. Cross-family second blind judge (defaults to codex gpt-6.1-sol medium; antigravity defaults to 20-PR neon medium sample)
   if (!opts.skipCrossJudge) {
     await runCrossFamilyJudge({
       manifestPath: opts.manifestPath,
       outDir: opts.outDir,
-      model: crossModel,
-      effort: crossEffort,
+      provider: crossCfg.provider,
+      model: crossCfg.model,
+      effort: crossCfg.effort,
+      maxCases: crossCfg.maxCases,
       caseFilter: crossFilter,
       keepExisting: opts.keepExisting ?? true,
     });
