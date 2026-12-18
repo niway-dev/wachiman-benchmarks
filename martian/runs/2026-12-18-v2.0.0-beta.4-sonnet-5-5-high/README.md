@@ -4,8 +4,9 @@
   69.9%) and posts fewer wrong comments (146 against 196, precision 41.6% against 38.2%). It finds
   the same number of High and Critical bugs (54 of 66). F2 Core, the score Martian ranks by, fell
   from 59.6 to 56.4. The reviews cost about twice as much: $31.78 against $16.54 for the 50. One run
-  each, so the size of the change is uncertain; the direction of the recall drop is consistent
-  across all seven repository groups (see "Where recall fell").
+  each, so the size of the change is uncertain. The drop comes from four of the seven repository
+  groups (Cal.com, Discourse, Grafana, Sentry); Keycloak found one more, the two small groups the
+  same (see "Where recall fell").
 - **Engine:** Wachiman v2.0.0-beta.4 (`9b9efcad`), pinned with `WACHIMAN_DIR` (a
   `git archive v2.0.0-beta.4` export with `bun install --frozen-lockfile`), `claude-sonnet-5-5`,
   effort `high`, `WACHIMAN_BUDGET_USD=10`, two queues, `wachiman local` on the owner's Claude
