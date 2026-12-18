@@ -1,0 +1,531 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-32918-flat` of keycloak-32918-flat against 272cfc68dcc88615396ae62ed1571918e9c58ad3 (merge-base 272cfc6)",
+    "repository": {
+      "name": "keycloak-32918-flat"
+    },
+    "base": {
+      "sha": "272cfc68dcc88615396ae62ed1571918e9c58ad3",
+      "ref": "272cfc68dcc88615396ae62ed1571918e9c58ad3"
+    },
+    "head": {
+      "sha": "90739e8b927a5a0fcc12ae332b9dfb9abad4881d",
+      "ref": "pr-32918-flat"
+    },
+    "title": "pr-32918-flat",
+    "description": "Add caching support for IdentityProviderStorageProvider.getForLogin operations",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+      "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+      "services/src/main/java/org/keycloak/organization/forms/login/freemarker/model/OrganizationAwareIdentityProviderBean.java",
+      "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java"
+    ],
+    "reviewed": [
+      "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+      "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+      "services/src/main/java/org/keycloak/organization/forms/login/freemarker/model/OrganizationAwareIdentityProviderBean.java",
+      "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+      "line": 405,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Update guard evaluates the wrapper's org-forced isEnabled(), so an update that hides a raw-eligible org IDP while organizations are disabled skips invalidation and the IDP reappears on re-enable",
+      "body": "Partly yes. The skip does happen with the realm-level organizations-disabled wrapper, but the harm is the opposite of your hypothesis.\n\n**Update that sets enabled=true on a wrapped model: not reachable on the admin path.**\n- `IdentityProviderResource.java:191` passes `update()` a plain model from `createConfig()`. Its `isEnabled()` is the raw value, not the wrapper's.\n- In your sequence, `original` is false, but `updated` is true because B is raw-enabled and public. The `||` skip at :405 does not fire, so the login keys are invalidated.\n- The in-repo callers that pass a wrapper to `update()` are `JpaOrganizationProvider.java:342` and `:371`, `OrganizationAdapter.java:198`, the migrator and tests. None of them sets enabled=true.\n- On those paths the skip only fires when the IDP was already ineligible. I found no case where a raw-eligible IDP goes missing from the cached set.\n\n**Realm-level organizations-disabled wrapper: this is the defect, and it is the same one patrol found at org level.**\n- With organizations disabled, `original` from `getById(:91)` is a wrapper with `isEnabled()` forced to false. That happens even when the raw row is login-eligible and sits in the cached set.\n- If the update makes the IDP raw-ineligible for a reason other than `enabled`, both predicates are false and :405 returns early. Those reasons are `hideOnLogin=true`, `linkOnly=true` or `BROKER_PUBLIC=false`.\n- The stale id stays in the cached ORG_ONLY and ALL sets.\n- After organizations are re-enabled, the IDP is served from the cache. The bean re-checks only `isEnabled()` at `OrganizationAwareIdentityProviderBean.java:75` and `:80`, so a hidden, link-only or non-public org IDP is shown on the login page.\n- An update with `enabled=false` is masked, because the bean's `isEnabled()` re-check drops the IDP.\n\n**Fix:** compare the raw eligibility of the stored model, not the wrapper. For example, evaluate the predicate on an unwrapped model (`idpDelegate.getById`) or on a copy of the IDP. Alternatively, drop the \"both false\" early return when organizations are disabled or the IDP is org-linked. Invalidating the `.idp.login.*` keys whenever organizations are toggled would also close it.\"\n\nHow it breaks:\n1. Before the update, the cached ORG_ONLY id set is {A, B}. B is org-linked, raw enabled=true, public, and not hideOnLogin or linkOnly. getForLogin built the set from the raw delegate query at InfinispanIdentityProviderStorageProvider.java:229.\n2. An admin disables organizations for the realm, so provider.isEnabled() is false. Nothing registers an invalidation of the `.idp.login.*` keys. The only registerInvalidation calls for those keys are at :386 and :416, which run on create, update and remove of an IDP.\n3. The admin PUTs B with hideOnLogin=true (or linkOnly=true, or BROKER_PUBLIC=false). IdentityProviderResource.java:191 builds `updated` with RepresentationToModel.toModel (RepresentationToModel.java:861), which uses `providerFactory.createConfig()`. That is a plain model, not a wrapper. Its predicate is false because the hideOnLogin, linkOnly or public check fails.\n4. update() reads `original` with getById at :91. That returns the wrapper from createOrganizationAwareIdentityProviderModel (:139/:141). Its isEnabled() is `org != null && provider.isEnabled() && ... && super.isEnabled()` (:441), which is false because organizations are disabled. getLoginPredicate().test(original) is therefore false even though the raw row is eligible.\n5. At :405 both predicates are false, so the method returns without invalidating. Only registerIDPInvalidation(idpById) at :92 runs. That clears the per-id and per-alias entries, not the `.idp.login.*` list keys, so the cached set stays {A, B}.\n6. The admin re-enables organizations. Nothing invalidates the login keys. getForLogin(ORG_ONLY) takes the cached branch at :233 and loads B through getById(B), which is fresh with hideOnLogin=true and now has a wrapper isEnabled() of true.\n7. OrganizationAwareIdentityProviderBean.java:75 and :80 re-check only `idp.isEnabled()`. They do not re-check hideOnLogin, linkOnly or public. B is therefore rendered on the login page even though it was hidden, link-only or non-public in the DB.\n\nQuestion asked: Patrol already covered one case: the IDP's org is disabled and the update hides it, so the stale entry shows it after the org is re-enabled. Beyond that case, can registerIDPLoginInvalidationOnUpdate decide to skip invalidation because the original model (from getById at :91) or the updated model is a wrapper whose isEnabled() is forced to false? That covers the realm-level organizations-disabled case, and an update that sets enabled=true on a wrapped model. If so, does the raw-eligible IDP then go missing from, or wrongly stay in, the cached ID set once organizations are re-enabled?",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        },
+        {
+          "call": "squad:specialist",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "update() reads `original` via getById, which returns the org-aware wrapper whose isEnabled() is false when organizations are disabled. If the update makes the raw-eligible IDP ineligible through hideOnLogin, linkOnly or BROKER_PUBLIC, both predicates are false and the method returns without invalidating the cached login id sets. After organizations are re-enabled, the stale set is served.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+            "line": 91
+          },
+          {
+            "snapshot": "head",
+            "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+            "line": 141
+          },
+          {
+            "snapshot": "head",
+            "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+            "line": 405
+          },
+          {
+            "snapshot": "head",
+            "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+            "line": 441
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java",
+      "line": 381,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Cleanup removes the literal alias \"alias\", so the 21 IDPs created by the test are not cleaned up",
+      "body": "`getCleanup().addCleanup(testRealm().identityProviders().get(\"alias\")::remove)` at lines 381 and 425 binds to an IDP named \"alias\", which does not exist. The line 303 test has the same bug, so this copies an existing mistake. The created `idp-alias-N` providers are not removed by the registered cleanup. Use `\"idp-alias-\" + i` and `\"idp-alias-20\"`. Also, the test has no case for update while the org is disabled or for removal of a login IDP, so the stale-entry path above is untested.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "status": "unverified",
+        "reason": "",
+        "checked": []
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+      "line": 180,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Login-eligibility rule disagrees: ORG_ONLY query has no org-linked restriction, and the cached Set path hides the duplicate the uncached concat emits",
+      "body": "The three rules agree for ordinary data but not for edge data. An org-linked IDP with BROKER_PUBLIC exactly 'true' passes the JPA search, the new predicate and the bean predicates alike. Realm IDPs with no BROKER_PUBLIC key also agree: they are in REALM_ONLY, and the predicate's organizationId==null clause lets them through. The disagreements are (a) a realm IDP with a stray BROKER_PUBLIC=true, and (b) BROKER_PUBLIC values that Boolean.parseBoolean accepts but the exact-match query rejects, such as 'TRUE'. For (a), the ORG_ONLY branch at IdentityProviderStorageProvider.java:180 never requires an organization link when organizationId is null, so the IDP is returned by ORG_ONLY, and twice by uncached ALL. The cached path de-duplicates through a Set of ids, so the uncached concat stream and the cached path return different lists. The new predicate's 'organizationId == null ||' clause matches the realm IDP but cannot fix this, because it only runs on the update/invalidation path and the federated-identity filter. Your second question: the new clause does not change what IdentityProviderBean.federatedProviderPredicate() lets through when OrganizationAwareIdentityProviderBean is in use, since its subclass predicate (lines 88-96) already requires organizationId==null or public-and-matching-org. It only tightens the plain IdentityProviderBean, which is used when organizations are disabled in the realm. There it hides a user's linked non-public org IDP. REALM_ONLY already hides that IDP in the search list, so the two now agree. The stray value needs an admin REST write or a hand-edited import, which keeps this at 'fix' rather than 'blocker'. A fix would be a WHERE organizationId IS NOT NULL on the ORG_ONLY query, or de-duplicating by id in the default getForLogin, plus comparing 'true' the same way in all three places.\n\nHow it breaks:\n1. A realm-level IDP (organizationId=null, enabled, not link-only, not hidden) has config kc.org.broker.public=true. Nothing prevents this: IdentityProviderResource has no handling of the key, and the only clean-up is JpaOrganizationProvider.java:370 on unlink via the org API.\n2. The login page has no resolved organization, so OrganizationAwareIdentityProviderBean.java:79 calls getForLogin(ALL, null).\n3. The default getForLogin (IdentityProviderStorageProvider.java:167-172) runs the realm query with ORGANIZATION_ID=null and returns the IDP.\n4. The org branch (IdentityProviderStorageProvider.java:173-181) sets no ORGANIZATION_ID because organizationId==null. It only adds BROKER_PUBLIC=true, and JpaIdentityProviderStorageProvider.java:268-283 turns that into a config-join match with no org-not-null filter. The same realm IDP is returned a second time.\n5. On the uncached path (InfinispanIdentityProviderStorageProvider.java:218 and :249, taken when the cache key is invalidated) Stream.concat keeps both rows. OrganizationAwareIdentityProviderBean.java:80-82 does no de-duplication, so the login page shows the IDP twice. ORG_ONLY with null org (bean line 74) also returns this realm IDP as an 'org' broker.\n6. On the cached path, InfinispanIdentityProviderStorageProvider.java:229 collects internal ids into a Set. Line 244 then builds a HashSet, so the IDP appears once. The same request returns a different list depending on cache state.\n7. A second mismatch is the value comparison. The JPA join matches the exact string 'true' (JpaIdentityProviderStorageProvider.java:282). The new predicate at IdentityProviderStorageProvider.java:254 uses Boolean.parseBoolean, and the bean at OrganizationAwareIdentityProviderBean.java:68 and :107 does too. An org IDP updated from 'true' to 'TRUE' passes the predicate both before and after with the same org. registerIDPLoginInvalidationOnUpdate (InfinispanIdentityProviderStorageProvider.java:409-411) therefore skips invalidation, while a fresh DB query would no longer return it. The cached list goes stale.\n\nQuestion asked: The 'is this IDP available for login' rule is written three ways: the JPA search options in getForLogin, the new getLoginPredicate, and the bean predicates. Do they agree for org-linked IDPs and for realm IDPs that have a stray BROKER_PUBLIC config value? Does the new public-org clause in getLoginPredicate change what IdentityProviderBean.federatedProviderPredicate() lets through for a user's linked IDPs? Does the cached getForLogin path (a Set of ids, so de-duplicated) return a different list than the uncached concat stream?",
+      "sources": [
+        {
+          "call": "squad:specialist",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "The ORG_ONLY branch with a null organizationId adds only BROKER_PUBLIC=true, and the JPA default case is an exact-string config join with no organization-not-null filter. A realm IDP with a stray BROKER_PUBLIC=true is therefore returned twice by the uncached concat, but once by the cached Set path. The new predicate uses Boolean.parseBoolean while the query matches 'true' exactly, so 'true' to 'TRUE' skips invalidation and leaves a stale cache.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+            "line": 173
+          },
+          {
+            "snapshot": "head",
+            "path": "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+            "line": 254
+          },
+          {
+            "snapshot": "head",
+            "path": "model/jpa/src/main/java/org/keycloak/models/jpa/JpaIdentityProviderStorageProvider.java",
+            "line": 268
+          },
+          {
+            "snapshot": "head",
+            "path": "model/jpa/src/main/java/org/keycloak/models/jpa/JpaIdentityProviderStorageProvider.java",
+            "line": 282
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [],
+  "summary": "The new login-IDP cache is mostly sound. One real gap: `update()` compares against the org-aware wrapped model, so while an IDP's org is disabled, a change that makes the IDP ineligible for login skips invalidation. Once the org is re-enabled, the stale cached set can show a hidden or link-only IDP. The test's cleanup is also a no-op because it targets the alias \\\"alias\\\".",
+  "riskMap": {
+    "level": "low",
+    "floor": false,
+    "facts": [],
+    "judgement": [],
+    "pathReasons": [],
+    "readFirst": [
+      "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+      "services/src/main/java/org/keycloak/organization/forms/login/freemarker/model/OrganizationAwareIdentityProviderBean.java",
+      "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+      "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 4,
+      "lines": 271,
+      "maxRisk": 5,
+      "status": "reviewed",
+      "turns": 16,
+      "costUsd": 0.27493579999999995
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "272cfc68dcc88615396ae62ed1571918e9c58ad3"
+  },
+  "execution": {
+    "costUsdEstimate": 1.0790505,
+    "usage": {
+      "input": 76,
+      "output": 50045,
+      "cacheRead": 990085,
+      "cacheWrite": 191776
+    },
+    "calls": 5,
+    "callsWithOutput": 1,
+    "turns": 67,
+    "durationMs": 307829,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.0676642,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+        "line": 405,
+        "title": "Update guard evaluates the wrapper's org-forced isEnabled(), so an update that hides a raw-eligible org IDP while organizations are disabled skips invalidation and the IDP reappears on re-enable",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "update() reads `original` via getById, which returns the org-aware wrapper whose isEnabled() is false when organizations are disabled. If the update makes the raw-eligible IDP ineligible through hideOnLogin, linkOnly or BROKER_PUBLIC, both predicates are false and the method returns without invalidating the cached login id sets. After organizations are re-enabled, the stale set is served.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+            "line": 91
+          },
+          {
+            "snapshot": "head",
+            "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+            "line": 141
+          },
+          {
+            "snapshot": "head",
+            "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+            "line": 405
+          },
+          {
+            "snapshot": "head",
+            "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java",
+            "line": 441
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+        "line": 180,
+        "title": "Login-eligibility rule disagrees: ORG_ONLY query has no org-linked restriction, and the cached Set path hides the duplicate the uncached concat emits",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The ORG_ONLY branch with a null organizationId adds only BROKER_PUBLIC=true, and the JPA default case is an exact-string config join with no organization-not-null filter. A realm IDP with a stray BROKER_PUBLIC=true is therefore returned twice by the uncached concat, but once by the cached Set path. The new predicate uses Boolean.parseBoolean while the query matches 'true' exactly, so 'true' to 'TRUE' skips invalidation and leaves a stale cache.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+            "line": 173
+          },
+          {
+            "snapshot": "head",
+            "path": "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java",
+            "line": 254
+          },
+          {
+            "snapshot": "head",
+            "path": "model/jpa/src/main/java/org/keycloak/models/jpa/JpaIdentityProviderStorageProvider.java",
+            "line": 268
+          },
+          {
+            "snapshot": "head",
+            "path": "model/jpa/src/main/java/org/keycloak/models/jpa/JpaIdentityProviderStorageProvider.java",
+            "line": 282
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 11,
+    "coveredHunks": 11,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "Import, static import and new cache-key constant/helper `cacheKeyForLogin`",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Plain declarations; the key format `<realmId>.idp.login.<mode>` is distinct from the other suffixes.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "update() compares original (wrapped via getById) with updated using the login predicate, so org-disabled state suppresses invalidation",
+            "disposition": "finding",
+            "evidence": [
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:91",
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:405",
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:436-444"
+            ],
+            "why": "The wrapper's isEnabled depends on org state, which the cached DB-derived set does not.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "remove() now always queries the delegate by alias, and a null storedIdp is handled",
+            "disposition": "safe",
+            "evidence": [
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:384",
+              "server-spi/src/main/java/org/keycloak/models/IdentityProviderStorageProvider.java:253"
+            ],
+            "why": "getLoginPredicate starts with Objects::nonNull, so a null storedIdp at line 384 does not throw; the extra DB read is only a minor perf cost.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "create() registers invalidation based on the new model's predicate",
+            "disposition": "safe",
+            "evidence": [
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:384-388"
+            ],
+            "why": "The model passed to create is a plain model, so the predicate reflects its own flags and org link, and all three mode keys are invalidated when it qualifies.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "getForLogin cache logic mirrors getByOrganization; the cached id set is re-resolved through getById and falls back to the delegate if an id is missing",
+            "disposition": "safe",
+            "evidence": [
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:244-252",
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:168-211"
+            ],
+            "why": "A removed IDP gives a null from getById and triggers invalidation plus a delegate query (lines 247-250), so deletions cannot leave a stale id returned.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "Invalidation helpers: registerIDPLoginInvalidation and registerIDPLoginInvalidationOnUpdate",
+            "disposition": "finding",
+            "evidence": [
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:403-418"
+            ],
+            "why": "See the finding on line 405; the skip rules do not account for the wrapped original's org-dependent isEnabled.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "The wrapper getById returns a copy, so original and updated cannot alias the same object and hide a change",
+            "disposition": "safe",
+            "evidence": [
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/CachedIdentityProvider.java:41"
+            ],
+            "why": "getIdentityProvider returns `new IdentityProviderModel(idp)`, so in-place mutation by callers does not alter the original used in the comparison.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "Per-searchKey growth of the cached map (one entry per organizationId) with invalidateObject on each new key",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Same pattern as the existing getByOrganization; not a regression introduced here.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "getLoginPredicate now excludes org-linked IDPs that are not BROKER_PUBLIC; this also changes IdentityProviderBean.federatedProviderPredicate",
+            "disposition": "safe",
+            "evidence": [
+              "services/src/main/java/org/keycloak/forms/login/freemarker/model/IdentityProviderBean.java:225-227",
+              "services/src/main/java/org/keycloak/organization/forms/login/freemarker/model/OrganizationAwareIdentityProviderBean.java:85-97"
+            ],
+            "why": "The org-aware subclass already restricts org-linked IDPs to public ones in its predicate (lines 88-95). The base bean now also drops non-public org IDPs, which matches the intent of excluding private org brokers from login.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "The added isEnabled re-check compensates for the wrapper's org-aware enabled state",
+            "disposition": "safe",
+            "evidence": [
+              "services/src/main/java/org/keycloak/organization/forms/login/freemarker/model/OrganizationAwareIdentityProviderBean.java:74-82",
+              "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java:436-444"
+            ],
+            "why": "The wrapper's isEnabled covers org-disabled state, so the cached id set (which ignores org state) cannot show IDPs of disabled orgs. It does not re-check hideOnLogin or linkOnly, which is why the stale-set finding matters.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "Imports only",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Imports for the new test.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "Imports only",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import of FetchMode.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "Cleanup registered for alias \"alias\" does not remove the created IDPs",
+            "disposition": "finding",
+            "evidence": [
+              "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java:381",
+              "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java:425"
+            ],
+            "why": "The literal \"alias\" does not match any `idp-alias-N` created in the test.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Expected counts (5/5/10, then 6/5/11, then 5/6/11) match the created data and the login predicate",
+            "disposition": "safe",
+            "evidence": [
+              "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java:372-387",
+              "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java:404-414",
+              "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java:486-496",
+              "testsuite/integration-arquillian/tests/base/src/test/java/org/keycloak/testsuite/organization/cache/OrganizationCacheTest.java:522-532"
+            ],
+            "why": "Enabled realm-level IDPs are i=0,2,4,6,8, which is 5. Enabled public org IDPs are i=10,12,...,18, which is 5. Unhiding idp-alias-20 adds one to REALM_ONLY and ALL. Linking it to the org moves it from REALM_ONLY to ORG_ONLY.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "exhaustive",
+    "reason": "1 danger signal",
+    "signals": [
+      "authentication boundary: services/src/main/java/org/keycloak/organization/forms/login/freemarker/model/OrganizationAwareIdentityProviderBean.java is on a authentication path",
+      "parser or pattern code in model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/idp/InfinispanIdentityProviderStorageProvider.java"
+    ],
+    "maxSpecialists": 3,
+    "escalated": true,
+    "specialists": 2,
+    "breaks": 2,
+    "safe": 0,
+    "cannotTell": 0,
+    "playbooks": [
+      "omission",
+      "twice"
+    ],
+    "costUsd": 0.7364504999999999,
+    "status": "2 breaks, 0 safe, 0 cannot tell"
+  }
+}

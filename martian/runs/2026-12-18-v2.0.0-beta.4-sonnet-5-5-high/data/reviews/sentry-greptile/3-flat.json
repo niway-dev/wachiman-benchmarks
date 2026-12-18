@@ -1,0 +1,960 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-3-flat` of sentry-greptile-3-flat against 83f40559985e1365a43f35ba3febb7ea4fabb5d5 (merge-base 83f4055)",
+    "repository": {
+      "name": "sentry-greptile-3-flat"
+    },
+    "base": {
+      "sha": "83f40559985e1365a43f35ba3febb7ea4fabb5d5",
+      "ref": "83f40559985e1365a43f35ba3febb7ea4fabb5d5"
+    },
+    "head": {
+      "sha": "073636528dec5fa5618f8470f257ed2a1291dd9c",
+      "ref": "pr-3-flat"
+    },
+    "title": "pr-3-flat",
+    "description": "feat(upsampling) - Support upsampled error count with performance optimizations",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "pyproject.toml",
+      "sentry-repo",
+      "src/sentry/api/endpoints/organization_events_stats.py",
+      "src/sentry/api/helpers/error_upsampling.py",
+      "src/sentry/search/events/datasets/discover.py",
+      "src/sentry/testutils/factories.py",
+      "tests/sentry/api/helpers/test_error_upsampling.py",
+      "tests/snuba/api/endpoints/test_organization_events_stats.py"
+    ],
+    "reviewed": [
+      "pyproject.toml",
+      "sentry-repo",
+      "src/sentry/api/endpoints/organization_events_stats.py",
+      "src/sentry/api/helpers/error_upsampling.py",
+      "src/sentry/search/events/datasets/discover.py",
+      "src/sentry/testutils/factories.py",
+      "tests/sentry/api/helpers/test_error_upsampling.py",
+      "tests/snuba/api/endpoints/test_organization_events_stats.py"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "sentry-repo",
+      "line": 1,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Stray submodule gitlink `sentry-repo` committed without a .gitmodules entry",
+      "body": "This adds a mode-160000 gitlink (`Subproject commit a5d29095...`) at the repo root. I found no `.gitmodules` at the repository root, so the path has no submodule mapping. `git submodule status` and `update` fail with \"no submodule mapping found\" on it, and so do CI checkouts that use `submodules: recursive`. It also has nothing to do with error upsampling, so it looks like an accidental `git add` of a nested clone. Remove it from the PR.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "inconclusive",
+        "reason": "evidence not accepted (no checked line exists): No .gitmodules exists in the head, so the gitlink at sentry-repo has no submodule mapping.",
+        "checked": [],
+        "claimed": "supported"
+      },
+      "tier": "Important",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/helpers/error_upsampling.py",
+      "line": 137,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Substring test `\"event.type:error\" in query` treats negated, OR-ed and quoted queries as error-only, so count() becomes upsampled_count() over non-error rows",
+      "body": "Yes. `_is_error_focused_query` (error_upsampling.py:135-137) is a raw substring match with no query parsing. It returns True for `!event.type:error`, `event.type:error OR event.type:transaction` (or `OR event.type:default`), and a quoted or free-text occurrence such as `message:\"event.type:error\"`. In each case the executed query still includes non-error events, and `count()` is rewritten to `toInt64(sum(sample_weight))` (discover.py:1046-1050). `event.type:errors` also matches by substring, but it selects no rows, so it is harmless. The executed `query` is the same string as `request.GET['query']` on the plain path (organization_events.py:509 to organization_events_stats.py:298). The only divergence is the dashboard-widget split path (organization_events_stats.py:344-495). That path requires `metrics_enhanced`, so the outer `dataset` is a metrics dataset and `_should_apply_sample_weight_transform` returns False. It runs inner queries with `discover` and `(query) AND !event.type:transaction` that never get upsampling. That is a decision/execution mismatch, but it errs toward not upsampling. For `dataset=errors` the always-True decision is correct. The fix is to inspect the parsed query or the effective filter, require that `event.type:error` is a top-level positive condition, or move the check to the dataset actually executed. Add negative tests for `!event.type:error`, OR queries and quoted values.\n\nHow it breaks:\n1. A request arrives with dataset=discover, all project IDs on the `issues.client_error_sampling.project_allowlist` option, and `query=!event.type:error`. The same applies to `event.type:error OR event.type:transaction`, `event.type:error OR event.type:default`, and `message:\"event.type:error\"`.\n2. `_get_event_stats` calls `is_errors_query_for_error_upsampled_projects(snuba_params, organization, dataset, request)` (organization_events_stats.py:220). The outer `dataset` is `discover`, and `_are_all_projects_error_upsampled` returns True (error_upsampling.py:35, :63).\n3. `_should_apply_sample_weight_transform` takes the discover branch and calls `_is_error_focused_query(request)` (error_upsampling.py:122-123). That function lowercases `request.GET['query']` and only runs `\"event.type:error\" in query` (error_upsampling.py:135-137). It does no parsing, so negation (`!`), OR, AND, parentheses and quotes are ignored. Every query above contains the substring, so it returns True.\n4. The decision is cached for 60 seconds under a key built only from the organization and project IDs (error_upsampling.py:27, :38). The cached value is the allowlist result, and the query test runs fresh on each call, so the cache does not change this outcome.\n5. `transform_query_columns_for_error_upsampling` rewrites `count()` to `upsampled_count() as count` (error_upsampling.py:92-95, organization_events_stats.py:296). The executed `query` is the same `request.GET['query']`: get_event_stats_data reads it at organization_events.py:509 and passes it through unchanged.\n6. The query runs against the discover dataset with a filter that includes transactions and non-error events. `upsampled_count` compiles to `toInt64(sum(sample_weight))` (src/sentry/search/events/datasets/discover.py:1046-1050), which is meant for error rows only. Rows without `sample_weight` contribute nothing, or the query fails if the column is missing from that entity. The series for these queries is therefore zero, too low, or an error, where it used to be a normal `count()`.\n7. `tests/sentry/api/helpers/test_error_upsampling.py:77-88` only tests `event.type:error`, `event.type:transaction` and an empty query. It has no negative, OR or quoted cases, so nothing catches this.\n\nQuestion asked: Can the substring test `event.type:error` in request.GET['query'] return True for a discover-dataset query that also includes non-error events or does not restrict to errors, so count() is rewritten to upsampled_count() over rows without sample_weight? Examples are `!event.type:error`, `event.type:error OR event.type:default`, `event.type:errors`, and a value inside a quoted string or another term. Also, does the executed `query` differ from request.GET['query'] (for example via dashboard widget or saved query handling) and so disagree with the decision?",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        },
+        {
+          "call": "squad:specialist",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "_is_error_focused_query is a plain substring test on the lowercased query. It returns True for negated, OR-ed and quoted forms that still include non-error rows, and count() is then rewritten to upsampled_count().",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 135
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 137
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_events_stats.py",
+            "line": 220
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/search/events/datasets/discover.py",
+      "line": 1046,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "low",
+      "title": "`sum(sample_weight)` undercounts events that have no sample weight",
+      "body": "`upsampled_count` is `toInt64(sum(sample_weight))`. The comments at discover.py:1044-1045 and error_upsampling.py:85-86 say sample_weight exists for every event in an allowlisted project. The ingestion path does not guarantee that. `_derive_client_error_sampling_rate` sets `sample_rate` only when the project is allowlisted at ingest time and `client_sample_rate` is a number in (0, 1] (src/sentry/event_manager.py:776-787). Events from before the project was allowlisted, from SDKs that send no `client_sample_rate`, or with an out-of-range rate get no `sample_rate`. If their `sample_weight` is NULL in Snuba, `sum` skips them and the chart shows 0 or too few. I could not read the Snuba column definition, so I could not confirm whether a default of 1 is applied. If it is not, use `sum(ifNull(sample_weight, 1))`, or check the Snuba default and say so in the comment.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c3",
+        "status": "inconclusive",
+        "reason": "The code relies on sample_weight being present, and event_manager only sets sample_rate for valid allowlisted events. I could not check the Snuba column default, so I cannot tell whether NULLs occur.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/search/events/datasets/discover.py",
+            "line": 1046
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/event_manager.py",
+            "line": 785
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/helpers/error_upsampling.py",
+      "line": 27,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "60s eligibility cache contradicts the docstring, and its invalidator is never called",
+      "body": "`_are_all_projects_error_upsampled` says it \"reads the allowlist configuration fresh each time ... intentional to ensure we always have the latest configuration state\" (lines 50-53). The only caller wraps it in a 60s cache (lines 27-38), so the docstring is wrong. `invalidate_upsampling_cache` has no caller in src/ (grep found only its definition). Its docstring says it \"should be called when the allowlist configuration changes\", but the allowlist is an option (options/defaults.py:3464), and nothing hooks option changes. Event ingestion reads the option fresh (event_manager.py:776). For up to 60s after an allowlist change, the stats endpoint can therefore disagree with ingestion. Either drop the cache, since `options.get` is already cheap and cached in-process, or delete the dead invalidator and fix the docstring.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c4",
+        "status": "supported",
+        "reason": "The docstring says the allowlist is read fresh, but the caller caches eligibility for 60s. invalidate_upsampling_cache has no caller anywhere in the head.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 27
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 67
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/endpoints/organization_events_stats.py",
+      "line": 220,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Eligibility is decided from the outer `dataset` and the request query, not the `scoped_dataset` and `query` actually executed",
+      "body": "`_get_event_stats` receives `scoped_dataset` and `query`. For dashboard-widget splits (lines 344-495) these differ from the outer `dataset` and `request.GET['query']`; for example `_get_event_stats(discover, ..., f\"({query}) AND !event.type:transaction\")` at line 386. The eligibility call at lines 220-222 still passes the outer `dataset` (metrics_enhanced in that branch) and `request`. It therefore returns False, and an errors-only widget query on allowlisted projects is not upsampled, while the same query outside the widget path is. Pass `scoped_dataset` and the effective `query` to the check so the decision matches what is executed.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c5",
+        "status": "supported",
+        "reason": "_get_event_stats passes the outer `dataset` and `request` to the eligibility check, not `scoped_dataset` or the effective `query`. In the widget split path these differ from what is executed.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_events_stats.py",
+            "line": 220
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_events_stats.py",
+            "line": 363
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/endpoints/organization_events_stats.py",
+      "line": 232,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Dead RPC branches, triple recomputation and misleading comments",
+      "body": "`use_rpc` is true only for `spans_rpc` or `ourlogs` (line 204). `_should_apply_sample_weight_transform` returns False for every dataset other than errors, discover and transactions (error_upsampling.py:126-127). The upsampling code at lines 232-233 and 276-277 under RPC branches is therefore unreachable. The transform is also computed in three places when one would do. The comments say the result \"ensures consistent behavior\", \"allows for better query optimization and caching\" and \"uses the most current schema assumptions\". None of that is true of the code, and the intermediate variables `should_upsample` and `upsampling_enabled` are redundant. Compute `final_columns` once at the top and drop the RPC branches.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c6",
+        "status": "supported",
+        "reason": "use_rpc is true only for spans_rpc or ourlogs, and _should_apply_sample_weight_transform returns False for those datasets. The upsampling in the RPC branches is therefore unreachable, and the transform is computed in three places.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_events_stats.py",
+            "line": 204
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 126
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/api/helpers/test_error_upsampling.py",
+      "line": 37,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Entry point, cache and top-events path are untested",
+      "body": "The unit tests cover only the private helpers. `is_errors_query_for_error_upsampled_projects` is never called directly, so its caching, the `dataset` combinations and `invalidate_upsampling_cache` have no coverage. The endpoint tests never set `topEvents`, so the top-events branch (organization_events_stats.py:229-233) is not exercised. No test covers `dataset=discover` with an error query, or the negated and mixed queries described in the substring-match finding. `self.snuba_params` is built but never used.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c7",
+        "status": "supported",
+        "reason": "The tests exercise only the private helpers, never the public entry point, the cache or the invalidator. They have no negated or OR queries, and self.snuba_params is unused.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/api/helpers/test_error_upsampling.py",
+            "line": 28
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/api/helpers/test_error_upsampling.py",
+            "line": 37
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/testutils/factories.py",
+      "line": 344,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "medium",
+      "title": "Test factory sets `sample_rate` without the validation production uses, and swallows all errors",
+      "body": "`_set_sample_rate_from_error_sampling` runs on every `store_event` call in the suite. It applies the rate whenever it is truthy, with no allowlist check and no `0 < rate <= 1` check, and it wraps both steps in `except Exception: pass`. Production only sets `sample_rate` for allowlisted projects with a rate in (0, 1] (event_manager.py:776-787). A test that sends a rate above 1 or a negative one would store a weight that production would never produce. Reuse the production helper, or at least mirror its range check and narrow the exception handling.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c8",
+        "status": "supported",
+        "reason": "The factory helper applies any truthy rate with no allowlist or (0,1] check, and it swallows every exception. event_manager validates the rate before setting sample_rate.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/testutils/factories.py",
+            "line": 344
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/event_manager.py",
+            "line": 785
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Stats endpoint rewrites `count()` to `upsampled_count() as count` when all queried projects are allowlisted and the query is errors-focused",
+      "location": "src/sentry/api/endpoints/organization_events_stats.py:220",
+      "status": "open",
+      "evidence": [
+        "src/sentry/api/helpers/error_upsampling.py:135-137",
+        "src/sentry/search/events/datasets/discover.py:1046-1050",
+        "src/sentry/event_manager.py:785-787"
+      ],
+      "equivalent_path": "src/sentry/event_manager.py:776 (_derive_client_error_sampling_rate), which sets sample_rate at ingestion for allowlisted projects",
+      "before_after": "Before, count() was a plain row count. After, for allowlisted projects it is sum(sample_weight), a weighted estimate. Eligibility is cached for 60s, while ingestion reads the option fresh.",
+      "visible_effect": "Chart counts are scaled by 1/sample_rate. Events with a NULL sample_weight, or non-error rows matched by the substring check, can reduce the shown count with no error.",
+      "failure_mode": "Silent undercount for events without sample_weight, and for transactions caught by the `event.type:error` substring match.",
+      "open_question": "Does Snuba default sample_weight to 1 (or otherwise populate it) for errors ingested without a sample_rate?",
+      "candidates": [
+        "snuba errors storage and processor (outside this repository)"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "Error upsampling for the events-stats endpoint. Main concerns: a substring check on `event.type:error` upsamples non-error and mixed queries, and `sum(sample_weight)` may undercount events with no weight. The PR also adds a stray `sentry-repo` gitlink with no `.gitmodules` entry. Smaller items: the eligibility cache and its never-called invalidator, the check using the outer dataset and query, dead RPC branches, and thin tests.",
+  "riskMap": {
+    "level": "medium",
+    "floor": false,
+    "facts": [
+      {
+        "kind": "public-contract",
+        "path": "src/sentry/api/endpoints/organization_events_stats.py",
+        "line": 220,
+        "why": "The meaning of `count()` in the events-stats API response changes from a row count to a weighted estimate for allowlisted projects."
+      }
+    ],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "src/sentry/api/helpers/error_upsampling.py",
+        "line": 27,
+        "why": "A 60s cache on an option lookup that is already cheap trades freshness for a small saving, and it makes the endpoint disagree with ingestion after an allowlist change. The author has to decide whether that is worth keeping."
+      }
+    ],
+    "pathReasons": [],
+    "readFirst": [
+      "src/sentry/api/endpoints/organization_events_stats.py",
+      "src/sentry/api/helpers/error_upsampling.py",
+      "src/sentry/testutils/factories.py",
+      "src/sentry/search/events/datasets/discover.py",
+      "pyproject.toml"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 8,
+      "lines": 486,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 12,
+      "costUsd": 0.36642490000000005
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "83f40559985e1365a43f35ba3febb7ea4fabb5d5"
+  },
+  "execution": {
+    "costUsdEstimate": 0.9618319000000001,
+    "usage": {
+      "input": 80,
+      "output": 41255,
+      "cacheRead": 1057869,
+      "cacheWrite": 177334
+    },
+    "calls": 6,
+    "callsWithOutput": 1,
+    "turns": 54,
+    "durationMs": 236657,
+    "stop": "complete",
+    "notices": [
+      "The lead squad's specialist 3 returned no usable output (turns) and is dropped."
+    ]
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.0749123,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "sentry-repo",
+        "line": 1,
+        "title": "Stray submodule gitlink `sentry-repo` committed without a .gitmodules entry",
+        "topic": "cleanup",
+        "severity": "fix",
+        "status": "inconclusive",
+        "claimed": "supported",
+        "origin": "unknown",
+        "reason": "evidence not accepted (no checked line exists): No .gitmodules exists in the head, so the gitlink at sentry-repo has no submodule mapping.",
+        "checked": [],
+        "outcome": "degraded"
+      },
+      {
+        "id": "c2",
+        "path": "src/sentry/api/helpers/error_upsampling.py",
+        "line": 137,
+        "title": "Substring test `\"event.type:error\" in query` treats negated, OR-ed and quoted queries as error-only, so count() becomes upsampled_count() over non-error rows",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "_is_error_focused_query is a plain substring test on the lowercased query. It returns True for negated, OR-ed and quoted forms that still include non-error rows, and count() is then rewritten to upsampled_count().",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 135
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 137
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_events_stats.py",
+            "line": 220
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "src/sentry/search/events/datasets/discover.py",
+        "line": 1046,
+        "title": "`sum(sample_weight)` undercounts events that have no sample weight",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "inconclusive",
+        "origin": "unknown",
+        "reason": "The code relies on sample_weight being present, and event_manager only sets sample_rate for valid allowlisted events. I could not check the Snuba column default, so I cannot tell whether NULLs occur.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/search/events/datasets/discover.py",
+            "line": 1046
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/event_manager.py",
+            "line": 785
+          }
+        ],
+        "outcome": "degraded"
+      },
+      {
+        "id": "c4",
+        "path": "src/sentry/api/helpers/error_upsampling.py",
+        "line": 27,
+        "title": "60s eligibility cache contradicts the docstring, and its invalidator is never called",
+        "topic": "docs",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The docstring says the allowlist is read fresh, but the caller caches eligibility for 60s. invalidate_upsampling_cache has no caller anywhere in the head.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 27
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 67
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c5",
+        "path": "src/sentry/api/endpoints/organization_events_stats.py",
+        "line": 220,
+        "title": "Eligibility is decided from the outer `dataset` and the request query, not the `scoped_dataset` and `query` actually executed",
+        "topic": "bug",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "_get_event_stats passes the outer `dataset` and `request` to the eligibility check, not `scoped_dataset` or the effective `query`. In the widget split path these differ from what is executed.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_events_stats.py",
+            "line": 220
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_events_stats.py",
+            "line": 363
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c6",
+        "path": "src/sentry/api/endpoints/organization_events_stats.py",
+        "line": 232,
+        "title": "Dead RPC branches, triple recomputation and misleading comments",
+        "topic": "cleanup",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "use_rpc is true only for spans_rpc or ourlogs, and _should_apply_sample_weight_transform returns False for those datasets. The upsampling in the RPC branches is therefore unreachable, and the transform is computed in three places.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_events_stats.py",
+            "line": 204
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/helpers/error_upsampling.py",
+            "line": 126
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c7",
+        "path": "tests/sentry/api/helpers/test_error_upsampling.py",
+        "line": 37,
+        "title": "Entry point, cache and top-events path are untested",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The tests exercise only the private helpers, never the public entry point, the cache or the invalidator. They have no negated or OR queries, and self.snuba_params is unused.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/api/helpers/test_error_upsampling.py",
+            "line": 28
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/api/helpers/test_error_upsampling.py",
+            "line": 37
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c8",
+        "path": "src/sentry/testutils/factories.py",
+        "line": 344,
+        "title": "Test factory sets `sample_rate` without the validation production uses, and swallows all errors",
+        "topic": "cleanup",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The factory helper applies any truthy rate with no allowlist or (0,1] check, and it swallows every exception. event_manager validates the rate before setting sample_rate.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/testutils/factories.py",
+            "line": 344
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/event_manager.py",
+            "line": 785
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 2
+  },
+  "hunkLedger": {
+    "totalHunks": 16,
+    "coveredHunks": 16,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "The new helper module is added to the mypy strict-override list",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Config list entry only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "The new test module is added to the mypy override list",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Config list entry only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "A submodule gitlink is added with no .gitmodules mapping",
+            "disposition": "finding",
+            "evidence": [
+              "sentry-repo:1"
+            ],
+            "why": "The gitlink is unrelated to the feature and has no mapping, which breaks submodule commands.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "The import of the helpers is added",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "The topEvents error message wording is changed",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/api/endpoints/organization_events_stats.py:124"
+            ],
+            "why": "The message is only a typo fix, and grep found no other file in the repository asserting the old string.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "Eligibility uses the outer dataset and the request query rather than scoped_dataset and query",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/endpoints/organization_events_stats.py:220-222",
+              "src/sentry/api/endpoints/organization_events_stats.py:386"
+            ],
+            "why": "Dashboard-widget splits run with a different dataset and query than the ones passed to the eligibility check.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The top-events path and the RPC path applying the transform",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/api/helpers/error_upsampling.py:126-127",
+              "src/sentry/api/endpoints/organization_events_stats.py:204"
+            ],
+            "why": "For spans_rpc and ourlogs the eligibility function returns False, so the RPC transform is dead code rather than a wrong-column bug. The dead code is reported as cleanup.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "top_events_timeseries receives final_columns",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/api/endpoints/organization_events_stats.py:233",
+              "src/sentry/api/endpoints/organization_events_stats.py:254"
+            ],
+            "why": "final_columns is assigned before the call, and the aliased `count` keeps the same result key as `count()`.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "The RPC transform branch is unreachable",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/endpoints/organization_events_stats.py:204",
+              "src/sentry/api/helpers/error_upsampling.py:126-127"
+            ],
+            "why": "use_rpc is only spans_rpc or ourlogs, and the helper returns False for both.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "The standard timeseries_query uses transformed columns",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/endpoints/organization_events_stats.py:294-299",
+              "src/sentry/api/helpers/error_upsampling.py:137"
+            ],
+            "why": "Wrongly judged eligible queries get upsampled counts because the eligibility check is too loose.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "The substring check for event.type:error is too loose",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/helpers/error_upsampling.py:135-137"
+            ],
+            "why": "`!event.type:error` and OR-queries match the substring.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The 60s cache is inconsistent with the docstring, and the invalidator is dead",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/helpers/error_upsampling.py:27-38",
+              "src/sentry/api/helpers/error_upsampling.py:50-53",
+              "src/sentry/api/helpers/error_upsampling.py:67-74"
+            ],
+            "why": "The docstring claims fresh reads but the caller caches for 60s, and nothing calls the invalidator.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The cache key built from hash(tuple(sorted(ids))) differs between processes",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/search/events/types.py:182-184",
+              "src/sentry/api/helpers/error_upsampling.py:27"
+            ],
+            "why": "project_ids is a sorted list of ints, and tuple hashes of ints are not randomized, so the key is stable across processes.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "sum(sample_weight) ignores events whose sample_weight is NULL",
+            "disposition": "unproven",
+            "evidence": [
+              "src/sentry/search/events/datasets/discover.py:1046-1050",
+              "src/sentry/event_manager.py:785-787"
+            ],
+            "why": "Allowlisted-project events ingested without a valid client_sample_rate, or before allowlisting, get no sample_rate. If their sample_weight is NULL in Snuba, the upsampled count is too low.",
+            "if_true_severity": "fix",
+            "missing_evidence": "The Snuba errors column definition and its default for sample_weight."
+          }
+        ]
+      },
+      {
+        "hunk": "H12",
+        "claims": [
+          {
+            "claim": "The MutableMapping import is added",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H13",
+        "claims": [
+          {
+            "claim": "The factory helper sets sample_rate without production validation and swallows exceptions",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/testutils/factories.py:344-357",
+              "src/sentry/event_manager.py:785-787"
+            ],
+            "why": "It skips the 0<r<=1 range check and the allowlist check that production applies.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H14",
+        "claims": [
+          {
+            "claim": "The mutation of normalized_data reaches the saved event",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/testutils/factories.py:1047-1049",
+              "src/sentry/testutils/factories.py:1062-1065"
+            ],
+            "why": "get_data returns the manager's own dict, which manager.save then reads.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H15",
+        "claims": [
+          {
+            "claim": "The unit tests cover only the private helpers",
+            "disposition": "finding",
+            "evidence": [
+              "tests/sentry/api/helpers/test_error_upsampling.py:37-101"
+            ],
+            "why": "The entry point, the cache and the negated or mixed query cases are not covered.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H16",
+        "claims": [
+          {
+            "claim": "The endpoint tests exercise only the non-top-events path and the simple event.type:error query",
+            "disposition": "finding",
+            "evidence": [
+              "tests/snuba/api/endpoints/test_organization_events_stats.py:3604-3722"
+            ],
+            "why": "There is no topEvents, widget-split or negated-query coverage.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The expected count of 10 follows from client_sample_rate 0.1",
+            "disposition": "safe",
+            "evidence": [
+              "tests/snuba/api/endpoints/test_organization_events_stats.py:3579",
+              "src/sentry/testutils/factories.py:1049"
+            ],
+            "why": "The factory copies the 0.1 rate into sample_rate, so the weight is 1/0.1 = 10, assuming Snuba derives sample_weight as the inverse of sample_rate.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "exhaustive",
+    "reason": "1 danger signal",
+    "signals": [
+      "large change with open questions: 214 production lines, 1 open contract, 1 unproven claim",
+      "unproven fix claim (H11, src/sentry/search/events/datasets/discover.py:1038): sum(sample_weight) ignores events whose sample_weight is NULL",
+      "open contract: Stats endpoint rewrites `count()` to `upsampled_count() as count` when all queried projects are allowlisted and the query is errors-focused (src/sentry/api/endpoints/organization_events_stats.py:220)"
+    ],
+    "maxSpecialists": 3,
+    "escalated": true,
+    "specialists": 2,
+    "breaks": 1,
+    "safe": 0,
+    "cannotTell": 1,
+    "playbooks": [
+      "outside",
+      "spec"
+    ],
+    "costUsd": 0.5204947,
+    "status": "1 breaks, 0 safe, 1 cannot tell"
+  }
+}

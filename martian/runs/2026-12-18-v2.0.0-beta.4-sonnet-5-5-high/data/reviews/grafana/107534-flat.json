@@ -1,0 +1,512 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-107534-flat` of grafana-107534-flat against d9a8253640464014aa3662c91131278990cfb828 (merge-base d9a8253)",
+    "repository": {
+      "name": "grafana-107534-flat"
+    },
+    "base": {
+      "sha": "d9a8253640464014aa3662c91131278990cfb828",
+      "ref": "d9a8253640464014aa3662c91131278990cfb828"
+    },
+    "head": {
+      "sha": "367684094ec84654487a131aa7e6cd1446e0e1ae",
+      "ref": "pr-107534-flat"
+    },
+    "title": "pr-107534-flat",
+    "description": "Advanced Query Processing Architecture",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "public/app/plugins/datasource/loki/querySplitting.test.ts",
+      "public/app/plugins/datasource/loki/querySplitting.ts",
+      "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts",
+      "public/app/plugins/datasource/loki/shardQuerySplitting.ts"
+    ],
+    "reviewed": [
+      "public/app/plugins/datasource/loki/querySplitting.ts",
+      "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+      "public/app/plugins/datasource/loki/querySplitting.test.ts",
+      "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "public/app/plugins/datasource/loki/querySplitting.ts",
+      "line": 299,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Queries are interpolated again after splitting, so ad hoc filters get appended twice (three times on the shard path)",
+      "body": "`runSplitQuery` now calls `datasource.applyTemplateVariables(query, request.scopedVars, request.filters)` at line 299. Each chunk is then run through `datasource.runQuery` (querySplitting.ts:180), which calls `super.query`. `DataSourceWithBackend.query` calls `applyTemplateVariables(q, request.scopedVars, request.filters)` again (packages/grafana-runtime/src/utils/DataSourceWithBackend.ts:185), and the sub-request is `{...request, targets}`, so it still carries `filters`.\n\n`addAdHocFilters` (datasource.ts:1073-1091) and `addLabelToQuery` (modifyQuery.ts:185-213) never check whether the filter is already in the expression. With an ad hoc filter `foo=\"bar\"`, the expression sent to Loki therefore gets `foo=\"bar\"` appended once per pass. For example, `{a=\"b\"} | logfmt` becomes `... | foo=\"bar\" | foo=\"bar\"`. On the shard path `runShardSplitQuery` (shardQuerySplitting.ts:52) is a third pass, because it interpolates before each sub-request goes through `runSplitQuery` and then `runQuery`.\n\nThe results are the same, since duplicate AND matchers do nothing. The cost is a longer query text in the inspector, in the query cache key and in Loki logs. It also runs the lezer parse in `addLabelToQuery` several times, and the shard path repeats it for every shard group (`runSplitQuery` is called per group at shardQuerySplitting.ts:163).\n\nRe-running `templateSrv.replace` on already-interpolated text can also expand a literal `$name` that came from a variable value. A regex-escaped multi-value such as `a\\$b` is one example.\n\nThe cause is that interpolation is not applied once in a single place. A cleaner option is to interpolate once at the entry point (`query()` or the `runShardSplitQuery`/`runSplitQuery` entry) and make the sub-request path skip `applyTemplateVariables`. Another is to interpolate only the fields the splitter needs (`expr` for classification, `step` for `calculateStep`) and leave the full interpolation to `super.query`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "status": "unverified",
+        "reason": "",
+        "checked": []
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts",
+      "line": 112,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Changed assertion hardcodes 5 interpolation calls (1 initial + 4 sub-requests), which locks in repeated interpolation",
+      "body": "The assertion changed from `interpolateVariablesInQueries` called 1 time to `applyTemplateVariables` called 5 times. The 5 is the first call in `runShardSplitQuery` (shardQuerySplitting.ts:52) plus one call per shard-group sub-request through `runSplitQuery` (querySplitting.ts:299). The test fixture has 5 shards, which give 4 request groups, so the number only holds for this fixture.\n\nThe PR body (\"Advanced Query Processing Architecture\") does not document this behaviour change. The test now treats re-interpolation per sub-request as intended. It also cannot see the third pass in the real `runQuery`, because `runQuery` is mocked at line 62.\n\nIs 5 the intended contract, or should interpolation happen once per `runShardSplitQuery`? If once is intended, the expectation should be 1 and the code should change. If 5 is intended, the test should say why instead of hardcoding the shard-group count.\n\nThe same fixture's `applyTemplateVariables` mock (line 56) mutates the target in place. That is why the sub-request calls still see an interpolated `expr`, so the call count would not catch a non-idempotent second pass.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "Head runShardSplitQuery interpolates once, and each sub-request goes through runSplitQuery, which interpolates again at line 299. The test's 5 is therefore 1 + 4 groups and depends on the fixture's shard count. The mock mutates in place, so the test can't detect a non-idempotent second pass.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+            "line": 52
+          },
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/querySplitting.ts",
+            "line": 299
+          },
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts",
+            "line": 112
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "public/app/plugins/datasource/loki/querySplitting.test.ts",
+      "line": 75,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "New test mocks runQuery, so it cannot detect that the real runQuery interpolates a second time",
+      "body": "'Interpolates queries before execution' asserts that the `runQuery` mock receives the interpolated `expr` and `step`. The test passes whether or not `runQuery` (via `super.query`, DataSourceWithBackend.ts:185) re-applies `applyTemplateVariables`. It also uses no `filters`, so it does not cover the ad hoc filter duplication that the new `request.filters` argument at querySplitting.ts:299 introduces. Add a case with `request.filters` and an expression that has a stream selector. Assert the filter appears exactly once in what reaches the backend, or assert that interpolation is not repeated.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "The new test mocks runQuery and uses no request.filters, so it can't show whether interpolation or ad hoc filters are applied again downstream. The concern holds, but it is test-coverage only.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/querySplitting.test.ts",
+            "line": 75
+          },
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/querySplitting.ts",
+            "line": 299
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+      "line": 52,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Empty-expression filter now runs before interpolation instead of after",
+      "body": "The old code called `interpolateVariablesInQueries(...)` first and then `.filter((query) => query.expr)`. The new code filters `query.expr` on the raw expression (line 50) and interpolates afterwards (line 52). A target whose raw `expr` is a variable that resolves to an empty string, such as `$q` with `q=''`, used to be dropped. It now reaches `splitQueriesByStreamShard` with `expr === ''`. In `runSplitQuery` (querySplitting.ts:296-299) the same ordering means an expression that is empty after interpolation is not removed either. I did not trace what the shard code does with an empty selector. Moving the `.filter((query) => query.expr)` after the `.map` restores the old behaviour.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "In the shard path the base interpolated first and then filtered on expr. Head filters on the raw expr (line 50) and interpolates afterwards (line 52), so an expr that resolves to an empty string is no longer dropped. In runSplitQuery the base also filtered on the raw expr, so only the shard path changed.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+            "line": 50
+          },
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+            "line": 52
+          },
+          {
+            "snapshot": "base",
+            "path": "public/app/plugins/datasource/loki/querySplitting.ts",
+            "line": 296
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Split and shard query paths now call datasource.applyTemplateVariables (with request.filters) on each target before splitting, then the chunks go through runQuery to super.query, which interpolates again",
+      "location": "public/app/plugins/datasource/loki/querySplitting.ts:299",
+      "status": "closed",
+      "evidence": [
+        "public/app/plugins/datasource/loki/querySplitting.ts:299",
+        "public/app/plugins/datasource/loki/querySplitting.ts:180",
+        "packages/grafana-runtime/src/utils/DataSourceWithBackend.ts:185",
+        "public/app/plugins/datasource/loki/datasource.ts:1073-1091",
+        "public/app/plugins/datasource/loki/datasource.ts:1110-1141",
+        "public/app/plugins/datasource/loki/modifyQuery.ts:185-213",
+        "public/app/plugins/datasource/loki/shardQuerySplitting.ts:52",
+        "public/app/plugins/datasource/loki/shardQuerySplitting.ts:163"
+      ],
+      "equivalent_path": "public/app/plugins/datasource/loki/datasource.ts:1110-1141 via packages/grafana-runtime/src/utils/DataSourceWithBackend.ts:185 (non-split path interpolates once)",
+      "before_after": "Before: runSplitQuery did not interpolate (the backend path did it once per chunk), and runShardSplitQuery used interpolateVariablesInQueries without filters. After: runSplitQuery interpolates at 299 and super.query interpolates again. The shard path interpolates at shardQuerySplitting.ts:52, again at querySplitting.ts:299 for each group, and again in super.query. Ad hoc filters are appended on each pass with no dedupe (modifyQuery.ts:185-213).",
+      "visible_effect": "Queries sent to Loki carry duplicated ad hoc label matchers. Splitting decisions (querySupportsSplitting, isLogsQuery, calculateStep with an interpolated step) now see interpolated text, which is the intended fix.",
+      "failure_mode": "Repeated interpolation is not idempotent for ad hoc filters. A literal $name left in an interpolated value could be expanded on a later pass.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change interpolates variables, and now ad hoc filters, before splitting, so the splitter sees real `step` and `expr` values. Two passes later in the pipeline are untouched. The split path re-interpolates in `super.query` (DataSourceWithBackend.ts:185). The shard path interpolates three times, because `runSplitQuery` runs once per shard group. Ad hoc filters have no dedupe, so they are appended once per pass. That adds duplicate matchers and repeated lezer parses but does not change the results. The hardcoded `toHaveBeenCalledTimes(5)` in the shard test locks in the repeated interpolation, and the new tests mock `runQuery`, so they cannot see the real double pass. In the shard path the empty-expression filter now runs before interpolation instead of after. Nothing was built or run.",
+  "riskMap": {
+    "level": "low",
+    "floor": false,
+    "facts": [],
+    "judgement": [],
+    "pathReasons": [],
+    "readFirst": [
+      "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+      "public/app/plugins/datasource/loki/querySplitting.ts",
+      "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts",
+      "public/app/plugins/datasource/loki/querySplitting.test.ts"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 4,
+      "lines": 63,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 21,
+      "costUsd": 0.34053809999999995
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "d9a8253640464014aa3662c91131278990cfb828"
+  },
+  "execution": {
+    "costUsdEstimate": 0.38579019999999997,
+    "usage": {
+      "input": 28,
+      "output": 19866,
+      "cacheRead": 401392,
+      "cacheWrite": 58774
+    },
+    "calls": 2,
+    "callsWithOutput": 1,
+    "turns": 21,
+    "durationMs": 131538,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.0452521,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts",
+        "line": 112,
+        "title": "Changed assertion hardcodes 5 interpolation calls (1 initial + 4 sub-requests), which locks in repeated interpolation",
+        "topic": "tests",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Head runShardSplitQuery interpolates once, and each sub-request goes through runSplitQuery, which interpolates again at line 299. The test's 5 is therefore 1 + 4 groups and depends on the fixture's shard count. The mock mutates in place, so the test can't detect a non-idempotent second pass.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+            "line": 52
+          },
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/querySplitting.ts",
+            "line": 299
+          },
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts",
+            "line": 112
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "public/app/plugins/datasource/loki/querySplitting.test.ts",
+        "line": 75,
+        "title": "New test mocks runQuery, so it cannot detect that the real runQuery interpolates a second time",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The new test mocks runQuery and uses no request.filters, so it can't show whether interpolation or ad hoc filters are applied again downstream. The concern holds, but it is test-coverage only.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/querySplitting.test.ts",
+            "line": 75
+          },
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/querySplitting.ts",
+            "line": 299
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+        "line": 52,
+        "title": "Empty-expression filter now runs before interpolation instead of after",
+        "topic": "bug",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "In the shard path the base interpolated first and then filtered on expr. Head filters on the raw expr (line 50) and interpolates afterwards (line 52), so an expr that resolves to an empty string is no longer dropped. In runSplitQuery the base also filtered on the raw expr, so only the shard path changed.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+            "line": 50
+          },
+          {
+            "snapshot": "head",
+            "path": "public/app/plugins/datasource/loki/shardQuerySplitting.ts",
+            "line": 52
+          },
+          {
+            "snapshot": "base",
+            "path": "public/app/plugins/datasource/loki/querySplitting.ts",
+            "line": 296
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 7,
+    "coveredHunks": 7,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "Interpolating in runSplitQuery then again in runQuery/super.query duplicates ad hoc filters",
+            "disposition": "finding",
+            "evidence": [
+              "public/app/plugins/datasource/loki/querySplitting.ts:299",
+              "packages/grafana-runtime/src/utils/DataSourceWithBackend.ts:185",
+              "public/app/plugins/datasource/loki/modifyQuery.ts:185-213"
+            ],
+            "why": "Both passes call applyTemplateVariables with request.filters and addLabelToQuery does not dedupe.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Empty-expression filter is applied before interpolation, so expressions that become empty are not dropped",
+            "disposition": "unproven",
+            "evidence": [
+              "public/app/plugins/datasource/loki/querySplitting.ts:296-299"
+            ],
+            "why": "A target with expr '$q' where q resolves to '' passes the filter and reaches the splitter with an empty expr.",
+            "if_true_severity": "consider",
+            "missing_evidence": "Behaviour of partition/isLogsQuery/the backend on empty expr after interpolation."
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "Shard path interpolates up to three times (here, per group in runSplitQuery, then in super.query)",
+            "disposition": "finding",
+            "evidence": [
+              "public/app/plugins/datasource/loki/shardQuerySplitting.ts:52",
+              "public/app/plugins/datasource/loki/shardQuerySplitting.ts:163",
+              "public/app/plugins/datasource/loki/querySplitting.ts:299"
+            ],
+            "why": "Each of the three layers runs applyTemplateVariables with the same filters.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Dropping the `datasource: this.getRef()` that interpolateVariablesInQueries added breaks downstream code",
+            "disposition": "safe",
+            "evidence": [
+              "packages/grafana-runtime/src/utils/DataSourceWithBackend.ts:149",
+              "packages/grafana-runtime/src/utils/DataSourceWithBackend.ts:161"
+            ],
+            "why": "super.query defaults to this.getRef() when q.datasource is unset, and a grep of the split, shard, utils and tracking files found no read of target.datasource.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "The new test does not cover filters or the real runQuery double pass",
+            "disposition": "finding",
+            "evidence": [
+              "public/app/plugins/datasource/loki/querySplitting.test.ts:83",
+              "public/app/plugins/datasource/loki/querySplitting.test.ts:75-88"
+            ],
+            "why": "runQuery is mocked and request.filters is not set, so duplicate interpolation cannot be observed.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "The mock mutates the request target in place, which hides non-idempotent behaviour",
+            "disposition": "trivial",
+            "evidence": [
+              "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts:56-59"
+            ],
+            "why": "Test fixture only; in-place mutation is the same shape as the old mock.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "The new shard interpolation test asserts the expected expr and step on runQuery",
+            "disposition": "safe",
+            "evidence": [
+              "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts:84-101",
+              "public/app/plugins/datasource/loki/mocks/datasource.ts:19-58"
+            ],
+            "why": "createLokiDatasource accepts a partial TemplateSrv, so the replace mock reaches the real applyTemplateVariables, and the expected output is consistent with the shard selector insertion.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "Assertion changed from 1 call to 5, hardcoding repeated interpolation",
+            "disposition": "finding",
+            "evidence": [
+              "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts:112",
+              "public/app/plugins/datasource/loki/shardQuerySplitting.ts:52",
+              "public/app/plugins/datasource/loki/querySplitting.ts:299"
+            ],
+            "why": "5 = 1 initial call plus 4 shard-group sub-requests; the PR does not document the behaviour change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "The 'Sends the whole stream selector' test was rewritten to mock applyTemplateVariables in the same way",
+            "disposition": "trivial",
+            "evidence": [
+              "public/app/plugins/datasource/loki/shardQuerySplitting.test.ts:173-176"
+            ],
+            "why": "A mechanical mock swap from interpolateVariablesInQueries to applyTemplateVariables.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "light",
+    "reason": "no structural signal",
+    "signals": [],
+    "maxSpecialists": 0
+  }
+}

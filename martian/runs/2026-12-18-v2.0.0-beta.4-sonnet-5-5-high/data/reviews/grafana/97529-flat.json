@@ -1,0 +1,784 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-97529-flat` of grafana-97529-flat against 871af07203177ce59a24e742107119409274f48a (merge-base 871af07)",
+    "repository": {
+      "name": "grafana-97529-flat"
+    },
+    "base": {
+      "sha": "871af07203177ce59a24e742107119409274f48a",
+      "ref": "871af07203177ce59a24e742107119409274f48a"
+    },
+    "head": {
+      "sha": "55a3ddf1a886899dd136e18397bf7a655629d609",
+      "ref": "pr-97529-flat"
+    },
+    "title": "pr-97529-flat",
+    "description": "Unified Storage Performance Optimizations",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "pkg/server/module_server_test.go",
+      "pkg/storage/unified/resource/search.go",
+      "pkg/storage/unified/resource/server.go",
+      "pkg/storage/unified/search/bleve.go",
+      "pkg/storage/unified/sql/backend.go"
+    ],
+    "reviewed": [
+      "pkg/storage/unified/resource/search.go",
+      "pkg/storage/unified/resource/server.go",
+      "pkg/storage/unified/search/bleve.go",
+      "pkg/storage/unified/sql/backend.go",
+      "pkg/server/module_server_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "pkg/storage/unified/resource/search.go",
+      "line": 216,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "TotalDocs() iterates the bleve cache map without a lock while the event goroutine can write to it",
+      "body": "Line 216 calls `s.search.TotalDocs()` after the goroutine at search.go:207-213 has started. That goroutine runs `handleEvent` -> `getOrCreateIndex` (search.go:237, 298) -> `build` -> `bleveBackend.BuildIndex`, which writes `b.cache[key] = idx` (bleve.go:137-139). `TotalDocs` ranges over `b.cache` with no `cacheMu` (bleve.go:144-146). A write event for a namespace/resource that has no index yet (for example one below `initMinSize`, which init does not pre-build) can therefore make `BuildIndex` write the map while `TotalDocs` iterates it. Go aborts the process on that with `fatal error: concurrent map iteration and map write`. It is a crash during startup, not a recoverable error. `NewIndexMetrics` (sql/server.go:71) also gets the backend, so metric scrapes may call `TotalDocs` the same way. Before this PR the map write was at least serialized with other `BuildIndex` calls, but `TotalDocs` was never locked. The new call at line 216 adds a startup-time reader that overlaps the writer. Fix: take `b.cacheMu.RLock()` in `TotalDocs`, or compute the count before starting the event goroutine.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The TotalDocs call in init was added by this diff, which makes the unlocked iteration reachable at startup.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "pkg/storage/unified/resource/search.go",
+          "line": 216
+        }
+      ],
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "TotalDocs ranges over b.cache without taking cacheMu. BuildIndex writes the map under the lock, and the event goroutine started before the new TotalDocs call can reach it through getOrCreateIndex. That is a real concurrent map iteration and write race, and the call is new in this diff.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 137
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 146
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 216
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/resource/server.go",
+      "line": 258,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Init failure in NewResourceServer leaks the cancel context and any already-started work",
+      "body": "If `s.Init(ctx)` fails, `NewResourceServer` returns `nil, err` (lines 258-262) without calling `cancel()` and without stopping the lifecycle hook. `search.init` can already have started its event goroutine (search.go:207-213), and `lifecycle.Init` can already have opened the DB. If `initWatcher` is what fails, both stay running with no handle left to stop them. The goroutine at search.go:207 uses `context.Background()` and never exits. Calling `s.cancel()` on the error path, and ideally `lifecycle.Stop`, would avoid the leak.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "When Init fails, NewResourceServer returns nil and err without calling cancel() or lifecycle.Stop. search.init has already started its event goroutine, and that goroutine never exits.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 258
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 305
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 310
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/resource/server.go",
+      "line": 452,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Requests are no longer rejected after Stop()",
+      "body": "`Stop` sets `s.initErr` to \"service is stopping\" / \"service is stopped\" (server.go:321-339). Every request method used to return that error through `s.Init(ctx)`, because `once.Do` is a no-op after the first call. The PR removes those guards from Create, Update, Delete, Read, List, Watch, Search, History, Origin, IsHealthy, PutBlob and GetBlob. After `Stop`, writes and reads now go straight to the backend, and the `initErr` assignments in `Stop` are never read again. If rejecting requests during shutdown is still wanted, it needs an explicit check. Otherwise the dead `initErr` writes in `Stop` should be dropped.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "Request methods no longer call Init, so they no longer return initErr. After Stop sets initErr to \"service is stopped\", requests go straight to the backend. Nothing reads those initErr writes any more.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 321
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 339
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 451
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "NewResourceServer now runs Init (lifecycle init, search index build, watcher start) synchronously at construction, using the server's admin-claims context",
+      "location": "pkg/storage/unified/resource/server.go:258",
+      "status": "closed",
+      "evidence": [
+        "pkg/storage/unified/resource/server.go:258-262",
+        "pkg/storage/unified/resource/server.go:293-318",
+        "pkg/storage/unified/resource/server.go:320-342",
+        "pkg/storage/unified/sql/server.go:77-80"
+      ],
+      "equivalent_path": "Lazy s.Init(ctx) at the top of every request method, run once with the first caller's context",
+      "before_after": "Before: init ran on the first request with that request's ctx, and its error was returned to that caller and every later one. After: init runs in the constructor with the background admin ctx, and a failure fails construction. Request methods no longer check initErr.",
+      "visible_effect": "Startup blocks until the initial indexing finishes. Init failure now fails server construction instead of failing requests.",
+      "failure_mode": "After Stop, requests are no longer rejected. Init failure leaves the cancel func and any started goroutines unreleased.",
+      "evidence_checked": true
+    },
+    {
+      "action": "searchSupport.init logs TotalDocs() after starting the event goroutine",
+      "location": "pkg/storage/unified/resource/search.go:216",
+      "status": "closed",
+      "evidence": [
+        "pkg/storage/unified/resource/search.go:207-216",
+        "pkg/storage/unified/search/bleve.go:137-139",
+        "pkg/storage/unified/search/bleve.go:144-146"
+      ],
+      "equivalent_path": "IndexMetrics collector, which also calls TotalDocs",
+      "before_after": "Before: TotalDocs was only called by metrics. After: it is also called in init, concurrently with the handleEvent goroutine.",
+      "visible_effect": "Possible fatal concurrent map iteration and write at startup.",
+      "failure_mode": "Process crash from a concurrent map iteration and write in bleveBackend.cache.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The main problem is a startup race. `searchSupport.init` now calls the unlocked `TotalDocs()` after starting the event goroutine, which can write the bleve cache map. Two smaller points: after `Stop`, requests are no longer rejected, because the `Init` guards were removed from every method. A failed `Init` inside `NewResourceServer` also leaks the cancel func and any goroutines already started. The new postgres skip in the module server test may hide a regression from the eager init. The logger swap, the tracer ctx changes, and the bleve lock narrowing look fine.",
+  "riskMap": {
+    "level": "low",
+    "floor": false,
+    "facts": [],
+    "judgement": [],
+    "pathReasons": [],
+    "readFirst": [
+      "pkg/storage/unified/resource/server.go",
+      "pkg/storage/unified/search/bleve.go",
+      "pkg/storage/unified/resource/search.go",
+      "pkg/storage/unified/sql/backend.go",
+      "pkg/server/module_server_test.go"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 82,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 9,
+      "costUsd": 0.2038934
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "871af07203177ce59a24e742107119409274f48a"
+  },
+  "execution": {
+    "costUsdEstimate": 0.6687471999999999,
+    "usage": {
+      "input": 44,
+      "output": 23453,
+      "cacheRead": 514817,
+      "cacheWrite": 153059
+    },
+    "calls": 5,
+    "callsWithOutput": 1,
+    "turns": 41,
+    "durationMs": 148709,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.0724166,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "pkg/storage/unified/resource/search.go",
+        "line": 216,
+        "title": "TotalDocs() iterates the bleve cache map without a lock while the event goroutine can write to it",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The TotalDocs call in init was added by this diff, which makes the unlocked iteration reachable at startup.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 216
+          }
+        ],
+        "reason": "TotalDocs ranges over b.cache without taking cacheMu. BuildIndex writes the map under the lock, and the event goroutine started before the new TotalDocs call can reach it through getOrCreateIndex. That is a real concurrent map iteration and write race, and the call is new in this diff.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 137
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 146
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 216
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "pkg/storage/unified/resource/server.go",
+        "line": 258,
+        "title": "Init failure in NewResourceServer leaks the cancel context and any already-started work",
+        "topic": "bug",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "When Init fails, NewResourceServer returns nil and err without calling cancel() or lifecycle.Stop. search.init has already started its event goroutine, and that goroutine never exits.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 258
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 305
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 310
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "pkg/storage/unified/resource/server.go",
+        "line": 452,
+        "title": "Requests are no longer rejected after Stop()",
+        "topic": "bug",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Request methods no longer call Init, so they no longer return initErr. After Stop sets initErr to \"service is stopped\", requests go straight to the backend. Nothing reads those initErr writes any more.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 321
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 339
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 451
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c4",
+        "path": "pkg/server/module_server_test.go",
+        "line": 35,
+        "title": "Test skipped on postgres in the same change that moves server init into the constructor",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "refuted",
+        "origin": "unknown",
+        "reason": "This is speculation about the skipped test. The candidate points to no concrete bug, and the skip carries a TODO and states its reason. The skip itself works as intended.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 35
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 36
+          }
+        ],
+        "disproof": {
+          "snapshot": "head",
+          "path": "pkg/server/module_server_test.go",
+          "line": 35
+        },
+        "outcome": "dropped"
+      }
+    ],
+    "dropped": 1,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 22,
+    "coveredHunks": 22,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "Removing the grafana-cli logger import is safe",
+            "disposition": "trivial",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:8-13"
+            ],
+            "why": "Import cleanup that goes with replacing logger.Warn with s.log.Warn.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "Using the span ctx in init propagates the trace to the calls inside it",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:173-181"
+            ],
+            "why": "ctx is only reassigned to a child of the incoming ctx and is passed on to GetResourceStats and build, so cancellation and values carry over.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "TotalDocs() is called while the event goroutine may write the cache map",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:207-216",
+              "pkg/storage/unified/search/bleve.go:137-146"
+            ],
+            "why": "TotalDocs ranges over b.cache without cacheMu while BuildIndex can write it from the event goroutine.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "s.log.Warn replaces the cli logger.Warn",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:113",
+              "pkg/storage/unified/resource/search.go:280"
+            ],
+            "why": "s.log is set in newSearchSupport at line 113 and is already used in handleEvent, so it is non-nil.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "The build span ctx is passed to builders.get",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:310-313"
+            ],
+            "why": "The child ctx derives from the parent, so cancellation and values are preserved.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "Eager Init in the constructor does not clean up on failure",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-262",
+              "pkg/storage/unified/resource/search.go:207-213"
+            ],
+            "why": "The error path returns nil without calling cancel or Stop, while the search goroutine may already be running.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The Init ctx has admin claims, so indexing does not depend on a caller's permissions",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:229-235"
+            ],
+            "why": "ctx is built with a StaticRequester that is a Grafana admin, so init no longer runs with the first caller's identity.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "Search init is moved before initWatcher",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:303-311",
+              "pkg/storage/unified/resource/search.go:203"
+            ],
+            "why": "search.init opens its own WatchWriteEvents stream, so it does not depend on the server broadcaster.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "Create no longer checks init or stop state",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:320-342"
+            ],
+            "why": "After Stop the initErr guard is gone, so requests are no longer rejected.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "Update drops the Init guard",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:320-342"
+            ],
+            "why": "Same behavior change as Create: no rejection after Stop.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "Delete drops the Init guard",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:320-342"
+            ],
+            "why": "Same behavior change as Create: no rejection after Stop.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "Read drops the Init guard",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:320-342"
+            ],
+            "why": "Same behavior change as Create: no rejection after Stop.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H12",
+        "claims": [
+          {
+            "claim": "List drops the Init guard",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:320-342"
+            ],
+            "why": "Same behavior change as Create: no rejection after Stop.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H13",
+        "claims": [
+          {
+            "claim": "Watch drops the Init guard",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258",
+              "pkg/storage/unified/resource/server.go:752-771"
+            ],
+            "why": "The broadcaster is created in Init, which now runs in the constructor, so s.broadcaster is set before Watch can be called. The after-Stop behavior is covered by the Create finding.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H14",
+        "claims": [
+          {
+            "claim": "The Watch guard removal needs no extra handling",
+            "disposition": "trivial",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:774-779"
+            ],
+            "why": "Same mechanical removal as the neighbouring hunks.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H15",
+        "claims": [
+          {
+            "claim": "Search, History, Origin and IsHealthy drop their Init guards",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-262",
+              "pkg/storage/unified/resource/server.go:917-935"
+            ],
+            "why": "Init has already succeeded in the constructor; the only lost behavior is rejection after Stop. History and Origin dereference s.search, which is nil when search is not configured, but that was true before this change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H16",
+        "claims": [
+          {
+            "claim": "PutBlob drops the Init guard",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-262",
+              "pkg/storage/unified/resource/server.go:943-947"
+            ],
+            "why": "Init has already run in the constructor; the after-Stop concern is covered by the Create finding.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H17",
+        "claims": [
+          {
+            "claim": "GetBlob drops the Init guard",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-262",
+              "pkg/storage/unified/resource/server.go:985-990"
+            ],
+            "why": "Init has already run in the constructor; the after-Stop concern is covered by the Create finding.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H18",
+        "claims": [
+          {
+            "claim": "Removing the BuildIndex-wide lock allows parallel builds, and the map write is still protected",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/search/bleve.go:88-141"
+            ],
+            "why": "The only shared state BuildIndex touches is b.cache, and that write is now locked at lines 137-139. Reads of the map in GetIndex take RLock at line 61.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H19",
+        "claims": [
+          {
+            "claim": "The file-index log line was replaced with a comment",
+            "disposition": "trivial",
+            "evidence": [
+              "pkg/storage/unified/search/bleve.go:96-102"
+            ],
+            "why": "This only removes a TODO log message.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H20",
+        "claims": [
+          {
+            "claim": "The cache write is locked, but TotalDocs does not lock",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/search/bleve.go:137-139",
+              "pkg/storage/unified/search/bleve.go:144-146"
+            ],
+            "why": "The write is guarded but the reader in TotalDocs is not, so the lock does not cover that path.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H21",
+        "claims": [
+          {
+            "claim": "The span ctx is now used in GetResourceStats",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/sql/backend.go:125-127"
+            ],
+            "why": "ctx is reassigned to a child of the incoming ctx and is used for the stats query, which is the only effect.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H22",
+        "claims": [
+          {
+            "claim": "Skipping the test on postgres could hide a regression",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/server/module_server_test.go:35-38"
+            ],
+            "why": "The skip rests on the claim that the test only fails in Drone, and the PR changes the init path this test exercises.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "exhaustive",
+    "reason": "2 danger signals",
+    "signals": [
+      "state written elsewhere: Init (pkg/storage/unified/resource/server.go:293) tests initErr, which is set at pkg/storage/unified/sql/backend.go:88",
+      "state written elsewhere: Search (pkg/storage/unified/resource/server.go:916) tests search, which is set at pkg/registry/apis/dashboard/v0alpha1/register.go:78"
+    ],
+    "maxSpecialists": 3,
+    "escalated": true,
+    "specialists": 2,
+    "breaks": 0,
+    "safe": 2,
+    "cannotTell": 0,
+    "playbooks": [
+      "between",
+      "between"
+    ],
+    "costUsd": 0.3924372,
+    "status": "0 breaks, 2 safe, 0 cannot tell"
+  }
+}
