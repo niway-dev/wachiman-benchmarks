@@ -27,6 +27,7 @@ import {
   extractPullfrogBodyFindings,
   extractWorkflowRunId,
   harvestPullfrogByok,
+  materializeReplayTree,
   parsePullfrogActionsLog,
   planReplayRepos,
   setupPullfrogReplayRepos,
@@ -35,7 +36,16 @@ import {
   type Shell,
 } from "./pullfrog-byok.ts";
 import { computeCrossJudgeAgreement, computeModeAnalytics, renderMarkdownReport } from "./report.ts";
-import { parsePromptOnlyEnvelope, parseWachimanLogMetrics } from "./run.ts";
+import {
+  buildWachimanReviewInput,
+  buildZeroLeakFixture,
+  formatFixtureHeadCommitMessage,
+  parsePromptOnlyEnvelope,
+  parseWachimanLogMetrics,
+  resolvePrMetadata,
+  runWachimanBenchmark,
+  sanitizePrMetadata,
+} from "./run.ts";
 import type {
   BlindKeyEntry,
   CapturedBotReview,
@@ -1267,5 +1277,261 @@ describe("version comparison scorecard & release gates (compare.ts)", () => {
     for (const id of devIds) expect(heldoutIds.has(id)).toBe(false);
     expect(devIds.size + heldoutIds.size).toBe(masterIds.size);
     for (const id of masterIds) expect(devIds.has(id) || heldoutIds.has(id)).toBe(true);
+  });
+});
+
+describe("snapshot regression fixes (export-subst + PR metadata propagation)", () => {
+  const gitIn = (cwd: string, args: string[], env?: Record<string, string | undefined>): string => {
+    const r = Bun.spawnSync(["git", "-c", "user.name=test", "-c", "user.email=test@invalid", ...args], {
+      cwd,
+      env: env ?? process.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString("utf8")}`);
+    return r.stdout.toString("utf8").trim();
+  };
+
+  function makeExportSubstBareRepo(root: string): { bareDir: string; baseSha: string; headSha: string } {
+    const src = join(root, "src");
+    mkdirSync(join(src, "src", "deps", "src", "luajit"), { recursive: true });
+    gitIn(src, ["init", "-q", "-b", "main"]);
+    // Mirrors bunkerity/bunkerweb's `src/deps/src/luajit/.gitattributes` + `.relver` ($Format:%ct$)
+    // plus an `export-ignore` file and a repo `AGENTS.md` instruction file.
+    writeFileSync(join(src, "src", "deps", "src", "luajit", ".gitattributes"), "/.relver export-subst\n*.ign export-ignore\n");
+    writeFileSync(join(src, "src", "deps", "src", "luajit", ".relver"), "$Format:%ct$\n");
+    writeFileSync(join(src, "src", "deps", "src", "luajit", "keep.ign"), "must survive export\n");
+    writeFileSync(join(src, "AGENTS.md"), "Follow strict error handling.\n");
+    writeFileSync(join(src, "src", "app.ts"), "export const throttleMs = 5000;\n");
+    gitIn(src, ["add", "-A"]);
+    gitIn(src, ["commit", "-qm", "base commit"], {
+      ...process.env,
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    });
+    const baseSha = gitIn(src, ["rev-parse", "HEAD"]);
+
+    // Second commit at a DIFFERENT timestamp that does NOT touch `.relver`
+    writeFileSync(join(src, "src", "app.ts"), "export const throttleMs = 0;\n");
+    gitIn(src, ["add", "-A"]);
+    gitIn(src, ["commit", "-qm", "head commit"], {
+      ...process.env,
+      GIT_AUTHOR_DATE: "2026-02-15T12:34:56Z",
+      GIT_COMMITTER_DATE: "2026-02-15T12:34:56Z",
+    });
+    const headSha = gitIn(src, ["rev-parse", "HEAD"]);
+
+    // Post-head commit that MUST NEVER leak into fixtures
+    writeFileSync(join(src, "src", "post-merge-fix.ts"), "export const leaked = true;\n");
+    gitIn(src, ["add", "-A"]);
+    gitIn(src, ["commit", "-qm", "post-merge fix"]);
+
+    const bareDir = join(root, "bare.git");
+    gitIn(root, ["clone", "--bare", "-q", src, bareDir]);
+    return { bareDir, baseSha, headSha };
+  }
+
+  test("buildZeroLeakFixture produces zero diff on export-subst $Format:%ct$ files and preserves export-ignore", () => {
+    const root = mkdtempSync(join(tmpdir(), "harness-export-subst-"));
+    try {
+      const { bareDir, baseSha, headSha } = makeExportSubstBareRepo(root);
+      const fixtureDir = join(root, "fixture");
+      const fixtureBase = buildZeroLeakFixture(bareDir, baseSha, headSha, fixtureDir);
+
+      // Only the genuine upstream change appears in the diff — zero synthetic `.relver` diff.
+      const changed = gitIn(fixtureDir, ["diff", "--name-only", fixtureBase, "HEAD"]).split("\n").filter(Boolean);
+      expect(changed).toEqual(["src/app.ts"]);
+
+      // `.relver` kept literal `$Format:%ct$` in both commits (not expanded to timestamps).
+      expect(gitIn(fixtureDir, ["show", `${fixtureBase}:src/deps/src/luajit/.relver`])).toBe("$Format:%ct$");
+      expect(gitIn(fixtureDir, ["show", "HEAD:src/deps/src/luajit/.relver"])).toBe("$Format:%ct$");
+
+      // `export-ignore` files are preserved; post-head commits never leak.
+      expect(readFileSync(join(fixtureDir, "src", "deps", "src", "luajit", "keep.ign"), "utf8")).toBe(
+        "must survive export\n",
+      );
+      expect(existsSync(join(fixtureDir, "src", "post-merge-fix.ts"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("materializeReplayTree (pullfrog-byok) avoids export-subst diffs and preserves export-ignore files", () => {
+    const root = mkdtempSync(join(tmpdir(), "harness-pf-export-subst-"));
+    try {
+      const { bareDir, baseSha, headSha } = makeExportSubstBareRepo(root);
+      const work = join(root, "replay");
+      mkdirSync(work, { recursive: true });
+      gitIn(work, ["init", "-q", "-b", "main"]);
+
+      materializeReplayTree(defaultShell, bareDir, baseSha, work, { "README-BENCHMARK.md": "bench\n" });
+      gitIn(work, ["add", "-A", "-f"]);
+      gitIn(work, ["commit", "-qm", "base"]);
+      const baseCommit = gitIn(work, ["rev-parse", "HEAD"]);
+
+      materializeReplayTree(defaultShell, bareDir, headSha, work, { "README-BENCHMARK.md": "bench\n" });
+      gitIn(work, ["add", "-A", "-f"]);
+      gitIn(work, ["commit", "-qm", "head"]);
+
+      const changed = gitIn(work, ["diff", "--name-only", baseCommit, "HEAD"]).split("\n").filter(Boolean);
+      expect(changed).toEqual(["src/app.ts"]);
+      expect(gitIn(work, ["show", "HEAD:src/deps/src/luajit/.relver"])).toBe("$Format:%ct$");
+      expect(existsSync(join(work, "src", "deps", "src", "luajit", "keep.ign"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("sanitizePrMetadata preserves author intent while stripping bot summaries, walkthroughs, HTML comments, and post-review markers", () => {
+    const rawBody = [
+      "## Summary",
+      "Remove manager fetch throttling intentionally so workspace creation always reads the latest base ref.",
+      "",
+      "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->",
+      "## Walkthrough",
+      "CodeRabbit generated summary that must not leak.",
+      "<!-- end of auto-generated comment: summarize by coderabbit.ai -->",
+      "",
+      "<!-- walkthrough_start -->",
+      "Hidden walkthrough block",
+      "<!-- walkthrough_end -->",
+      "",
+      "<!-- wachiman:pr-confidence:start -->",
+      "Confidence: A",
+      "<!-- wachiman:pr-confidence:end -->",
+      "",
+      "<details><summary>CodeRabbit Review Summary</summary>Bot notes</details>",
+      "✅ Addressed in commit abc1234",
+      "<!-- PR template placeholder -->",
+      "",
+      "## Testing",
+      "- Verified `go test ./...` passes.",
+    ].join("\n");
+
+    const clean = sanitizePrMetadata("fix(workspace): remove fetch throttling on create\n", rawBody);
+    expect(clean.title).toBe("fix(workspace): remove fetch throttling on create");
+    expect(clean.body).toContain("Remove manager fetch throttling intentionally");
+    expect(clean.body).toContain("Verified `go test ./...` passes.");
+    expect(clean.body).not.toMatch(/coderabbit|walkthrough|wachiman|addressed in commit|placeholder|bot notes/i);
+    expect(formatFixtureHeadCommitMessage(clean)).toContain("fix(workspace): remove fetch throttling on create\n\n## Summary");
+    expect(formatFixtureHeadCommitMessage(null)).toBe("head");
+  });
+
+  test("runWachimanBenchmark propagates sanitized PR metadata via --input (review-input/1) and falls back cleanly when absent", async () => {
+    const root = mkdtempSync(join(tmpdir(), "harness-pr-meta-run-"));
+    try {
+      const { bareDir, baseSha, headSha } = makeExportSubstBareRepo(root);
+      const cacheRoot = join(root, "cache");
+      const clonesDir = join(cacheRoot, "clones");
+      mkdirSync(clonesDir, { recursive: true });
+      gitIn(root, ["clone", "--bare", "-q", bareDir, join(clonesDir, "acme__demo.git")]);
+
+      const manifestPath = join(root, "manifest.tsv");
+      const row: ManifestRow = {
+        id: "demo-10731",
+        mode: "representative",
+        target_kind: "",
+        repo: "acme/demo",
+        pr: 10731,
+        language: "ts",
+        base_sha: baseSha,
+        head_sha: headSha,
+        additions: 1,
+        deletions: 1,
+        changed_files: 1,
+        rivals_present: "",
+        rival_models: "",
+        fix_sha: "",
+        pr_url: "https://github.com/acme/demo/pull/10731",
+        notes: "consecutive-eligible",
+      };
+      writeFileSync(manifestPath, formatManifestTsv([row]), "utf8");
+
+      // Stub Wachiman binary that records argv, the `--input` JSON payload (when passed), and `git log -1` of `--repo-dir`.
+      const capturePath = join(root, "captured.json");
+      const fakeWachiman = join(root, "fake-wachiman.ts");
+      writeFileSync(
+        fakeWachiman,
+        `import { readFileSync, writeFileSync } from "node:fs";
+const argv = process.argv.slice(2);
+const flag = (k: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
+const repoDir = flag("--repo-dir")!;
+const inputPath = flag("--input");
+const outPath = flag("--output")!;
+const logMsg = Bun.spawnSync(["git", "-C", repoDir, "log", "-1", "--format=%B"], { stdout: "pipe" }).stdout.toString("utf8").trim();
+const payload = inputPath ? JSON.parse(readFileSync(inputPath, "utf8")) : null;
+writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ argv, logMsg, payload }, null, 2));
+writeFileSync(outPath, JSON.stringify({ engine: { version: "2.0.0-test" }, execution: { model: "stub", costUsdEstimate: 0, durationMs: 10 }, findings: [] }));
+`,
+        "utf8",
+      );
+
+      // Case 1: Sidecar `pr-meta/<id>.json` present -> passes `--input` with sanitized PR title/body, base AGENTS.md, and zero `.relver` diff.
+      const outWithMeta = join(root, "out-with-meta");
+      mkdirSync(join(outWithMeta, "pr-meta"), { recursive: true });
+      writeFileSync(
+        join(outWithMeta, "pr-meta", "demo-10731.json"),
+        JSON.stringify({
+          repo: "acme/demo",
+          pr: 10731,
+          title: "feat(workspace): remove fetch throttling",
+          body: "Intentional behavior change: drop 5s throttle.\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->leaked<!-- end of auto-generated comment: summarize by coderabbit.ai -->",
+        }),
+        "utf8",
+      );
+
+      const res1 = await runWachimanBenchmark({
+        manifestPath,
+        outDir: outWithMeta,
+        wachimanBin: fakeWachiman,
+        cacheRoot,
+        fetchPrMeta: false,
+      });
+      expect(res1.summaries).toHaveLength(1);
+      const cap1 = JSON.parse(readFileSync(capturePath, "utf8")) as {
+        argv: string[];
+        logMsg: string;
+        payload: ReturnType<typeof buildWachimanReviewInput> | null;
+      };
+      expect(cap1.argv).toContain("--input");
+      expect(cap1.argv).not.toContain("--base");
+      expect(cap1.logMsg).toContain("feat(workspace): remove fetch throttling");
+      expect(cap1.logMsg).toContain("Intentional behavior change: drop 5s throttle.");
+      expect(cap1.logMsg).not.toMatch(/coderabbit|leaked/i);
+      expect(cap1.payload?.format).toBe("wachiman.review-input/1");
+      expect(cap1.payload?.change.kind).toBe("pull-request");
+      expect(cap1.payload?.change.title).toBe("feat(workspace): remove fetch throttling");
+      expect(cap1.payload?.change.description).toBe("Intentional behavior change: drop 5s throttle.");
+      expect(cap1.payload?.change.identifier).toBe("#10731");
+      expect(cap1.payload?.files.map((f) => f.filename)).toEqual(["src/app.ts"]);
+      expect(cap1.payload?.instructions.files.map((f) => f.path)).toEqual(["AGENTS.md"]);
+
+      // Case 2: Older manifest with NO `pr-meta` and offline (`fetchPrMeta: false`) -> graceful fallback to `--base` and `"head"`.
+      const outNoMeta = join(root, "out-no-meta");
+      const res2 = await runWachimanBenchmark({
+        manifestPath,
+        outDir: outNoMeta,
+        wachimanBin: fakeWachiman,
+        cacheRoot,
+        fetchPrMeta: false,
+      });
+      expect(res2.summaries).toHaveLength(1);
+      const cap2 = JSON.parse(readFileSync(capturePath, "utf8")) as {
+        argv: string[];
+        logMsg: string;
+        payload: unknown;
+      };
+      expect(cap2.argv).toContain("--base");
+      expect(cap2.argv).not.toContain("--input");
+      expect(cap2.logMsg).toBe("head");
+      expect(cap2.payload).toBeNull();
+
+      // resolvePrMetadata priority & graceful offline fallback
+      expect(resolvePrMetadata(row, { prMetaDirs: [join(outNoMeta, "pr-meta")], cacheRoot, fetchFromGitHub: false })).toBeNull();
+      const fromInline = resolvePrMetadata({ ...row, pr_title: "Inline title", pr_body: "Inline body" }, { fetchFromGitHub: false });
+      expect(fromInline).toEqual({ repo: "acme/demo", pr: 10731, title: "Inline title", body: "Inline body" });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
