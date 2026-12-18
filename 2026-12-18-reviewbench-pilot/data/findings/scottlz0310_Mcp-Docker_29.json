@@ -1,0 +1,102 @@
+{
+ "pr": {
+  "repo": "https://github.com/scottlz0310/Mcp-Docker",
+  "pr_number": 29,
+  "base": "63baf3dbbc10d271710706f56150dd8425dd4b4a",
+  "head": "e7705d269ea374d49e7999bdb8bc42e9480a6b37"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": "services/copilot-review-mcp/internal/auth/handler.go",
+   "start_line": 91,
+   "end_line": 91,
+   "message": "PKCE is optional: /authorize accepts a request with no code_challenge, and /token then skips verification\n\nSequence: `GET /authorize?response_type=code&state=s&redirect_uri=http://localhost:9999/cb` with no `code_challenge`. The check at handler.go:91 runs only when `codeChallenge != \"\"`, so the request passes and `SaveSession` stores an empty challenge (handler.go:111). At `ExchangeCode`, `if sess.CodeChallenge != \"\"` (session.go:111) is false, so `verifyPKCE` never runs. Anyone who captures the internal code from the loopback redirect, such as another local process or a browser extension, can POST `/token` with `code` and the same `redirect_uri` and receive the GitHub access token (handler.go:193 and 201). Nothing else authenticates the caller: there is no client secret, and the code is the only credential. The discovery document advertises only `S256` (handler.go:66), so a client that follows it expects PKCE to be enforced. Fix: reject `/authorize` when `code_challenge` is empty, or always run `verifyPKCE` in `ExchangeCode`. I checked for a guard elsewhere and found none in `Authorize`, `Callback` or `Token`.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/internal/auth/session.go",
+   "start_line": 81,
+   "end_line": 81,
+   "message": "CompleteCallback does not reject an already-completed session, so a replayed callback issues a second code and swaps the stored token\n\n`HasSession` (session.go:69-74) stays true after `CompleteCallback` and until `ExchangeCode`. `CompleteCallback` never checks `sess.InternalCode != \"\"` (session.go:81-94). A second `/callback?state=S&code=<another GitHub code>` therefore generates a new code and overwrites `sess.AccessToken` and `sess.Scope` on the shared `*Session`. Both codes stay in `s.codes` pointing at that session. `ExchangeCode` deletes only the redeemed code and `sess.State` (session.go:120-121), so the other code remains redeemable until expiry. That breaks the one-time-use intent, and the first code can start returning the second token. An attacker needs the victim's `state` and a GitHub code of their own, so this is a hardening point. Fix: fail when `sess.InternalCode != \"\"`, or delete `s.sessions[state]` when the code is issued.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/cmd/server/main.go",
+   "start_line": 113,
+   "end_line": 113,
+   "message": "getEnvInt accepts zero or negative values and silently ignores malformed ones\n\n`SESSION_TTL_MIN=0` or `-1` parses successfully (main.go:115-116) and becomes a zero or negative `SessionTTL` (main.go:27). `SaveSession` then sets `ExpiresAt = now + ttl` in the past (session.go:64), so `HasSession` is always false and every `/callback` returns 400 \"invalid state\" with no startup error. `TOKEN_CACHE_TTL_MIN=0` quietly disables caching, so every request calls api.github.com. A non-numeric value falls back to the default with no log line. Validate `n > 0` and log or exit on a bad value.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/internal/auth/handler.go",
+   "start_line": 130,
+   "end_line": 130,
+   "message": "GitHub error redirect (access_denied) is answered with a plain-text 400 and never relayed to the MCP client\n\nWhen the user clicks Cancel, GitHub redirects to `/callback?error=access_denied&state=S` with no `code`. Line 130 returns `http.Error(\"missing code or state\", 400)`. The MCP client's `redirect_uri` is never contacted, so the client waits until its own timeout. The session also stays in the store until the TTL. Look up the session by `state` and redirect to `redirect_uri` with `error` and `state` per RFC 6749 \u00a74.1.2.1.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/internal/auth/handler.go",
+   "start_line": 231,
+   "end_line": 231,
+   "message": "GitHub 403/429 (rate limit) in ValidateToken is reported as an invalid token (401)\n\nOnly status >= 500 becomes an `UpstreamError` (handler.go:232). A GitHub primary or secondary rate-limit response (403 or 429) falls through to the generic error at handler.go:235. The middleware then returns 401 `invalid_token` with a `WWW-Authenticate` header (auth.go:49-50), so a valid token looks revoked and the client may restart the OAuth flow. Treat 429, and 403 with `X-RateLimit-Remaining: 0`, as upstream errors. Only 401 means the token is invalid.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/internal/auth/handler.go",
+   "start_line": 158,
+   "end_line": 158,
+   "message": "Callback re-reads the session in a separate lock acquisition and can return 500 \"session lost\"\n\n`CompleteCallback` releases the lock (session.go:78-95) and `lookupByCode` reacquires it (handler.go:298). The code is then absent if the janitor or `ExchangeCode` removed it in between, and the user sees a 500 (handler.go:159-162) after a successful GitHub exchange. Return the `*Session`, or just its `RedirectURI`, from `CompleteCallback` so the step is atomic and the extra lookup and its comment go away.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/internal/auth/handler.go",
+   "start_line": 111,
+   "end_line": 111,
+   "message": "Unauthenticated /authorize stores an unbounded number of sessions\n\nEach GET /authorize with a distinct `state` and an allowed `redirect_uri` adds a `Session` (session.go:60) that lives for `SessionTTL` (10 minutes by default). There is no cap and no rate limit. The port is bound to 127.0.0.1 in compose, but BASE_URL is meant to be configurable, so a public deployment could be pushed against the 256M container limit. Add a cap on the number of live sessions, or a per-source limit.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "docker-compose.yml",
+   "start_line": 58,
+   "end_line": 58,
+   "message": "BASE_URL default does not follow COPILOT_REVIEW_MCP_PORT, and the variable name is generic\n\nThe listener and host port both use `COPILOT_REVIEW_MCP_PORT` (docker-compose.yml:60, 65). `BASE_URL` defaults to a hard-coded `http://localhost:8083` (docker-compose.yml:58). If a user sets `COPILOT_REVIEW_MCP_PORT=9000` and not `BASE_URL`, the discovery document and the GitHub `redirect_uri` (`BaseURL+\"/callback\"`, handler.go:116, 259) point at port 8083. The OAuth flow then fails at GitHub's redirect step, or lands on a different service. Default it to `http://localhost:${COPILOT_REVIEW_MCP_PORT:-8083}`. A prefixed name such as `COPILOT_REVIEW_BASE_URL` would also avoid colliding with other tools that read `BASE_URL`, as `LOG_LEVEL` is already shared with `github-mcp` (docker-compose.yml:15).",
+   "producer": "wachiman"
+  },
+  {
+   "file": "docker-compose.yml",
+   "start_line": 53,
+   "end_line": 53,
+   "message": "New service has no profile, so a bare `docker compose up` builds it and it crash-loops without GitHub OAuth credentials\n\n`GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` have no default (docker-compose.yml:56-57), and `mustEnv` exits with status 1 when they are empty (main.go:97-104). With `restart: unless-stopped` the container restarts endlessly. The Makefile and setup.sh name `github-mcp` explicitly (Makefile:18, scripts/setup.sh:216), but scripts/generate-ide-config.sh:112 tells users to run a bare `docker compose up -d`. That command now also builds and starts this service. Put the service under a `profiles:` entry, or use `${GITHUB_CLIENT_ID:?...}` so the failure is explicit. The new variables are also missing from .env.template.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "docker-compose.yml",
+   "start_line": 56,
+   "end_line": 56,
+   "message": "New service crash-loops for anyone without GitHub OAuth App credentials, and it starts with the default stack\n\n`copilot-review-mcp` has no `profiles:` entry, so every `docker compose up` now starts it. `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` are passed through with no default (docker-compose.yml:56-57). `mustEnv` calls `os.Exit(1)` when either is empty (services/copilot-review-mcp/cmd/server/main.go:97-104). With `restart: unless-stopped` (docker-compose.yml:53), an existing user who only configured `github-mcp` gets compose warnings for the unset variables and a container that restarts forever. The existing `github-mcp` service at docker-compose.yml:2-45 is unaffected. Put the new service behind a profile (e.g. `profiles: [\"copilot-review\"]`) or document the variables as required in `.env.template`. I found no `.env.template` entry for them (grep returned only LOG_LEVEL).",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/internal/auth/handler.go",
+   "start_line": 216,
+   "end_line": 216,
+   "message": "Invalid tokens are never cached, so each bad request makes an outbound GitHub call\n\nOnly successful validations are cached (`CacheToken` at handler.go:249). A failed token (4xx) or a missing/garbage token that is non-empty goes to `https://api.github.com/user` on every request (handler.go:221-225). Each call can hold a request for up to the 15s client timeout (handler.go:17). The `/mcp` route is reachable without credentials, so a loop of requests with random bearer values spends GitHub rate limit and server goroutines. Concurrent cache misses for one valid token also all call GitHub at once. A short negative cache or singleflight would bound this.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/internal/auth/session.go",
+   "start_line": 57,
+   "end_line": 57,
+   "message": "Unauthenticated /authorize can grow the session map without bound\n\n`SaveSession` inserts one entry per distinct `state` with no cap, and `GET /authorize` needs no auth (main.go:37). Entries are only removed by the once-a-minute janitor after TTL (session.go:143-157). Looping `/authorize?response_type=code&state=<random>&redirect_uri=http://localhost/x` grows memory toward the container's 256M limit (docker-compose.yml:84). Cap the number of live sessions, or rate-limit `/authorize`.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "services/copilot-review-mcp/cmd/server/main.go",
+   "start_line": 91,
+   "end_line": 91,
+   "message": "TTL env values are not range-checked and parse errors fall back silently\n\n`getEnvInt` returns the fallback on a parse error without logging (main.go:113-120). It accepts 0 and negative numbers. With `SESSION_TTL_MIN=0` or `-1`, `ExpiresAt` is already in the past (session.go:64), so `HasSession` is always false and every login fails with \"invalid state\". With `TOKEN_CACHE_TTL_MIN` <= 0 the cache is useless. Log a warning on a bad value and require a value greater than 0.",
+   "producer": "wachiman"
+  }
+ ]
+}

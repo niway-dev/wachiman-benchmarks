@@ -1,0 +1,88 @@
+{
+ "pr": {
+  "repo": "https://github.com/superhighfives/pika",
+  "pr_number": 200,
+  "base": "bdda75cbeeb8cd72a2cb197f93623c3e197cf49c",
+  "head": "b227aff048155b8d2a8426b4d84bcec4504e7c01"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": "Pika/Views/ColorHistoryDrawer.swift",
+   "start_line": 153,
+   "end_line": 153,
+   "message": "\"New palette\u2026\" menu item does nothing while the drawer is closed\n\nThe `.savePalette` receiver lives in `PaletteTabBar`, which is only part of the hierarchy inside `ColorHistoryDrawer`. ContentView mounts that drawer only under `if historyDrawerVisible` (Pika/Views/ContentView.swift:70). The menu item at Pika/Views/NavigationMenuItems.swift:101-103 posts `.savePalette`, and nothing else observes it. With the drawer hidden, the notification has no receiver, so the click does nothing. The `if !historyDrawerVisible { historyDrawerVisible = true }` branch at lines 154-158 can never run, because the view exists only when the flag is already true. Fix: handle `.savePalette` in ContentView, which is always mounted. It should open the drawer and then tell the tab bar to show the field. A `@State` or Defaults flag can carry that signal, because the tab bar may not exist yet when the notification is posted.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/Services/Eyedroppers.swift",
+   "start_line": 284,
+   "end_line": 284,
+   "message": "deletePalette leaves activePaletteIndex pointing at the wrong palette and deletes without confirmation\n\n`deletePalette(at:)` removes the palette and only resets `activePaletteIndex` when it is >= the new count (lines 289-291). The tab context menu (Pika/Views/ColorHistoryDrawer.swift:201-203) can target a tab that is not selected. Example: palettes [history, A, B, C] with active index 2 (B). Deleting A at index 1 leaves the index at 2, which is now C, so the drawer silently switches palettes. Deleting the active B keeps index 2, which is now C. `activeHistoryID` still holds an id from the removed or previously shown palette. Fix: decrement the active index when `index < active`, and reset to 0 when `index == active`. Separately, a palette (user-created data) is deleted with one click and no confirmation, although clearing history now has an alert and Undo only covers auto-history.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/Services/Eyedroppers.swift",
+   "start_line": 91,
+   "end_line": 91,
+   "message": "swap() skips the history entry when a custom palette tab is selected, so relaunch restores unswapped colors\n\n`swap()` swaps the live colors, then looks for `activeHistoryID` only in `palettes[activePaletteIndex]` (lines 87-93). `activePaletteIndex` is persisted and is not reset when the drawer closes. `recordHistory()` always writes to palette 0 and sets `activeHistoryID` to the new auto pair (lines 66-78). State: the user selects tab 1, picks a color (or closes the drawer), then presses X. The id is not in palette 1, so the `guard` returns and the auto-history entry keeps the old fg/bg. `init()` (lines 13-16) restores colors from `palettes.first.pairs.first`, so after relaunch the swap is lost with no sign of it. The old code always updated the history entry. Fix: look up `activeHistoryID` in every palette, or fall back to palette 0 when it is not in the selected one.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/Views/ColorPreview.swift",
+   "start_line": 109,
+   "end_line": 109,
+   "message": "Clicking the swap button now rotates the icon twice (360\u00b0 instead of 180\u00b0)\n\nThe button action is `onSwap(); angle -= 180` (line 58). `onSwap` sends `triggerSwap` (Pika/Views/ContentView.swift:45), and AppDelegate posts `.triggerSwap` (Pika/AppDelegate.swift:202-203). The new `.onReceive(.triggerSwap) { angle -= 180 }` at lines 109-111 also fires, and NotificationCenter publishers deliver synchronously. A mouse click therefore applies -360 in one transaction, which is a full spin that ends in the original orientation. Keyboard and menu swaps get 180 as intended. Fix: remove the `angle -= 180` from the button action and rely on the receiver.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/Services/Eyedroppers.swift",
+   "start_line": 239,
+   "end_line": 239,
+   "message": "undo/redo on a custom palette tab re-records history through applyEntry, wiping redo and duplicating the restored entry\n\nThe suspected sequence in the question (undo of a plain recordHistory push, A, B, C) is safe. The restored entry is the snapshot head, so recordHistory returns early at Eyedroppers.swift:67. Redo of that case is also fine, because the restored head has the same hex as the current colors. The same holds when undo only reverts a clearHistory or a swap. The code does break when the restored entry is not the head of autoHistory. The clearest case is undoing a delete, which restores a removed middle entry. With a custom palette selected, applyEntry (Eyedroppers.swift:239-241) calls recordHistory, and that runs pushUndo, which clears redoStack, then prepends a duplicate pair. Redo is lost and auto history is polluted. Palette 0 does not do this, so it is only a problem on custom tabs. In every custom-tab undo or redo, applyEntry sets activeHistoryID to an auto-history pair id that is not in the visible custom palette (Eyedroppers.swift:243). Navigation then restarts from the oldest or newest entry (Eyedroppers.swift:215-218, 227-230), and swap() does not update the custom palette. Fix: have undo and redo restore state without going through recordHistory, for example by setting the colors and activeHistoryID directly in applyRestoredSnapshot. Alternatively, switch to palette 0 before restoring.\n\nHow it breaks:\n1. Auto history is [C,B,A] and B is active. The user deletes B with palette 0 selected. deleteCurrentEntry goes to deleteCurrentHistoryEntry, which calls pushUndo with [C,B,A], removes B and leaves autoHistory = [C,A] (Eyedroppers.swift:156-157, 177-179). Delete is the case that breaks; undo of a plain recordHistory restores a head entry and is fine.\n2. The user switches to custom palette tab 1, so activePaletteIndex = 1. ColorHistoryDrawer.swift:168 only calls restoreAutoHistorySelection for index 0.\n3. The user presses Cmd-Z. AppDelegate.swift:208 calls eyedroppers.undo() with no guard on the active palette. undo() moves [C,A] onto redoStack and sets autoHistory = [C,B,A] (Eyedroppers.swift:108-114).\n4. applyRestoredSnapshot finds the first snapshot entry whose id is not in previous. That is B, which is not the head (Eyedroppers.swift:133-134). It calls applyHistoryEntry(B), which calls applyEntry(B).\n5. applyEntry sets the foreground and background to B's colors. Because activePaletteIndex != 0, it calls recordHistory() (Eyedroppers.swift:239-240).\n6. recordHistory compares B's hex pair with autoHistory.first, which is C, so there is no early return (Eyedroppers.swift:67). The history is non-empty, so pushUndo runs: it inserts [C,B,A] into undoStack and sets redoStack = [] (Eyedroppers.swift:36-42, 71). The redo entry just created is lost.\n7. recordHistory prepends a new pair B' with the same hex as B, giving autoHistory = [B',C,B,A] (Eyedroppers.swift:72-77). The history now has a duplicate and the undo state has an extra step.\n8. applyEntry then sets activeHistoryID = B.id, the auto-history pair's id (Eyedroppers.swift:243). The visible custom palette does not contain it, so hasActiveSelection is false (Eyedroppers.swift:207-210). swap() finds no matching pair in the custom palette and does not update it (Eyedroppers.swift:91-93).\n\nQuestion asked: When activePaletteIndex != 0, do undo() and redo() work correctly? They call applyRestoredSnapshot, which calls applyHistoryEntry, then applyEntry, which calls recordHistory(). That call can pushUndo(), which sets redoStack to [] and inserts a new entry into autoHistory. Does this wipe the redo stack and corrupt the just-restored auto history, so redo is impossible or undo does not step back? Also check whether activeHistoryID ends up pointing at a pair that is not in the visible custom palette.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/Views/ContentView.swift",
+   "start_line": 152,
+   "end_line": 152,
+   "message": "Export write failures are silently ignored\n\n`try? json.write(to:atomically:encoding:)` discards any error, so a failed write (for example a read-only location) looks the same as success. Surface the error, for example with an NSAlert.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/Views/ColorHistoryDrawer.swift",
+   "start_line": 310,
+   "end_line": 310,
+   "message": "Hard-coded, unlocalized \"Clear\"/\"Cancel\" alert buttons\n\nEvery other string in this PR goes through `PikaText` and Localizable.strings, but the alert buttons use the English literals \"Clear\" and \"Cancel\".",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/Views/NavigationMenu.swift",
+   "start_line": 45,
+   "end_line": 45,
+   "message": "Both branches of the ternary are identical\n\n`showCompliance ? \"checkmark.shield\" : \"checkmark.shield\"` always yields the same icon. Use a plain string, or an alternate symbol such as `shield` for the off state, so the icon shows the state beyond the accent color.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/Views/NavigationMenu.swift",
+   "start_line": 103,
+   "end_line": 103,
+   "message": "Bare \"c\" shortcut could fire while typing a palette name\n\nThe hidden buttons for `h`, `p` and now `c` use `.keyboardShortcut(_, modifiers: [])` (lines 95-103). This PR adds the app's first free-text field (`PaletteNameField`, Pika/Views/ColorHistoryDrawer.swift:62), and palette names commonly contain c, h and p. The new AppDelegate key monitor guards only the arrow/delete handling against `NSTextView` (Pika/AppDelegate.swift:98-102). Does a modifier-less SwiftUI shortcut fire while the field editor is first responder? If it does, typing \"c\" toggles the compliance footer, and \"h\" closes the drawer and the field. Please verify this at runtime.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/AppDelegate.swift",
+   "start_line": 95,
+   "end_line": 95,
+   "message": "Bare c shortcut may fire while typing in palette name field\n\nCould this be a problem? Bare c shortcut may fire while typing in palette name field It would matter when The text field is new and modifier-less shortcuts h/p/c exist. Typing c could toggle the compliance footer. The review could not verify: Runtime behavior of SwiftUI modifier-less keyboardShortcut with a focused TextField Can you confirm?",
+   "producer": "wachiman"
+  },
+  {
+   "file": "Pika/AppDelegate.swift",
+   "start_line": 136,
+   "end_line": 136,
+   "message": "migrateHistoryToPalettes overwrites the whole palettes array, so a stale colorHistory wipes saved custom palettes\n\nThe migration is not idempotent and not merge-aware. It is destructive only when colorHistory is non-empty at launch, and in this branch only an older build can make it so. Nothing else in the branch writes colorHistory. After the first migration it is cleared (AppDelegate.swift:137), and a repo-wide grep finds no other writer. So a normal upgrade is safe, and the loss needs a downgrade/upgrade cycle or a side-by-side older build. The fix is to replace or merge only palettes[0] (keep palettes[1...]), or to set a one-time `didMigrate` flag. Resetting activePaletteIndex when it is out of range would also help.\\n\\nThe other worries do not hold up:\\n- palettes[0] is never a named palette. It is the default (Defaults.swift:70-72) and is replaced only by the migration with name nil. savePalette appends. rename, delete, addCurrent and deleteChip all guard `index > 0` (Eyedroppers.swift:279, 286, 296, 310).\\n- Code cannot store an empty palettes array. Index 0 is never removed, and the default has one element. So autoHistory's setter does not drop writes in practice. It could only happen if the plist were hand-edited to []. Even then there is no loop: ContentView.onAppear runs once (ContentView.swift:75-79), and Eyedroppers.init falls back to random colours (Eyedroppers.swift:17-20).\\n- deletePalette resets activePaletteIndex only when it is >= count (Eyedroppers.swift:289). Deleting a palette below the active one shifts the selection to a different palette. That is a separate, minor issue.\n\nHow it breaks:\n1. On the new build the user saves palettes 'Brand' and 'Dark'. Eyedroppers.savePalette appends them to Defaults[.palettes] (Pika/Services/Eyedroppers.swift:270-274), giving [history, Brand, Dark].\n2. The user runs an older Pika build, for example after a downgrade or a TestFlight/beta switch. That build still uses the `colorHistory` key (Pika/Constants/Defaults.swift:69). The key was cleared by the earlier migration (Pika/AppDelegate.swift:137), so the old build records new picks and colorHistory becomes non-empty.\n3. The user relaunches the new build. applicationDidFinishLaunching calls migrateHistoryToPalettes unconditionally (Pika/AppDelegate.swift:58).\n4. The migration only checks `!existing.isEmpty` (Pika/AppDelegate.swift:133-134). It never looks at the current Defaults[.palettes], and nothing records that migration already ran.\n5. It then runs `Defaults[.palettes] = [history]` (Pika/AppDelegate.swift:136). This drops 'Brand' and 'Dark' and the previous auto-history. It does not reset activePaletteIndex, so an index of 1 or 2 now points past the end. activePairs falls back to autoHistory in that case (Pika/Services/Eyedroppers.swift:48), but the stored index stays stale.\n\nQuestion asked: Is migrateHistoryToPalettes safe for stored data? It runs on every launch and, whenever colorHistory is non-empty, replaces the whole Defaults[.palettes] array with a single history palette. Can that destroy existing custom palettes, for example if the user ran an older build that rewrote colorHistory, or if a downgrade and upgrade cycle happens? Can palettes[0] ever be a named palette, or the stored array ever be empty, so that the autoHistory setter at Eyedroppers.swift:27-32 silently drops writes and Eyedroppers.init and ContentView.onAppear then loop on an empty history? Also check whether stale undoStack and redoStack snapshots written by the old version for colorHistory remain valid.",
+   "producer": "wachiman"
+  }
+ ]
+}

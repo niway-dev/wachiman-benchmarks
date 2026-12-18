@@ -1,0 +1,39 @@
+{
+ "pr": {
+  "repo": "https://github.com/ardevd/jadx-collaboration",
+  "pr_number": 3,
+  "base": "a9627c7cd6695e2389a68033c3985a0809f2978e",
+  "head": "853179dcb73aed6afab52d11324ea3ff3eac8b8a"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": "src/main/kotlin/uk/oshawk/jadx/collaboration/Plugin.kt",
+   "start_line": 572,
+   "end_line": 572,
+   "message": "Renames/comments made while pull/push runs in the background are silently overwritten\n\npull()/push() now run on a plain thread (Plugin.kt:44-54), so the UI stays live during the pre-pull script (up to 5 tries, Plugin.kt:517-535, `process.waitFor()` at :510), remote read, the post-push script and the conflict dialog. The project snapshot is taken at the start (`projectToLocalRepository`, Plugin.kt:550 and the equivalent in push). If the user renames a class or adds a comment during that window, the project's codeData changes but the local repository doesn't have it. At the end `localRepositoryToProject` (Plugin.kt:573, :646) calls `setProjectRenames`/`setProjectComments` (Plugin.kt:129-143, :398, :406), which replace the whole list of project renames and comments with the repository's list. The user's edit is lost with no error, and it is never written to the repository. Before this change the EDT was blocked for the whole operation, so the window did not exist. Fix: re-run `projectToLocalRepository` on the EDT immediately before `localRepositoryToProject` (and handle the extra items), or block edits while syncing. Another option is to run only the blocking script and file work off the EDT and do the project read and write steps on the EDT in one uiRun.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "src/main/kotlin/uk/oshawk/jadx/collaboration/Plugin.kt",
+   "start_line": 44,
+   "end_line": 44,
+   "message": "Every menu click or shortcut starts a new unsynchronised thread, so pull and push can overlap\n\nEach Pull/Push menu action and each of the two key bindings does `kotlin.concurrent.thread { this.pull() }` (Plugin.kt:44-54) with no in-flight guard. While a script or the remote read is running the UI is responsive, so a second Ctrl+\\ or a Pull followed by a Push starts a concurrent run. Both runs read and write the same `<repo>.local` and `<repo>` files (Plugin.kt:69-121, :545, :567, :640) with `writer()` truncating the file. They also mutate the project concurrently on the EDT and may run the pre-pull or post-push script twice at once. The result can be a truncated or interleaved repository file, which the reader reports as 'corrupt. Requires manual fixing.' (Plugin.kt:89), or a stale local repository overwriting a newer one. Previously the work ran on the EDT, so a second invocation could not start until the first returned. Suggested fix: guard with an AtomicBoolean or a single-thread executor so a second request is rejected or queued while one is running. I could not read how JADX dispatches the key-binding action, so whether re-entry is possible without the thread is not checked, but with the thread it is.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "src/main/kotlin/uk/oshawk/jadx/collaboration/Plugin.kt",
+   "start_line": 550,
+   "end_line": 550,
+   "message": "Project codeData is read off the EDT\n\n`projectToLocalRepository` (Plugin.kt:195-218) reads `context.args.codeData.renames/comments` (Plugin.kt:123-138) on the new worker thread, while the user can edit these on the EDT. `JadxCodeData` is a plain object, so reading it from another thread without a lock can fail with ConcurrentModificationException or see a stale list. This is the same root cause as the lost-update finding. The fix is to take the project snapshot inside `uiRun` and wait for it, as `dialogConflictResolver` now does with `invokeAndWait`.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "src/test/kotlin/uk/oshawk/jadx/collaboration/PluginTest.kt",
+   "start_line": 128,
+   "end_line": 128,
+   "message": "Tests now call pull()/push() directly and no longer cover the registered actions\n\nThe helpers call `plugin.pull()` and `plugin.push()` (PluginTest.kt:128,133,138,144). The mock's captured `pull`/`push` Runnables (PluginTest.kt:32-47) are now unused. Nothing tests that the menu action or key binding runs the right method on a background thread. The mocked `uiRun` runs synchronously (PluginTest.kt:48), so the async `localRepositoryToProject` hand-off and the new locking or concurrency behaviour are also not covered. This is why the concurrency and lost-update problems above are invisible to the suite. Consider keeping at least one test that goes through the registered action and joins the thread.",
+   "producer": "wachiman"
+  }
+ ]
+}

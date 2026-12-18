@@ -1,0 +1,53 @@
+{
+ "pr": {
+  "repo": "https://github.com/wirechat/wirechat",
+  "pr_number": 183,
+  "base": "7f645146da1285f3817a9dfcb04be0a53ee50ecd",
+  "head": "6e3156e78da9b47cb4c6d596883b3ef0730b8cf8"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": "src/Livewire/Chat/Chat.php",
+   "start_line": 654,
+   "end_line": 654,
+   "message": "Appending a message while viewing a jumped window skips the unloaded gap for good\n\n`pushMessage()` now calls `syncCursorsFromFlat()` and `syncCanLoadFlags()` after appending (Chat.php:654-656). `syncCursorsFromFlat()` takes the newest cursor from the last loaded message (Chat.php:688-689), and `canLoadNewer` is recomputed from that same last message (Chat.php:716-724).\n\nThe jump flow can leave a window in the middle of the conversation with `canLoadNewer === true` (Chat.php:903-907). Take a 30-message chat after `jumpToMessage(12)`. The window is messages 2..22, and 23..30 are not loaded. Three things then call `pushMessage()` without reloading the latest window:\n- `appendNewMessage` from a broadcast (Chat.php:181)\n- `sendMessage` for a text body (Chat.php:506)\n- `sendMessage` for attachments (Chat.php:488)\n\nI found no `loadLatestWindow()` call on these paths. It is only called from `mount` and `loadMessages` (Chat.php:731, 1006).\n\nIf message 31 arrives or is sent, it is appended after message 22. The newest cursor becomes 31 and `canLoadNewer` becomes false, because nothing is newer than 31. Messages 23..30 can no longer be reached with `loadNewer`, and the UI shows 22 followed directly by 31. Re-opening the chat or jumping again is the only way to recover.\n\nFix: in `pushMessage`, if `canLoadNewer` is true before the append, reload with `loadLatestWindow()` instead of appending. Alternatively, keep `canLoadNewer` and the newer cursor unchanged when the window does not already end at the conversation tail.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "tests/Feature/ChatsTest.php",
+   "start_line": 801,
+   "end_line": 801,
+   "message": "Negative unread-dot assertions were replaced with a data-attribute check\n\nThe tests 'Doesnt show unread message Dot if message does not belong to Auth and is Read' (line 801) and 'Doesnt shows unread message Dot if message is READ and belongs to Participant of Different Model' (line 849) used to run `assertDontSeeHtml('dusk=\"unreadMessagesDot\"')`. They now only run `assertSeeHtml('data-show-unread-status=\"0\"')`. Nothing checks any more that the dot or count element is absent from the rendered list.\n\nThe attribute is written from the same `$showUnreadStatus` that gates the dot (list.blade.php:47, 96). Today the two agree. If the dot started rendering without that flag, for example through a new `x-show` path, these tests would still pass.\n\nThe new expectation does not match the test names. Please keep the original `assertDontSeeHtml` and add the attribute assertion next to it.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "tests/Feature/ChatsTest.php",
+   "start_line": 779,
+   "end_line": 779,
+   "message": "Test 'uses reactive preview classes ... when a chat is opened' no longer tests anything reactive\n\nThe test name still says the unread text de-emphasizes immediately when a chat is opened, via reactive classes. The message-body partial no longer uses Alpine `:class` bound to `showUnreadStatus`. It now uses server-rendered `@class` (message-body.blade.php:17-20, 28-31). The test's expectations were rewritten to match: the old `showUnreadStatus && !false` check is now `->not->toContain(...)`, plus the two server-rendered unread class strings.\n\nThe test now only checks that a static unread-styled preview is rendered, so its name misdescribes it. The old behavior was an immediate client-side change on `chat-opened`. The new behavior only changes after a Livewire re-render. In the widget that re-render comes from the new `refresh` dispatch in `finalizeConversationState` (Chat.php:1083-1085). In the widget, the preview text can stay bold for one round trip while the dot is hidden immediately by `x-show`.\n\nPlease rename the test and decide whether the one-round-trip delay is intended.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "src/WirechatServiceProvider.php",
+   "start_line": 241,
+   "end_line": 241,
+   "message": "`refresh-chats` is only wired inside the web-push script and resets list pagination\n\nThe dispatch sits inside the `NotifyParticipant` listener. That listener is only emitted when `$hasWebPushNotifications && auth()->check()` (WirechatServiceProvider.php:205). Panels without web push never refresh the unread dot or count live. The new tests only dispatch `refresh-chats` by hand.\n\nWhere it does fire, the listener `Chats::refreshChats` calls `hardRefresh()`, which empties `conversationIds` and the cursors (Chats.php:244-257). A user who scrolled and loaded several pages of conversations drops back to the first 10 on every incoming notification. This happens even when the notification is for the conversation they are reading, because the dispatch happens before the `redirect_url` check at line 244.\n\nA lighter `$refresh` (keeping the ids), or a dispatch that does not depend on web push, would avoid both problems.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "src/Livewire/Chat/Chat.php",
+   "start_line": 63,
+   "end_line": 63,
+   "message": "`chunk` is a public unlocked property that controls every page size\n\n`public int $chunk = 10` is not `#[Locked]`. Livewire lets a client set public properties in an update payload. It feeds `take($this->chunk)` in `loadLatestWindow`, `jumpToMessage`, `loadOlder` and `loadNewer` (Chat.php:735, 883, 898, 929, 966). A client can send `chunk=1000000` and load the entire conversation, with eager loads, in one request. A zero or negative value gives odd windows.\n\nThe old `paginate_var` was equally unlocked, so this is not a new exposure. It is now spread across four more queries. The cursor properties (`olderCreatedAt`, `olderId`, `newerCreatedAt`, `newerId`) are also unlocked, but they only narrow queries already scoped to `$this->conversation->messages()`. Consider `#[Locked]` on `chunk`.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "src/Livewire/Chat/Chat.php",
+   "start_line": 110,
+   "end_line": 110,
+   "message": "`open-attachment` listener has no dispatcher in this repo; `paginate_var` and `totalMessageCount` are now dead\n\nThe listener `'open-attachment' => 'jumpToMessage'` (Chat.php:110) is registered, but a grep of src, resources and workbench finds nothing that dispatches `open-attachment`. The payload would also have to carry a `messageId` argument matching `jumpToMessage(int $messageId)`.\n\n`$paginate_var` (Chat.php:65) is no longer read anywhere. `$totalMessageCount` is still assigned (Chat.php:1031) but not read, and it goes stale after the first message. If these are kept for compatibility with wirechat-pro or user subclasses, say so in a comment. Otherwise remove them.",
+   "producer": "wachiman"
+  }
+ ]
+}
