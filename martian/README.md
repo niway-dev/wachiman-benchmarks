@@ -56,9 +56,13 @@ then writes `runs/<label>/` and prints the row for [history.md](history.md). Abo
 First used end to end for arm 1 on 2026-11-07: 50 of 50 reviews on the first attempt, no judge errors, about 3 h 10 min with Haiku.
 
 **Bootstrap the cache** (`~/.cache/wachiman-martian`, once per machine): clone Martian's benchmark
-into `martian-upstream/`, create `venv/` with `openai tqdm aiohttp requests`, then
-`scripts/fetch.sh` and `scripts/flatten.sh` per repository into `repos/` (lists in
-[reference/shas/](reference/shas/)).
+into `martian-upstream/` (pinned at `ad16713`, see the 2026-12-18 run), create `venv/` with `openai tqdm aiohttp requests`, then
+`scripts/bootstrap-repos.sh`, which fetches every row of [worklist.tsv](worklist.tsv) into `repos/` and rebuilds the
+flattened commits. (`scripts/fetch.sh` and `scripts/flatten.sh` are how the worklist was first built.)
+
+**On Linux** the script uses `/dev/shm` for snapshots; wrap it in `systemd-inhibit --what=idle:sleep` instead of
+`caffeinate`. Where `personal` is registered as an external Wachiman profile, pass `REVIEW_PROFILE=personal`.
+`JUDGE=0` stops before the judge, to price a few calls first.
 
 ## What a run costs
 

@@ -1,5 +1,5 @@
 #!/bin/zsh
-# One Wachiman run on Martian's 50 PRs, gentle on a single laptop. See ../README.md#weekly-run.
+# One Wachiman run on Martian's 50 PRs, gentle on a single machine (macOS or Linux). See ../README.md#weekly-run.
 #
 # usage: run-weekly.sh <label> [model] [effort]
 #   label   e.g. 2026-11-14-v1.10.0-opus-5-5 (becomes martian/runs/<label>/)
@@ -13,7 +13,11 @@
 #   WACHIMAN_DIR   a Wachiman checkout to run instead of the installed one (pins a version:
 #                  `git archive v1.9.0 | tar -x -C /tmp/wachiman-1.9.0`; the wrapper honours it)
 #   JUDGE_PORT     local port for the judge shim (default 8797); the run stops if another program holds it
+#   REVIEW_PROFILE `wachiman local --profile` value (default isolated:personal); a machine where "personal"
+#                  is registered as an external profile refuses isolated:personal, so pass personal
 #   RAM_GB         RAM disk size for snapshots (default 6; two Discourse snapshots need about 4)
+#   JUDGE          0 stops after the reviews and the bench copy, before any judge call (to price a few
+#                  calls first); run again with the same label to judge: finished reviews are kept
 # Needs: the installed `wachiman`, ~/.wachiman/claude-personal signed in, ANTHROPIC_API_KEY unset.
 set -u
 LABEL=$1; MODEL=${2:-claude-opus-5-5}; EFFORT=${3:-high}
@@ -29,13 +33,18 @@ log() { echo "$(date +%H:%M:%S) $*" | tee -a $RUN/run.log; }
 [ -d $W/repos ] && [ -d $W/martian-upstream ] && [ -x $W/venv/bin/python ] || { echo "cache missing: see README bootstrap"; exit 2; }
 lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1 && { echo "port $PORT is taken: set JUDGE_PORT"; exit 2; }   # checked again before judging
 mkdir -p $RUN/reviews $RUN/wt
-log "run $LABEL: wachiman $(wachiman --version), model $MODEL, effort $EFFORT, queues $QUEUES ${EXTRA_ENV:+extra: $EXTRA_ENV} ${WACHIMAN_ARGS:+args: $WACHIMAN_ARGS}"
+log "run $LABEL: wachiman $(wachiman --version), model $MODEL, effort $EFFORT, queues $QUEUES, profile ${REVIEW_PROFILE:-isolated:personal} ${EXTRA_ENV:+extra: $EXTRA_ENV} ${WACHIMAN_ARGS:+args: $WACHIMAN_ARGS}"
 
-# 1. RAM disk for wachiman's snapshots (the laptop disk is too slow: see the 2026-11-07 report)
-RAM=/Volumes/martianram
-if [ ! -d $RAM ]; then
-  D=$(hdiutil attach -nomount ram://$(( ${RAM_GB:-6} * 2097152 )) | awk '{print $1}')
-  diskutil erasevolume APFS martianram $D >/dev/null
+# 1. RAM disk for wachiman's snapshots (the laptop disk is too slow: see the 2026-11-07 report).
+# Linux: /dev/shm is already a RAM-backed tmpfs, so a directory there is the RAM disk.
+if [ "$(uname)" = Darwin ]; then
+  RAM=/Volumes/martianram
+  if [ ! -d $RAM ]; then
+    D=$(hdiutil attach -nomount ram://$(( ${RAM_GB:-6} * 2097152 )) | awk '{print $1}')
+    diskutil erasevolume APFS martianram $D >/dev/null
+  fi
+else
+  RAM=/dev/shm/martianram
 fi
 mkdir -p $RAM/tmp
 
@@ -49,9 +58,10 @@ review_queue() {
       git -C $W/repos/$repo worktree prune
       [ -d $wt ] || git -C $W/repos/$repo worktree add -q $wt pr-$n
       s=$(date +%s)
+      # v1.x reads AGENT_REVIEW_*, v2.0.0 on reads WACHIMAN_*: set both so either version gets the same run
       env -u ANTHROPIC_API_KEY TMPDIR=$RAM/tmp AGENT_REVIEW_MODEL=$MODEL AGENT_REVIEW_EFFORT=$EFFORT \
-        AGENT_REVIEW_BUDGET_USD=10 ${=EXTRA_ENV} \
-        wachiman local --repo-dir $wt --base $base --format json --profile isolated:personal \
+        AGENT_REVIEW_BUDGET_USD=10 WACHIMAN_MODEL=$MODEL WACHIMAN_EFFORT=$EFFORT WACHIMAN_BUDGET_USD=10 ${=EXTRA_ENV} \
+        wachiman local --repo-dir $wt --base $base --format json --profile ${REVIEW_PROFILE:-isolated:personal} \
         --max-depth 1000 ${=WACHIMAN_ARGS} --output $out/$n.json 2> $out/$n.stderr
       log "review $repo $n attempt $attempt exit $? $(( $(date +%s) - s ))s"
     done
@@ -71,6 +81,8 @@ for repo in $(cut -f1 $RUN/worklist.tsv | sort -u); do
   awk -F'\t' -v r=$repo '$1==r {print $2"\t"$3"\t"$4"\t"$5"\t1\t"$6}' $RUN/worklist.tsv > $RUN/$repo.shas
   python3 -I $HERE/scripts/to_martian.py $RUN/bench $JD $RUN/$repo.shas $RUN/reviews/$repo | tee -a $RUN/run.log
 done
+
+[ "${JUDGE:-1}" = 0 ] && { log "JUDGE=0: stopping before the judge"; exit 0; }
 
 # 4. Dedup and judge through the shim, JUDGE_BATCH calls in flight; step3 twice so failed calls retry
 # Another program on the port would answer the judge's calls (a 404 on every one), so refuse it

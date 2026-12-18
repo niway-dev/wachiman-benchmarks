@@ -1,0 +1,567 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-103633-flat` of grafana-103633-flat against 5634ca44f799a82161f0401dadc286452f3bdbf8 (merge-base 5634ca4)",
+    "repository": {
+      "name": "grafana-103633-flat"
+    },
+    "base": {
+      "sha": "5634ca44f799a82161f0401dadc286452f3bdbf8",
+      "ref": "5634ca44f799a82161f0401dadc286452f3bdbf8"
+    },
+    "head": {
+      "sha": "3d682136d2045942f0c2296044da8a21cada52c7",
+      "ref": "pr-103633-flat"
+    },
+    "title": "pr-103633-flat",
+    "description": "AuthZService: improve authz caching",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "pkg/services/authz/rbac.go",
+      "pkg/services/authz/rbac/cache.go",
+      "pkg/services/authz/rbac/service.go",
+      "pkg/services/authz/rbac/service_test.go"
+    ],
+    "reviewed": [
+      "pkg/services/authz/rbac.go",
+      "pkg/services/authz/rbac/service.go",
+      "pkg/services/authz/rbac/cache.go",
+      "pkg/services/authz/rbac/service_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "pkg/services/authz/rbac/cache.go",
+      "line": 31,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Denial cache key joins name and parent with \"_\", so distinct (name, folder) pairs can share one key and inherit a wrong deny",
+      "body": "Your three suspected sequences do not break. The key-delimiter collision above is a separate, real defect.\n\n**Cross identity types: not a wrong deny.**\n- The denial key omits IdentityType (cache.go:31). Two different principals would need the same raw UID string within one namespace.\n- 'user:abc' and 'service-account:abc' are both rows in Grafana's user table, whose UIDs are unique, so that collision does not occur in practice.\n- Anonymous and render subjects are fixed ids such as '0', not user UIDs. Even if they did collide, the denial for an anonymous subject is a genuine denial for that same string.\n- The denial key (ns.perm_<uid>_<action>_<name>_<parent>) cannot equal a userPermCacheKey or anonymousPermCacheKey entry for any real action. If it did, the bool unmarshal of a map would fail and Get would return a miss.\n\n**Numeric id versus UID: no wrong deny.**\n- The denial key uses the raw subject string (service.go:116, cache.go:31). 'user:5' and 'user:<uid>' get different keys.\n- Both forms resolve to the same principal through GetUserIdentifiers, so each key caches the same denial. The cost is a duplicate lookup, not a wrong answer.\n- The numeric-string-as-ID ambiguity already exists in GetUserIdentifiers and is not new.\n\n**Stale deny after a grant or folder move: not a regression.**\n- The denial entry uses shortCacheTTL, which is 30s (service.go:32). Permissions and folder trees use the same TTL.\n- Before this change a deny was recomputed from the cached permission map (permCache, also 30s). A grant was therefore already invisible until that entry expired.\n- The only effect now is that the stale window starts at the denial instead of at the last permission read. The worst case stays about 30s.\n- Nothing in the repo invalidates the denial entry, but nothing invalidated permCache before either.\n\n**Real defect: delimiter ambiguity in the key.**\n- `userPermDenialCacheKey` concatenates name and parent with '_', and Grafana UIDs may contain '_'. Different (name, parent) pairs can therefore produce the same key.\n- Examples: name 'a_b' with parent 'c', against name 'a' with parent 'b_c'. The same happens for name 'a_' with an empty parent, against name 'a' with parent '_'.\n- The wrong deny is fail-closed and bounded to 30s, so I rate it \"fix\", not \"blocker\". It needs underscore-bearing UIDs and a denied/allowed pair for the same user and action.\n- Use an unambiguous encoding, such as a separator that cannot appear in UIDs, or length-prefixed fields.\n\nI did not read `service_test.go`. `TestService_CacheCheck` at line 979 builds its key with the same helper, so it would not catch this collision.\n\nHow it breaks:\n1. User U is denied dashboards:read on name='a_b' in folder='c'. Check stores true under 'ns.perm_U_dashboards:read_a_b_c' (service.go:153-155, cache.go:31).\n2. Within 30s (shortCacheTTL, service.go:32) U asks for dashboard name='a' in folder='b_c', which U is allowed to read. The key is built from the same string 'ns.perm_U_dashboards:read_a_b_c' (service.go:116, cache.go:31).\n3. The denial lookup hits and Check returns Allowed:false at service.go:117-121. This runs before getCachedIdentityPermissions (service.go:123) and before the DB read, so the allow is never evaluated.\n4. The same collision happens for name='a_' with parent='' against name='a' with parent='_'. Both give '..._a__'.\n\nQuestion asked: Can a cached denial wrongly deny a different principal or outlive a change that should allow the request? The denial key omits IdentityType and uses the raw subject UID, which may be a numeric id or a UID, while the permission cache uses the resolved UserIdentifiers.UID. The entry is checked before any fresh permission read and is never invalidated. Do the same raw UID across identity types (user, service-account, anonymous, render) or across the id/UID forms, or a permission grant or folder move within shortCacheTTL, produce a wrong deny or a stale deny?",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        },
+        {
+          "call": "squad:specialist",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The denial cache and its key function are added by this diff.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "pkg/services/authz/rbac/cache.go",
+          "line": 30
+        }
+      ],
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "The denial key joins name and parent with '_' and has no escaping. Names ('a_b','c') and ('a','b_c') therefore give the same key. A cached denial is checked first and returns Allowed:false before any permission read, so the other pair is wrongly denied for up to the 30s TTL.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/cache.go",
+            "line": 31
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/service.go",
+            "line": 116
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/service.go",
+            "line": 117
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/service.go",
+            "line": 154
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/authz/rbac/service_test.go",
+      "line": 337,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Dead `cacheHit` branches left in TestService_getUserPermissions",
+      "body": "The only `cacheHit: true` case was removed (service_test.go:341-349), so `cacheHit` is now always false. The `if tc.cacheHit` branches at lines 367-369 and 388-391, and the field itself at line 337, are dead code. They suggest `getUserPermissions` still reads the cache, but that read moved to `getCachedIdentityPermissions`. Remove the field and branches.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "status": "unverified",
+        "reason": "",
+        "checked": []
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "In-process authz client switches from a 30s local cache to NoopCache, so every in-process Check/List reaches the RBAC server",
+      "location": "pkg/services/authz/rbac.go:101-105",
+      "status": "open",
+      "evidence": [
+        "pkg/services/authz/rbac.go:101-105",
+        "pkg/services/authz/rbac.go:239-251",
+        "pkg/services/authz/rbac.go:160-166"
+      ],
+      "equivalent_path": "newRemoteRBACClient still uses cache.NewLocalCache with 30s expiry (pkg/services/authz/rbac.go:160-166)",
+      "before_after": "Before: client-side cache of Check/List results in front of the in-process server. After: no client cache; the server relies on permCache and permDenialCache.",
+      "visible_effect": "Revoked or granted permissions take effect for in-process callers as soon as the server caches refresh. Server load per request rises.",
+      "failure_mode": "NoopCache.Get returns cache.ErrNotFound (rbac.go:241-243), the miss sentinel the cacheWrap code also uses. I did not read the authlib client to confirm it treats this as a plain miss.",
+      "open_question": "Does the authlib client treat cache.ErrNotFound from Get as a plain miss and ignore Set errors?",
+      "candidates": [
+        "vendor or go module path of github.com/grafana/authlib client.go"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Check short-circuits to deny on a cached denial entry before reading permissions",
+      "location": "pkg/services/authz/rbac/service.go:116-121",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/authz/rbac/service.go:116-121",
+        "pkg/services/authz/rbac/service.go:153-155",
+        "pkg/services/authz/rbac/service.go:32"
+      ],
+      "equivalent_path": "Cached allow path at service.go:123-136, which falls through to the DB when cached permissions do not allow",
+      "before_after": "Before: a cached permission map was used directly and a cached miss meant deny. After: a cached permission miss falls back to the DB, but a cached denial returns false for 30s with no DB check.",
+      "visible_effect": "A user granted access after a denial can still be denied for up to 30s on that exact (action, name, folder) tuple.",
+      "failure_mode": "The denial is never invalidated when permissions change and expires only after shortCacheTTL (30s, service.go:32).",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The Check/List caching changes work as intended, with two defects. The denial-cache key concatenates name and parent folder with `_`, so two different resources can share a key and one can get a stale deny for 30s. TestService_getUserPermissions also keeps dead `cacheHit` branches after its cache-hit case was removed. I did not read the authlib client, so I could not confirm it treats NoopCache's `cache.ErrNotFound` as a plain miss.",
+  "riskMap": {
+    "level": "low",
+    "floor": false,
+    "facts": [],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "pkg/services/authz/rbac/service.go",
+        "line": 116,
+        "why": "A cached denial skips the DB and is not invalidated when permissions change. A user granted access can be denied for up to 30s on that (action, name, folder) tuple. The speed-up on repeated denials is traded against delayed visibility of new grants."
+      }
+    ],
+    "pathReasons": [],
+    "readFirst": [
+      "pkg/services/authz/rbac/service.go",
+      "pkg/services/authz/rbac.go",
+      "pkg/services/authz/rbac/cache.go",
+      "pkg/services/authz/rbac/service_test.go"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 4,
+      "lines": 273,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 14,
+      "costUsd": 0.31779789999999997
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "5634ca44f799a82161f0401dadc286452f3bdbf8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.6962181999999999,
+    "usage": {
+      "input": 48,
+      "output": 30069,
+      "cacheRead": 564497,
+      "cacheWrite": 135593
+    },
+    "calls": 5,
+    "callsWithOutput": 1,
+    "turns": 39,
+    "durationMs": 194460,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.045757299999999994,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "pkg/services/authz/rbac/cache.go",
+        "line": 31,
+        "title": "Denial cache key joins name and parent with \"_\", so distinct (name, folder) pairs can share one key and inherit a wrong deny",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The denial cache and its key function are added by this diff.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/cache.go",
+            "line": 30
+          }
+        ],
+        "reason": "The denial key joins name and parent with '_' and has no escaping. Names ('a_b','c') and ('a','b_c') therefore give the same key. A cached denial is checked first and returns Allowed:false before any permission read, so the other pair is wrongly denied for up to the 30s TTL.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/cache.go",
+            "line": 31
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/service.go",
+            "line": 116
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/service.go",
+            "line": 117
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/authz/rbac/service.go",
+            "line": 154
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 16,
+    "coveredHunks": 16,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "In-process client uses NoopCache instead of a local cache",
+            "disposition": "unproven",
+            "evidence": [
+              "pkg/services/authz/rbac.go:101-105",
+              "pkg/services/authz/rbac.go:241-243"
+            ],
+            "why": "Removing client-side caching is the intended design, but the authlib client's handling of ErrNotFound from Get was not read.",
+            "if_true_severity": "consider",
+            "missing_evidence": "authlib client cache usage code"
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "The newRBACClient refactor in newRemoteRBACClient keeps the same options and returns client, nil",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac.go:160-169"
+            ],
+            "why": "Lines 160-166 pass the same LocalCache and tracer options the removed helper used, and the function still returns a nil error.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "NoopCache implements Get/Set/Delete",
+            "disposition": "trivial",
+            "evidence": [
+              "pkg/services/authz/rbac.go:239-251"
+            ],
+            "why": "Plain no-op implementation of the cache interface; Get returns ErrNotFound, which is the correct miss sentinel.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "A permDenialCache field is added to Service",
+            "disposition": "trivial",
+            "evidence": [
+              "pkg/services/authz/rbac/service.go:56-61"
+            ],
+            "why": "A field addition, initialised in NewService and setupService.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "permDenialCache is initialised with shortCacheTTL",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service.go:85"
+            ],
+            "why": "The cacheWrap is built the same way as the other caches, so there is no nil dereference in Check.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "The denial key is ambiguous and can collide for different name/parent pairs, giving a false deny for 30s",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/services/authz/rbac/cache.go:31",
+              "pkg/services/authz/rbac/service.go:116-121"
+            ],
+            "why": "The key is a plain underscore join of name and parent, so (a, b_c) and (a_b, c) share a key.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "A cached allow path falling through to the DB on not-allowed is correct",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service.go:131-139"
+            ],
+            "why": "A not-allowed result does not return early; it continues to getIdentityPermissions, which reads the DB.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "Denials are cached only when checkPermission succeeded and returned not allowed",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service.go:146-155"
+            ],
+            "why": "Errors return at line 150 before the Set, so error results are never cached as denials.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "List uses the cache and falls back to the DB on any cache error",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service.go:180-192"
+            ],
+            "why": "The error branch calls getIdentityPermissions and returns on its error with the same metrics as before.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "getCachedIdentityPermissions returns ErrNotFound on a miss, and the error from GetUserIdentifiers on failure",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service.go:342-368"
+            ],
+            "why": "Every miss returns cache.ErrNotFound, and callers treat any error as a signal to fall back to the DB path.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "Removing the cache read from getUserPermissions still populates permCache on the DB path",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service.go:406"
+            ],
+            "why": "permCache.Set is still called inside the singleflight function after the store read.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "Removing the cache read from getAnonymousPermissions is safe, since the caller now checks the cache",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service.go:430",
+              "pkg/services/authz/rbac/service.go:349-352"
+            ],
+            "why": "The cache is read in getCachedIdentityPermissions and written at line 430 after the DB fetch.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H12",
+        "claims": [
+          {
+            "claim": "The denial key format collides",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/services/authz/rbac/cache.go:31"
+            ],
+            "why": "Concatenation with \"_\" is ambiguous when name or parent contain \"_\".",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H13",
+        "claims": [
+          {
+            "claim": "The cacheHit case was removed, leaving dead cacheHit branches",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/services/authz/rbac/service_test.go:337",
+              "pkg/services/authz/rbac/service_test.go:367-391"
+            ],
+            "why": "The cacheHit field and its branches are now unreachable.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H14",
+        "claims": [
+          {
+            "claim": "The deny-entry test sets perm map dash1:false with a comment saying allow; its value is false, but the DB fake has no basicRole so a regression would still fail the test",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service_test.go:979-994",
+              "pkg/services/authz/rbac/service_test.go:1328"
+            ],
+            "why": "Without the denial short-circuit the call reaches fakeStore with a nil basicRole, which errors or panics, so require.NoError fails.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H15",
+        "claims": [
+          {
+            "claim": "The List cache test is adequate",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/services/authz/rbac/service_test.go:1300-1322"
+            ],
+            "why": "It pre-fills idCache and permCache and uses a fake store with no permissions, so a pass shows the cached path was used.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H16",
+        "claims": [
+          {
+            "claim": "setupService initialises permDenialCache",
+            "disposition": "trivial",
+            "evidence": [
+              "pkg/services/authz/rbac/service_test.go:1336"
+            ],
+            "why": "A field addition to the test fixture.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "exhaustive",
+    "reason": "3 danger signals",
+    "signals": [
+      "authorization boundary: pkg/services/authz/rbac.go is on a authorization path",
+      "authorization boundary: pkg/services/authz/rbac/cache.go is on a authorization path",
+      "authorization boundary: pkg/services/authz/rbac/service.go is on a authorization path",
+      "open contract: In-process authz client switches from a 30s local cache to NoopCache, so every in-process Check/List reaches the RBAC server (pkg/services/authz/rbac.go:101-105)"
+    ],
+    "maxSpecialists": 3,
+    "escalated": true,
+    "specialists": 2,
+    "breaks": 1,
+    "safe": 0,
+    "cannotTell": 1,
+    "playbooks": [
+      "outside",
+      "twice"
+    ],
+    "costUsd": 0.332663,
+    "status": "1 breaks, 0 safe, 1 cannot tell"
+  }
+}
