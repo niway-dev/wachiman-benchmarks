@@ -43,6 +43,39 @@ Costs are API-list-price estimates from the CLI, not a bill. Recall is below all
 Sonnet high runs, by 7.5 to 11 points; precision is above all four. F2 Core is inside the v1.9.0
 spread (55.9 to 60.4) but at its low end, 3.2 points under v1.22.0.
 
+## By severity
+
+Goldens found per severity, from `data/evaluations/wachiman.json` of each run. Martian counts a
+posted finding whatever severity Wachiman gave it; the severity here is the golden's.
+
+| Golden severity | Goldens | Found, v1.22.0 | Found, v2.0.0-beta.4 | Change |
+| --- | --- | --- | --- | --- |
+| Critical | 12 | 9 | 9 | 0 |
+| High | 54 | 45 | 45 | 0 |
+| Medium | 61 | 43 | 33 | -10 |
+| Low | 46 | 24 | 17 | -7 |
+| All | 173 | 121 | 104 | -17 |
+
+All of the recall loss is in Medium and Low goldens. Critical and High are level, and in the same
+run v2 posted 50 fewer false positives (146 against 196). F2 Core weighs recall four times as much
+as precision, so it falls; F1, which weighs them equally, is level (49.2 against 49.4).
+
+The two runs did not find the same High and Critical goldens. Each missed 12; 8 are missed by both
+(among them a Critical unescaped `request.referer` written into JavaScript, discourse-graphite PR
+4, and a Critical recursive call, keycloak PR 32918). Each version found 4 that the other missed.
+Of the 4 that v2 missed and v1.22.0 found:
+
+- `calcom/cal.com` PR 14943: the review posted the stale `retryCount + 1` read as a `consider`
+  cleanup, and the verifier refuted it ("the only real double-run risk is overlapping cron runs,
+  which is speculative") and dropped it. That is the golden.
+- `grafana/grafana` PR 76186: risk escalation rated the change low ("This is a refactor"), it ran
+  the `light` tier and posted no finding. The run missed both High goldens on that pull request.
+- `grafana/grafana` PR 97529: the review found a different race on the same index cache, not the
+  concurrent `BuildIndex` the golden names; the judge did not match it.
+- `discourse-graphite` PR 10: eleven findings, none on the SQL query the golden names.
+
+Four cases are a signal, not a measurement.
+
 ## Where recall fell
 
 Goldens found (true positives) and false positives per repository group, v1.22.0 against
