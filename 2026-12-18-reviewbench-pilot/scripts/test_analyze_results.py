@@ -333,3 +333,43 @@ class FrozenPilot(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoundedReads(Case):
+    def test_a_crlf_golden_file_still_reconciles(self):
+        path = self.golden / f"{PR_KEY}.json"
+        crlf = json.dumps(golden_doc(G), indent=1).replace("\n", "\r\n").encode()
+        path.write_bytes(crlf)
+        self.results["eval_config"]["golden_hash"] = A.expected_golden_hash({PR_KEY: crlf.decode()})
+        self.assertEqual(self.analyze().errors, [])
+
+    def test_a_golden_file_over_the_cap_is_refused_before_it_is_parsed(self):
+        orig = A.MAX_GOLDEN_BYTES
+        A.MAX_GOLDEN_BYTES = 10
+        self.addCleanup(setattr, A, "MAX_GOLDEN_BYTES", orig)
+        with self.assertRaises(A.InputError) as cm:
+            self.analyze()
+        self.assertIn("larger than 10 bytes", str(cm.exception))
+
+    def test_a_golden_file_that_is_not_utf8_is_refused(self):
+        (self.golden / f"{PR_KEY}.json").write_bytes(b"\xff\xfe{}")
+        with self.assertRaises(A.InputError):
+            self.analyze()
+
+    def test_read_json_over_the_cap_is_refused(self):
+        p = self.dir / "big.json"
+        p.write_text("[" + "1," * 50 + "1]")
+        with self.assertRaises(A.InputError):
+            A.read_json(p, "results", limit=20)
+
+
+class Linear(unittest.TestCase):
+    def test_thousands_of_distinct_categories_rebuild_quickly(self):
+        import time
+        n = 5000
+        golden = [rec(f"f{i}.py", "high", f"cat{i}") for i in range(n)]
+        t0 = time.monotonic()
+        out = A.rebuild_all(golden, set(range(0, n, 2)), {i: i for i in range(0, n, 2)}, {})
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual(out["overall"]["golden_covered_count"], n // 2)
+        self.assertEqual(len(out["by_category"]), n)

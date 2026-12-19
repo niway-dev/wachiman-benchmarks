@@ -125,7 +125,29 @@ def judge_section(a):
             "provider": a.provider, "model": a.model, "concurrency": a.concurrency}
 
 
+# What makes two recordings of a section "the same run". Timestamps, queue counts, concurrency and the
+# dirty flag are not identity: a resume may legitimately change them.
+IDENTITY = {
+    "review": (("wachiman", "version"), ("wachiman", "git_sha"), ("reviewbench", "git_sha"), ("test_json_sha256",),
+               ("model",), ("effort",), ("budget_usd",), ("profile",)),
+    "judge": (("reviewbench", "git_sha"), ("golden_dir", "sha256"), ("findings_dir", "sha256"), ("converter_sha256",),
+              ("judge_models_sha256",), ("provider",), ("model",), ("test_json_sha256",), ("manifest_sha256",)),
+}
+
+
+def identity(name, section):
+    out = {}
+    for path in IDENTITY[name]:
+        v = section
+        for k in path:
+            v = v.get(k) if isinstance(v, dict) else None
+        out[".".join(path)] = v
+    return out
+
+
 def merge_into(out, name, section):
+    """Record `section` under `name`. A section already recorded for the same run is kept as it was (a resume
+    must not rewrite where the run started); one recorded for a different run is never replaced."""
     out = Path(out)
     doc = {}
     if out.exists():
@@ -135,6 +157,14 @@ def merge_into(out, name, section):
             raise Unresolved(f"{out} is not valid JSON: {e}") from e
         if not isinstance(doc, dict):
             raise Unresolved(f"{out} is not a JSON object")
+    old = doc.get(name)
+    if isinstance(old, dict):
+        was, now_ = identity(name, old), identity(name, section)
+        if was == now_:
+            return
+        diff = ", ".join(sorted(k for k in was if was[k] != now_[k]))
+        raise Unresolved(f"{out} already records a different `{name}` run ({diff} differ); "
+                         f"use a new run directory or remove the `{name}` section on purpose")
     doc["schema"] = SCHEMA
     doc[name] = section
     out.parent.mkdir(parents=True, exist_ok=True)

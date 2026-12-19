@@ -33,7 +33,8 @@ import re
 import sys
 from pathlib import Path
 
-MAX_FILE_BYTES = 256 * 1024 * 1024
+MAX_FILE_BYTES = 256 * 1024 * 1024  # results, details, corpus, findings, annotations
+MAX_GOLDEN_BYTES = 16 * 1024 * 1024  # one golden/<pr_key>.json
 MAX_ERRORS_SHOWN = 100
 PR_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
 INT_FIELDS = (
@@ -51,14 +52,27 @@ class InputError(Exception):
     """The input cannot be read or is not a shape this script supports (exit 2)."""
 
 
-def read_json(path, what):
+def read_text_bounded(path, what, limit):
+    """Read at most `limit` bytes and decode them as UTF-8 without touching newlines (the golden hash is
+    taken over the text as ReviewBench reads it, so CRLF must survive). Never allocates more than limit + 1."""
     path = Path(path)
     try:
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise InputError(f"{what}: {path} is larger than {MAX_FILE_BYTES} bytes")
-        return json.loads(path.read_text(encoding="utf-8"))
+        with open(path, "rb") as f:
+            data = f.read(limit + 1)
     except OSError as e:
         raise InputError(f"{what}: cannot read {path}: {e.strerror}") from e
+    if len(data) > limit:
+        raise InputError(f"{what}: {path} is larger than {limit} bytes")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise InputError(f"{what}: {path} is not valid UTF-8: {e.reason}") from e
+
+
+def read_json(path, what, limit=MAX_FILE_BYTES):
+    text = read_text_bounded(path, what, limit)
+    try:
+        return json.loads(text)
     except ValueError as e:
         raise InputError(f"{what}: {path} is not valid JSON: {e}") from e
 
@@ -77,28 +91,38 @@ def empty_counts():
     return {f: 0 for f in INT_FIELDS}
 
 
-def rebuild_counts(golden, covered, matched, novel, golden_pred, novel_pred):
-    """The integer fields of one ReviewBench MetricSet for one stratum, from first principles.
+def rebuild_all(golden, covered, matched, novel):
+    """Every integer field of the ReviewBench MetricSets of one PR, in one pass over the golden records,
+    the matches and the novel findings: {"overall": counts, "by_severity": {name: counts}, "by_category": ...}.
 
     golden: list of golden records. covered: set of golden indices. matched: {candidate: golden index}.
-    novel: {candidate: (tp_fp, severity, category)}. The predicates pick the stratum.
+    novel: {candidate: (tp_fp, severity, category)}. A stratum exists when a golden record or an unmatched
+    candidate has that value, as in the scorer; a matched candidate belongs to its golden record's strata.
     """
-    tp = {i for i, g in enumerate(golden) if golden_pred(g) and g["tp_fp"] == "tp"}
-    m = {c: gi for c, gi in matched.items() if golden_pred(golden[gi])}
-    n = [cls for cls in novel.values() if novel_pred(cls)]
-    n_tp = sum(1 for cls in n if cls[0] == "tp")
-    out = empty_counts()
-    out.update(
-        golden_tp_count=len(tp),
-        golden_covered_count=len(covered & tp),
-        matched_count=len(m),
-        matched_tp_count=sum(1 for gi in m.values() if golden[gi]["tp_fp"] == "tp"),
-        unmatched_tp_count=n_tp,
-        unmatched_fp_count=len(n) - n_tp,
-        unmatched_count=len(n),
-        novel_tp_count=n_tp,
-    )
-    out["candidate_count"] = len(m) + len(n)
+    out = {"overall": empty_counts(), "by_severity": {}, "by_category": {}}
+
+    def strata(sev, cat):
+        return (out["overall"], out["by_severity"].setdefault(sev, empty_counts()),
+                out["by_category"].setdefault(cat, empty_counts()))
+
+    for i, g in enumerate(golden):
+        for c in strata(g["severity"], g["category"]):
+            if g["tp_fp"] == "tp":
+                c["golden_tp_count"] += 1
+                c["golden_covered_count"] += i in covered
+    for gi in matched.values():
+        g = golden[gi]
+        for c in strata(g["severity"], g["category"]):
+            c["matched_count"] += 1
+            c["candidate_count"] += 1
+            c["matched_tp_count"] += g["tp_fp"] == "tp"
+    for tp_fp, sev, cat in novel.values():
+        for c in strata(sev, cat):
+            c["candidate_count"] += 1
+            c["unmatched_count"] += 1
+            c["unmatched_tp_count" if tp_fp == "tp" else "unmatched_fp_count"] += 1
+    for group in (out["overall"], *out["by_severity"].values(), *out["by_category"].values()):
+        group["novel_tp_count"] = group["unmatched_tp_count"]
     return out
 
 
@@ -115,12 +139,9 @@ class Run:
 
 def golden_file(golden_dir, pr_key):
     path = Path(golden_dir) / f"{safe_key(pr_key, 'golden')}.json"
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
+    if not path.is_file():
         return None, None
-    if len(raw) > MAX_FILE_BYTES:
-        raise InputError(f"golden: {path} is too large")
+    raw = read_text_bounded(path, "golden", MAX_GOLDEN_BYTES)
     try:
         doc = json.loads(raw)
     except ValueError as e:
@@ -251,27 +272,13 @@ def check_findings_file(run, pr_key, cands, doc, findings_dir):
                 break
 
 
-def strata_names(golden, novel, which):
-    names = {g[which] for g in golden}
-    names |= {cls[1 if which == "severity" else 2] for cls in novel.values()}
-    return names
-
-
 def reconcile_pr(run, pr_key, built, entry):
     golden, covered, matched, novel = built["golden"], built["covered"], built["matched"], built["novel"]
     rec = entry.get("metrics") if isinstance(entry, dict) else None
     if not isinstance(rec, dict):
         run.err(f"{pr_key}: results.json has no metrics")
         return None
-    always = lambda _x: True
-    rebuilt = {"overall": rebuild_counts(golden, covered, matched, novel, always, always),
-               "by_severity": {}, "by_category": {}}
-    for which, group in (("severity", "by_severity"), ("category", "by_category")):
-        cls_ix = 1 if which == "severity" else 2
-        for name in sorted(strata_names(golden, novel, which)):
-            rebuilt[group][name] = rebuild_counts(
-                golden, covered, matched, novel,
-                lambda g, w=which, v=name: g[w] == v, lambda cls, i=cls_ix, v=name: cls[i] == v)
+    rebuilt = rebuild_all(golden, covered, matched, novel)
     compare(run, pr_key, "overall", rec.get("overall"), rebuilt["overall"])
     for group in ("by_severity", "by_category"):
         recorded = rec.get(group) if isinstance(rec.get(group), dict) else {}
@@ -284,9 +291,9 @@ def reconcile_pr(run, pr_key, built, entry):
 
 
 def compare(run, pr_key, label, recorded, rebuilt):
-    if recorded is None or rebuilt is None:
+    if not isinstance(recorded, dict) or rebuilt is None:
         run.err(f"{pr_key}: stratum {label} is "
-                f"{'missing from results.json' if recorded is None else 'absent from the rebuilt counts'}")
+                f"{'missing from results.json' if not isinstance(recorded, dict) else 'absent from the rebuilt counts'}")
         return
     for f in INT_FIELDS:
         if recorded.get(f) != rebuilt[f]:
@@ -473,8 +480,11 @@ def build_report(run, results, annotations):
     }
     highs = high_records(run)
     per_pr = []
+    highs_by_pr = {}
+    for h in highs:
+        highs_by_pr.setdefault(h["pr_key"], []).append(h)
     for key in sorted(run.prs):
-        mine = [h for h in highs if h["pr_key"] == key]
+        mine = highs_by_pr.get(key, [])
         per_pr.append({"pr_key": key, "high_covered": sum(h["covered"] for h in mine), "high_tp": len(mine),
                        "covered": run.rebuilts[key]["overall"]["golden_covered_count"],
                        "tp": run.rebuilts[key]["overall"]["golden_tp_count"]})
@@ -482,8 +492,9 @@ def build_report(run, results, annotations):
     diagnostic = None
     if annotations is not None:
         by_label = {}
+        high_at = {(h["pr_key"], h["golden_index"]): h for h in highs}
         for a in annotations:
-            h = next((h for h in highs if h["pr_key"] == a["pr_key"] and h["golden_index"] == a["golden_index"]), None)
+            h = high_at.get((a["pr_key"], a["golden_index"]))
             by_label.setdefault(a["label"], []).append({**a, "official_credit": None if h is None else h["covered"]})
         diagnostic = {"annotations": annotations, "by_label": by_label}
     return {"official": official, "reconstructed": reconstructed, "diagnostic": diagnostic}

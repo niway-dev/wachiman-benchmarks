@@ -155,6 +155,48 @@ class Sections(Case):
         self.assertEqual(code, 2)
         self.assertEqual(self.out.read_text(), "{not json")
 
+    def test_a_rerun_of_the_same_run_keeps_the_original_section(self):
+        self.run_main(self.review_args())
+        self.run_main(self.judge_args())
+        before = self.out.read_text()
+        for args in (self.review_args(), self.judge_args()):
+            self.assertEqual(self.run_main(args)[0], 0)
+        self.assertEqual(self.out.read_text(), before)
+
+    def test_a_different_wachiman_commit_does_not_replace_the_review_section(self):
+        self.run_main(self.review_args())
+        before = self.out.read_text()
+        code, err = self.run_main(self.review_args(), {**self.env, "WACHIMAN_GIT_SHA": "a" * 40})
+        self.assertEqual(code, 2)
+        self.assertIn("wachiman.git_sha", err)
+        self.assertEqual(self.out.read_text(), before)
+
+    def test_a_different_model_does_not_replace_the_review_section(self):
+        self.run_main(self.review_args())
+        before = self.out.read_text()
+        args = self.review_args()
+        args[args.index("--model") + 1] = "other-model"
+        code, err = self.run_main(args)
+        self.assertEqual(code, 2)
+        self.assertIn("model", err)
+        self.assertEqual(self.out.read_text(), before)
+
+    def test_changed_golden_files_do_not_replace_the_judge_section(self):
+        self.run_main(self.judge_args())
+        before = self.out.read_text()
+        (self.golden / "a-2.json").write_text("{}")
+        code, err = self.run_main(self.judge_args())
+        self.assertEqual(code, 2)
+        self.assertIn("golden_dir.sha256", err)
+        self.assertEqual(self.out.read_text(), before)
+
+    def test_queues_may_change_on_a_resume(self):
+        self.run_main(self.review_args())
+        args = self.review_args()
+        args[args.index("--queues") + 1] = "4"
+        self.assertEqual(self.run_main(args)[0], 0)
+        self.assertEqual(self.doc()["review"]["queues"], "2")
+
 
 if __name__ == "__main__":
     unittest.main()
