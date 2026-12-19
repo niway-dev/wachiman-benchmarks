@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # Review every worklist PR with `wachiman local`, QUEUES queues in parallel, up to 2 attempts each.
 # usage: review.sh <work dir> <run label> [model] [effort]
-# env: PROFILE (wachiman profile, default personal), QUEUES (default 2), BUDGET (USD per review, default 10), ONLY (regex on the worklist row)
+# env: PROFILE (wachiman profile, default personal), QUEUES (default 2), BUDGET (USD per review, default 10), ONLY (regex on the worklist row),
+#      RB (ReviewBench checkout, default <work dir>/ReviewBench), WACHIMAN_GIT_SHA or WACHIMAN_REPO (which Wachiman commit runs; see run_meta.py)
+# Writes <run dir>/run-meta.json first: Wachiman version and git commit, ReviewBench commit, model, effort, budget. It refuses to
+# start when it cannot tell which Wachiman commit is running, so a result never carries only a version number.
 set -uo pipefail
 W=$1; LABEL=$2; MODEL=${3:-claude-sonnet-5-5}; EFFORT=${4:-high}
 QUEUES=${QUEUES:-2}; BUDGET=${BUDGET:-10}
+HERE=$(cd "$(dirname "$0")" && pwd)
 RUN=$W/runs/$LABEL; mkdir -p "$RUN/reviews" "$RUN/wt"
 log() { echo "$(date +%H:%M:%S) $*" | tee -a "$RUN/run.log"; }
 [ -n "${ANTHROPIC_API_KEY:-}" ] && { echo "unset ANTHROPIC_API_KEY first"; exit 2; }
+python3 -I "$HERE/run_meta.py" review "$RUN/run-meta.json" --rb "${RB:-$W/ReviewBench}" --label "$LABEL" --model "$MODEL" \
+  --effort "$EFFORT" --budget "$BUDGET" --queues "$QUEUES" --profile "${PROFILE:-personal}" || exit 2
 log "run $LABEL: wachiman $(wachiman --version), model $MODEL, effort $EFFORT, queues $QUEUES, budget \$$BUDGET"
 queue() {
   while IFS=$'\t' read -r nwo n base head; do
