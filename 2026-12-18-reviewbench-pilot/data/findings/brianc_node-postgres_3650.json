@@ -1,0 +1,32 @@
+{
+ "pr": {
+  "repo": "https://github.com/brianc/node-postgres",
+  "pr_number": 3650,
+  "base": "c6028a875f953eff9e8e403622b0aac127d1b4a6",
+  "head": "b922f0ddfa3914cc7b05387cd12fc606bc658dc4"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": "packages/pg-pool/index.js",
+   "start_line": 3,
+   "end_line": 3,
+   "message": "New ./diagnostics module is not in pg-pool's published \"files\", so the published package fails to load\n\n`packages/pg-pool/index.js:3` now does `require('./diagnostics')`, and the new file is `packages/pg-pool/diagnostics.js`. `packages/pg-pool/package.json:46-49` limits the published tarball to `\"files\": [\"index.js\", \"esm\"]`. `diagnostics.js` is not in that list, so it is left out of the npm package. After `npm publish`, `require('pg-pool')` throws `MODULE_NOT_FOUND: ./diagnostics` for every consumer. `pg` requires pg-pool, so `pg.Pool` breaks too. The monorepo checkout and the tests still pass because the file exists on disk there. Fix: add `\"diagnostics.js\"` to `files` in `packages/pg-pool/package.json`. `packages/pg/package.json:66-70` lists `lib`, so `packages/pg/lib/diagnostics.js` is covered.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "packages/pg/lib/client.js",
+   "start_line": 728,
+   "end_line": 728,
+   "message": "query_timeout bypasses the traced callback, so pg:query never gets error/asyncEnd for timed-out queries\n\nWith `query_timeout` set, `queryCallback` is captured at line 651 before tracing wraps the callback. When the timer fires (lines 653-664) it calls the original `queryCallback(error)` directly. It then sets `query.callback = () => {}`, which discards the `tracedCb` assigned at line 728. Trace: `client.query({text:'select pg_sleep(10)', query_timeout:100}, cb)` publishes `start` on `pg:query`, because `traceCallback` runs at lines 726-735. At 100ms the timeout error goes to the user callback, but the traced wrapper never runs, so `error`, `asyncStart` and `asyncEnd` are never published. The late real completion and the nextTick `handleError` (`packages/pg/lib/query.js:130`) both hit the noop callback. Subscribers that open a span on `start` and close it on `asyncEnd`, such as APM tracers, leak the span for every timed-out query. Fix: do the tracing wrap before the readTimeout block, or have the timeout handler call the traced callback.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "packages/pg-pool/index.js",
+   "start_line": 214,
+   "end_line": 214,
+   "message": "asyncStart sees the raw callback result (full Result / live Client); the slim objects only appear after it\n\nYes to all three of your questions, with one correction for the pool. Node's `wrappedCallback` sets `context.result = res` and then runs `asyncStart.runStores`. That call invokes the wrapped callback (`enrichedCb`) and publishes `asyncEnd` afterwards. So `enrichedCb` always runs after `asyncStart` has been published. For pg:query, `asyncStart` subscribers get the full `Result` with rows (client.js:722-724 overwrites it only before `asyncEnd`). For pg:pool:connect, `asyncStart` subscribers get the live `Client` in `context.result`, and `context.client` (`{ processID, reused }`) is only set at packages/pg-pool/index.js:215, so it exists only at `asyncEnd`. The pool case is worse than you suspected. `enrichedCb` never replaces `context.result`, so the live `Client` stays on the context at `asyncEnd` as well. That exposes `connectionParameters` (including the password) and the stream to every subscriber, which contradicts the slim `{ processID, reused }` contract. The fix is to enrich the context before the result is read. One way is to build the traced callback so `asyncStart` already sees the slim data, for example by stripping `context.result` in a `start`-time wrapper, or by having `tracedCb` receive a slimmed result. The other way is to document that `asyncStart` carries the raw result and delete `context.result` for the pool case. I could not run Node, so the `wrappedCallback` ordering comes from my knowledge of Node's `diagnostics_channel` source, not from reading it in the repo.\"\n\nHow it breaks:\n1. A subscriber is registered on pg:query or pg:pool:connect. The code wraps the user callback with `traceCallback(fn, 0, context, null, enrichedCb)` (packages/pg/lib/client.js:726-735, packages/pg-pool/index.js:218-226), so `fn` receives Node's `wrappedCallback` as `tracedCb`.\n2. `tracedCb` is stored as the real callback: `query.callback = tracedCb` (packages/pg/lib/client.js:728) or `response.callback = tracedCb` (packages/pg-pool/index.js:220). It runs when the query finishes or the client is checked out.\n3. Node's `wrappedCallback(err, res)` does `context.result = res` on success. The `res` is the raw value: the full pg `Result` including `rows`, or the live `Client`. It then calls `asyncStart.runStores(context, ...)`, which invokes `enrichedCb`, and publishes `asyncEnd` in a `finally`. I know this from Node's implementation and did not read it in the repo. So `asyncStart` always fires before `enrichedCb` runs.\n4. pg:query: `asyncStart` subscribers see `context.result` as the full `Result` with all rows. Only afterwards does `enrichedCb` overwrite it with `{ rowCount, command }` (packages/pg/lib/client.js:722-724). `asyncEnd` sees the slim object.\n5. pg:pool:connect: `enrichedCb` never touches `context.result`. It only sets `context.client = { processID, reused }` (packages/pg-pool/index.js:215). So `asyncStart` sees `context.result` as the live `Client` (`connectionParameters` with password, `connection.stream`) and `context.client` undefined. `context.client` appears only at `asyncEnd`, and `context.result` still holds the live Client there too.\n6. The tests do not catch this. `asyncStart` is a no-op in every test (packages/pg/test/unit/client/diagnostics-tests.js:28, packages/pg-pool/test/diagnostics.js:48, 82). Assertions run only in `asyncEnd` (diagnostics-tests.js:29-40, pool test:83-85), and the pool test never checks `ctx.result`.\n\nQuestion asked: Does traceCallback publish asyncStart with context.result already set to the raw callback result before enrichedCb runs? If so, do pg:query asyncStart subscribers get the full pg Result (rows) and do pg:pool:connect asyncStart subscribers get the live Client (with connectionParameters, password, stream) instead of the slim { rowCount, command } / { processID, reused } objects? And does context.client on pg:pool:connect only appear at asyncEnd?",
+   "producer": "wachiman"
+  }
+ ]
+}

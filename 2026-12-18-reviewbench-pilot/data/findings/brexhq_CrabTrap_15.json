@@ -1,0 +1,32 @@
+{
+ "pr": {
+  "repo": "https://github.com/brexhq/CrabTrap",
+  "pr_number": 15,
+  "base": "b29930e93765700608313c0f0d32c4818734e158",
+  "head": "5ef0884c59b3ee1d5a986dd02686a8232570c80f"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": "internal/admin/api.go",
+   "start_line": 331,
+   "end_line": 331,
+   "message": "List returns 200 with empty entries when the summary query fails, while total/has_more still report matches\n\n`Count` errors now return 500 (api.go:325-329), but `QuerySummaries` has no error return. `PGAuditReader.query` returns nil if `pool.Query` fails (pg_audit_reader.go:395-398) and silently skips rows whose scan fails (pg_audit_reader.go:403-406). The handler turns nil into `[]` (api.go:332-334) and responds 200. Example: the COUNT succeeds with total=250, the row query times out, and the client gets `entries: []`, `total: 250`, `has_more: true`. The UI shows an empty table with a non-zero total and a Load more button, with no error shown. The old handler could also return an empty list on failure, but the new `total` and `has_more` fields now claim that rows exist. Fix: give the reader a variant that returns `([]types.AuditEntry, error)` (or have `query` surface the error) and call `respondError` on failure the same way Count does. Alternatively, make the scan-skip path log a warning.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "web/src/components/AuditTrail.tsx",
+   "start_line": 105,
+   "end_line": 105,
+   "message": "Fetched entry details are cached forever and never refreshed after the list reloads\n\n`toggleExpanded` skips the fetch when `entryDetails[detailKey]` is already set (line 105), and nothing ever clears `entryDetails`. Streamed responses are written to the audit row after the entry is created (`UpdateResponse`, internal/admin/pg_audit_reader.go:196-198, called from internal/proxy/handler.go:1862). If a user expands a row while the response is still in flight, the detail is cached with no response body or headers. The detail then stays stale until the page is reloaded. Before this change the expanded view used list data, so a filter change or reload refreshed it. The summary columns (status, duration) refresh with the list, but the expanded payload does not. Consider clearing `entryDetails` when `entries` or `filters` change, or skipping the cache for entries whose `response_status` is 0 or not yet final.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "internal/admin/api.go",
+   "start_line": 1046,
+   "end_line": 1046,
+   "message": "Audit row expand loses headers/bodies when no LLM judge is configured, because GET /admin/audit/{id} returns 503 without an eval store\n\nYes, your suspected sequence holds. The nil-evalStore guard at api.go:1046 sits at the top of handleAuditLabelAction. That handler also serves plain GET /admin/audit/{id}, the only place that calls reader.GetEntry. The list no longer includes payloads, so without an eval store (no LLM judge) expanding a row shows an error banner and empty headers and bodies. Before this change the list carried the full payloads, so this is a regression. The guard is only needed for the label PUT/DELETE methods. The fix is to move the evalStore nil check into the PUT and DELETE branches so GET works without an eval store. The status code is a runtime fact I did not run, but the code path shows no alternative.\n\nHow it breaks:\n1. Gateway runs with cfg.LLMJudge.Enabled=false, so llmJudge stays nil (cmd/gateway/main.go:107, 109, 118).\n2. main.go:223 requires cfg.llmJudge != nil, so api.SetEvalRunner is never called and a.evalStore stays nil (internal/admin/api.go:75-76).\n3. The list endpoint now calls QuerySummaries, which returns '{}' headers and '' bodies (internal/admin/api.go:331, internal/admin/pg_audit_reader.go:307-314). It does not read evalStore, so it still works.\n4. The user expands a row. toggleExpanded calls getAuditEntry(entry.id) (web/src/components/AuditTrail.tsx:113 -> web/src/api/client.ts:285-287), which sends GET /admin/audit/{id}.\n5. /admin/audit/ routes to handleAuditLabelAction (internal/admin/api.go:202). It checks evalStore == nil at line 1046 and returns 503 'Eval store not configured' before the GET case reaches a.reader.GetEntry at line 1083.\n6. fetchAPI throws on !response.ok (web/src/api/client.ts:16-38). The catch at AuditTrail.tsx:117-122 sets detailErrors, so the row shows an error banner (lines 476-480). detailEntry falls back to the summary entry (line 416), so the Headers and Body sections render empty. GetEntry is called only from api.go:1083, so no other path serves the full entry.\n\nQuestion asked: When the gateway runs without an eval store (evalStore nil because llmJudge is nil, so SetEvalRunner is never called), does expanding an audit row now lose its request/response headers and bodies because GET /admin/audit/{id} returns 503 while the list no longer includes them? Or is there another path that serves the full entry?",
+   "producer": "wachiman"
+  }
+ ]
+}

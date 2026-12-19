@@ -1,0 +1,389 @@
+{
+ "pr": {
+  "repo": "https://github.com/cmik/apilix",
+  "pr_number": 12,
+  "base": "4fe23e22e3937c38cb859a3b9c00b193bb309aa1",
+  "head": "0c34439aeebedc646d76d90db6b79a5c54b4cb8f"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": "server/index.js",
+   "start_line": 1054,
+   "end_line": 1054,
+   "message": "Push after a failed push reports success without pushing the pending commit\n\nState sequence: the first push commits (line 1057) and `git.push` (line 1066) fails (bad token, network, remote ahead) and returns 500. The user fixes the problem and clicks Push again. The route rewrites `workspace.json` with the same data (1050), `git.add('.')` and `git.status()` (1052-1053) now show no changes, so line 1054-1055 returns `{ ok: true, message: 'Nothing to commit' }` and never reaches `git.push`. The UI shows 'Pushed successfully' (WorkspaceManagerModal.tsx:293), but the commit exists only locally. Checked: nothing else pushes the leftover commit, and the client ignores the `message` field (gitAdapter.ts:36-39). Fix: when there is nothing to commit, still push if the local branch is ahead of the remote (or always push).",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/index.js",
+   "start_line": 1037,
+   "end_line": 1037,
+   "message": "Git routes trust a client-supplied dataDir; the traversal guard cannot protect anything\n\n`dataDir` comes from `req.body.dataDir` (lines 1037, 1077, 1112), and `repoBase` is derived from it (1042), so the check at 1044 only compares a path against a base the caller chose. The server already receives `APILIX_DATA_DIR` from Electron (electron/main.js:35,41), so the body value is redundant. The server runs `app.use(cors())` for all origins (server/index.js:43), so any web page the user opens can send a preflighted JSON POST to `http://localhost:3001/api/sync/git/push` with `dataDir:'/any/dir'`. The server then creates directories, runs `git init` and `git config` there, writes `workspace.json` with attacker JSON, and pushes to an attacker-chosen `config.remote`. Fix: use only `process.env.APILIX_DATA_DIR` and drop the body field. Separately, the guard `repoDir.startsWith(path.resolve(repoBase))` has no trailing separator, so `workspaceId='../workspaces2'` passes. Compare with `path.resolve(repoBase) + path.sep`, as `assertInsideUserData` does at electron/main.js:132.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/components/WorkspaceManagerModal.tsx",
+   "start_line": 277,
+   "end_line": 277,
+   "message": "Sync credentials are saved in plaintext although the code and docs say they are encrypted\n\n`saveConfig` passes `fields` (S3 secretAccessKey, git token, HTTP/JWT tokens) straight to `StorageDriver.writeSyncConfig`. That function (storageDriver.ts:179-191) writes the values as-is to `sync-config.json` and always also to localStorage (line 190). `encryptValue` (storageDriver.ts:195) is defined but has no caller. A grep for `encryptValue` found no other reference. The gitAdapter.ts:12 comment, the other adapter headers and the type comment at types.ts:318 all say the secrets are 'stored encrypted'. Fix: encrypt the secret fields (`PROVIDER_FIELDS[...].secret`) with `encryptValue` before writing, decrypt them on read, and stop mirroring them into localStorage under Electron.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/components/WorkspaceManagerModal.tsx",
+   "start_line": 290,
+   "end_line": 290,
+   "message": "Conflict detection never fires: lastSynced is never set, so Pull silently overwrites local data\n\n`ConflictError`/`checkConflict` only trigger when `syncConfig.lastSynced` is set (syncEngine.ts:49-50, 68-69). The modal builds `SyncConfig` without it in handlePush (290), handlePull (303) and handleCloneOnce (325). A grep over client/src found no code that assigns `lastSynced`; only the type (types.ts:320) and the two readers mention it. So `localTs` is always null and the whole conflict flow, including the Use Remote / Keep Local UI at lines 385-395, is unreachable. Pull then dispatches HYDRATE_WORKSPACE (306) and writes the remote data over the local workspace with no warning, so unsynced local edits are lost. Fix: persist a last-synced timestamp after a successful push/pull and pass it in the `SyncConfig`.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/syncEngine.ts",
+   "start_line": 56,
+   "end_line": 56,
+   "message": "'Keep Local' does nothing and tells the user the remote is empty\n\n`pull(..., 'keep-local')` returns null with the comment 'caller will push instead' (syncEngine.ts:56). The caller does not push. `handlePull` treats null as an empty remote and shows 'Remote is empty \u2014 nothing to pull' (WorkspaceManagerModal.tsx:309-310). After choosing Keep Local, the user gets a wrong message, the local data is never pushed, and the conflict stays. Fix: call `syncPush` in handlePull when `resolution === 'keep-local'`, or return a distinct result for it.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/components/ActivityBar.tsx",
+   "start_line": 22,
+   "end_line": 22,
+   "message": "Dead modal state in ActivityBar\n\n`manageOpen`/`setManageOpen` and the `<WorkspaceManagerModal>` render (line 31) are added, but nothing in ActivityBar ever calls `setManageOpen(true)`. A grep of client/src/components found the setter only in the declaration and the close callback. The modal can never open from here, and the Sidebar already owns an instance (Sidebar.tsx:18,26). The logo margin change (line 27) has no visible purpose. Remove the dead state and import.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/syncEngine.ts",
+   "start_line": 50,
+   "end_line": 50,
+   "message": "Timestamps are compared as strings\n\n`remoteTs > localTs` compares strings. The git route returns the commit date from simple-git (server/index.js:1136), which carries a local UTC offset. A locally generated timestamp would typically be `toISOString()` in `Z` form. Strings with different offsets do not compare chronologically, so conflicts could be missed or invented once `lastSynced` is populated. Parse both with `Date.parse` before comparing (same at line 69).",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/index.js",
+   "start_line": 1137,
+   "end_line": 1137,
+   "message": "Timestamp route turns every failure into 'no remote' and disables the conflict check\n\nAny error from `ensureRepo`/`fetch` (bad credentials, offline, invalid URL) returns `{ timestamp: null }` with status 200 (1137-1139). `syncEngine.pull` reads null as 'no remote' and skips the conflict check (syncEngine.ts:48-50). The following pull then runs without the guard, and a real conflict goes undetected because of an unrelated fetch failure. Return a non-2xx status and let the adapter surface it, or log the error.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/index.js",
+   "start_line": 1001,
+   "end_line": 1001,
+   "message": "No per-repo serialization; concurrent requests collide on the same git repository\n\nAll three routes call `ensureRepo` (checkout, config writes) and then run git commands on the same `repoDir` with no lock. The Push button, a Pull and the timestamp fetch that `pull` triggers (syncEngine.ts:48) can overlap, and the UI's busy state is per-tab only. Overlapping git processes fail with `index.lock` errors, or `workspace.json` is rewritten (1050) while a pull merges into it (1096). Serialize requests per `repoDir` with a promise-chain keyed on the path.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/index.js",
+   "start_line": 1066,
+   "end_line": 1066,
+   "message": "Token-bearing URL passed to `push --set-upstream`\n\nThe push uses a remote URL with the token embedded (1059-1065) together with `--set-upstream` (1066). Does git record the URL, token included, as `branch.<name>.remote` in `.git/config` when the push target is a URL rather than a named remote? If so, the token is persisted in plaintext in the repo config. I could not confirm this from the code. Pushing to `origin` with an `http.extraHeader` or credential helper, or dropping `--set-upstream`, avoids the question.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/storageDriver.ts",
+   "start_line": 179,
+   "end_line": 179,
+   "message": "Sync credentials (S3 keys, git/HTTP tokens) are stored in plaintext despite the \"encrypted\" contract\n\n`writeSyncConfig` writes the `config` object as given to `sync-config.json` (line 187) and mirrors it to localStorage (line 190). The caller `WorkspaceManagerModal.tsx:277` passes the raw `fields`. `encryptValue`/`decryptValue` (lines 195-212) have no caller anywhere in `client/src`. This contradicts the section header (\"encrypted credentials\") and `SyncConfig.config` in `types.ts:318` (\"encrypted when stored to disk\"). Secrets therefore sit unencrypted in userData and in browser storage. Encrypt secret fields with `encryptValue` on write and `decryptValue` on read, and don't mirror them to localStorage.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/storageDriver.ts",
+   "start_line": 190,
+   "end_line": 190,
+   "message": "writeSyncConfig drops other workspaces' sync configs whenever the file store was not read\n\n`store` starts as `{}` (line 181). It is only populated inside the `if (api)` branch (line 185). With no `electronAPI` (browser dev mode), line 190 runs `lsWrite(LS_SYNC_CONFIG, {...{}, [workspaceId]: ...})`, which replaces the whole localStorage store with a single entry. Saving the config for workspace B erases A's. In Electron, a rejected read (e.g. corrupt `sync-config.json`) is swallowed at line 188. `store` stays `{}`, and the next successful write persists only this workspace. The localStorage branch should read the existing `LS_SYNC_CONFIG` store and merge into it.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/storageDriver.ts",
+   "start_line": 188,
+   "end_line": 188,
+   "message": "writeSyncConfig swallows Electron I/O errors and resolves as success\n\nIf `readJsonFile` or `writeJsonFile` rejects, `catch { /* fall through */ }` (line 188) hides it and the function resolves. `handlePush` (`WorkspaceManagerModal.tsx:287`) then goes on to push with a config that was never persisted to disk. `readSyncConfig` prefers the file store (lines 166-172), so the stale or missing file entry wins on the next load. Let the error propagate so the UI can show it.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/store.tsx",
+   "start_line": 647,
+   "end_line": 647,
+   "message": "Pending debounced save is cancelled on workspace switch (and never flushed on close), losing the last edits\n\nThe save effect depends on `state.activeWorkspaceId` and all data fields, and its cleanup (line 668) does `clearTimeout(t)`. When the user edits and then switches or creates a workspace within 300 ms, `SWITCH_WORKSPACE`/`CREATE_WORKSPACE` changes the deps. The timer holding the old workspace's data is cleared, and the new timer writes the new workspace. The edits made in the last 300 ms to the old workspace are never written. The old code wrote to localStorage synchronously in an effect, so this is a regression. Closing the window inside the debounce window loses the edits too, since there is no beforeunload/flush. Flush the pending write in the cleanup (or before dispatching a switch) instead of dropping it.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/store.tsx",
+   "start_line": 650,
+   "end_line": 650,
+   "message": "Debounced save has no error handling; failed writes are silent\n\nThe async timer callback awaits `writeWorkspace`, `writeManifest` and `createSnapshot` with no try/catch. If the first rejects (e.g. IPC error, disk full, `assertInsideUserData` throw), the manifest and snapshot are skipped and the rejection is unhandled. The UI gives no sign that nothing is being persisted, and the localStorage mirror is the only copy. Catch the error and surface it. Also keep a snapshot failure from masking a successful save.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/store.tsx",
+   "start_line": 576,
+   "end_line": 576,
+   "message": "init() has no error handling; any storage rejection leaves the app on \"Loading\u2026\" forever\n\n`init()` (lines 577-641) is called bare at line 642. `writeManifest`/`writeWorkspace` (storageDriver.ts:85-117) propagate IPC errors, and `getDataDir` can reject. A rejection leaves `storageReady` false, so line 692 renders \"Loading\u2026\" permanently with no recovery. Wrap init in try/catch and fall back to the localStorage mirror or an in-memory default.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/store.tsx",
+   "start_line": 603,
+   "end_line": 603,
+   "message": "Legacy migration writes the manifest before the workspace data, so a failure between them orphans the user's old data\n\nLine 603 persists the manifest and line 604 persists the workspace data. The legacy key is only removed at line 605. If `writeWorkspace` rejects, or the app is killed between the two, the next launch finds a manifest (line 578), skips the migration (line 581), and `readWorkspace` returns null. The Default workspace hydrates as empty (line 628), and the save effect then writes that empty state. The legacy `apilix_persist` data is never migrated again. Write the workspace data first and the manifest last.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/store.tsx",
+   "start_line": 622,
+   "end_line": 622,
+   "message": "An unreadable workspace file becomes an empty workspace that is then saved over it\n\n`readWorkspace` (storageDriver.ts:96-108) swallows every read error (corrupt JSON throws in main.js:145 and non-ENOENT errors are rethrown). It then falls back to the localStorage mirror, which can be absent or stale, and finally returns null. `init` turns null into empty data (lines 628-638) and dispatches HYDRATE_WORKSPACE with `storageReady: true`. The save effect (line 647) then writes that empty state to the same `workspaces/{id}.json` after 300 ms, destroying the unreadable-but-recoverable file. `WorkspaceSwitcher.tsx:46` has the same shape (`?? emptyWorkspaceData()`, then SWITCH_WORKSPACE). Distinguish \"missing\" (null) from \"read failed\" (throw) and refuse to hydrate or save on failure.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/snapshotEngine.ts",
+   "start_line": 43,
+   "end_line": 43,
+   "message": "Pruned snapshots are dropped from the index but their files are never deleted\n\n`[entry, ...idx].slice(0, MAX_SNAPSHOTS)` (line 43) only trims the index. Each call writes a full-workspace file `snapshots/{id}.json` (line 33), and nothing removes the files for the entries that fall off. No delete helper exists in storageDriver. `createSnapshot` runs after every debounced save (store.tsx:665), including the first save after load (storageReady flips and the effect fires). Disk usage therefore grows without bound, one full copy per edit burst. The header comment (\"Oldest entries are pruned automatically\") is wrong. Delete the snapshot files of the dropped entries.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/snapshotEngine.ts",
+   "start_line": 36,
+   "end_line": 36,
+   "message": "History index read-modify-write is unserialized and unreadable index becomes empty\n\nThe index is read (line 36) and rewritten (line 44) after earlier awaits. Two overlapping `createSnapshot` calls for the same workspace (a timer that already fired while a new edit triggers another save) both read the same index, and the later write drops the other's entry. If `readHistoryIndex` rejects, the error propagates. If it returns null for any reason, the index is replaced by a single entry, silently discarding the history. Because a snapshot is created on every 300 ms-debounced save, the 50-entry buffer only covers roughly the last 50 edit bursts, which limits its use as history.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/storageDriver.ts",
+   "start_line": 119,
+   "end_line": 119,
+   "message": "deleteWorkspace leaves the workspace's history, snapshots and sync credentials on disk\n\n`deleteWorkspace` only unlinks `workspaces/{id}.json` (line 124). Snapshots and `history.json` live under `workspaces/{id}/` (snapshotEngine.ts header, storageDriver.ts:220-241). The sync config entry in `sync-config.json` (keyed by workspace id, lines 179-190) is also left. The `delete-file` IPC uses `unlinkSync` (main.js:163), so it cannot remove the directory. After the user deletes a workspace, a full copy of its data and its stored credentials remain in userData. Add directory removal, and remove the sync-config entry.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/store.tsx",
+   "start_line": 573,
+   "end_line": 573,
+   "message": "saveTimer state is redundant and causes an extra full-provider re-render on every change\n\n`saveTimer` is `useState`; `setSaveTimer(t)` (line 667) runs inside the effect after each data change and re-renders AppProvider and therefore every context consumer a second time. The effect's own cleanup (line 668) already clears the timer, so the `if (saveTimer) clearTimeout(saveTimer)` on line 649 does nothing useful. Drop the state.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/store.tsx",
+   "start_line": 444,
+   "end_line": 444,
+   "message": "Workspace-reset state block is copy-pasted across CREATE/SWITCH/DUPLICATE (and the data block across five cases)\n\nThe ~20-field reset (tabs, response, runner state, mock state) is repeated verbatim in `CREATE_WORKSPACE`, `SWITCH_WORKSPACE` and `DUPLICATE_WORKSPACE`. The data-mapping block is repeated again in `HYDRATE_WORKSPACE` and `RESTORE_SNAPSHOT`. Adding a field to `WorkspaceData` requires editing five places and is easy to miss. Extract a helper such as `applyWorkspaceData(state, data)`.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/storageDriver.ts",
+   "start_line": 174,
+   "end_line": 174,
+   "message": "`SyncConfigStore` type is wrong and hidden by `as unknown as` casts\n\n`SyncConfigStore = Record<string, Record<string,string>>` (line 160), but each entry is really `{provider, config}`. Lines 174 and 186 bridge the gap with `as unknown as`. Type the store as `Record<string, {provider: string; config: Record<string,string>}>` and remove the casts.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/sync/s3Adapter.ts",
+   "start_line": 28,
+   "end_line": 28,
+   "message": "S3 sync can never work: no `get-presigned-url` IPC handler or preload binding exists\n\n`getPresignedUrl` requires `window.electronAPI.getPresignedUrl` (s3Adapter.ts:27-31) and the header says it calls the main-process channel `get-presigned-url`. Neither `electron/preload.js` (the `contextBridge` block at lines 5-21) nor `electron/main.js` registers it. A grep of the repo for `presigned` finds only the adapter and the docs. In Electron `api?.getPresignedUrl` is therefore always undefined, so every S3 push or pull throws 'S3 presigned URL generation requires Electron (not available in browser mode)'. That message is also wrong, because the app is running in Electron. `getRemoteTimestamp` catches the error and returns null. The README (line 354+) documents S3 as a working Electron-only provider. Either add the `ipcMain.handle('get-presigned-url', \u2026)` handler, which needs an AWS SigV4 signer, and the preload binding, or remove the S3 provider and its docs until it exists.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "README.md",
+   "start_line": 377,
+   "end_line": 377,
+   "message": "README says credentials are 'stored encrypted on disk', but they are written in plaintext\n\nREADME lines 377-378 say the S3 Access Key ID and Secret Access Key are 'stored encrypted on disk'. `httpAdapter.ts:10` and `s3Adapter.ts:12-13` say the same about tokens. In the code, `saveConfig()` calls `StorageDriver.writeSyncConfig(workspaceId, provider, fields)` with the raw form fields (WorkspaceManagerModal.tsx:276-278). `writeSyncConfig` writes them as-is to `sync-config.json` and also copies them into localStorage (storageDriver.ts:179-191). `encryptValue` and `decryptValue` (storageDriver.ts:195-212) have no caller anywhere in `client/src`. The new `encrypt-string` and `decrypt-string` IPC handlers in main.js:196-210 are therefore unused. Git tokens, S3 secrets, HTTP bearer tokens and team JWTs end up plaintext on disk, while users are told they are encrypted. Either encrypt the secret fields before `writeSyncConfig` and decrypt them on read, or correct the docs. Note also that `encryptValue` silently returns the plaintext when `safeStorage` is unavailable.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "README.md",
+   "start_line": 356,
+   "end_line": 356,
+   "message": "'AWS credentials never reach the renderer' is not true of this design\n\nThe sync form state (`fields`) lives in the renderer, and `getPresignedUrl` passes `keyId` and `secret` from that state into the IPC call (s3Adapter.ts:31-38). The credentials are therefore held by the renderer and sent from it to the main process. The same claim is in s3Adapter.ts:4-7 and 25-26. The design only keeps them out of the S3 request itself. Reword the claim, or have main read the credentials from `sync-config.json` by workspace id.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/sync/teamAdapter.ts",
+   "start_line": 5,
+   "end_line": 5,
+   "message": "Comment points to `server/team/`, which does not exist\n\nThe header says the team server is 'the self-hosted Express service in `server/team/`'. No `server/team/` directory exists in the repository. The README (lines 412, 433) says it is the standalone `apilix-team-server` project. Fix the comment.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/sync/httpAdapter.ts",
+   "start_line": 57,
+   "end_line": 57,
+   "message": "Remote timestamp is an HTTP-date but the engine compares it as an ISO string\n\n`getRemoteTimestamp` returns the `Last-Modified` header, an RFC 7231 date such as 'Thu, 18 Dec 2026 \u2026'. s3Adapter.ts:66 does the same. syncEngine.ts:50 and 69 compare it lexicographically with `lastSynced` (`remoteTs > localTs`), which is ISO. Every weekday name sorts after a digit, so once `lastSynced` is populated every HTTP or S3 pull would report a conflict. It is latent today because `lastSynced` is never assigned anywhere in `client/src` (it appears only at types.ts:320 and syncEngine.ts:49 and 68), so conflict detection never fires. Normalise with `new Date(h).toISOString()` in the adapters, or compare parsed dates.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "README.md",
+   "start_line": 367,
+   "end_line": 367,
+   "message": "`s3:HeadObject` is not an IAM action\n\nThe documented IAM policy lists `s3:HeadObject`. S3 has no such action: HEAD is authorised by `s3:GetObject`. A user who copies the list into a policy gets an invalid or ineffective statement. List `s3:GetObject` and `s3:PutObject` only.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/utils/sync/s3Adapter.ts",
+   "start_line": 66,
+   "end_line": 66,
+   "message": "Adapters return HTTP-date timestamps that `syncEngine` compares as strings with ISO values\n\n`getRemoteTimestamp` returns the raw `Last-Modified` header here, in `httpAdapter.ts:57` and in `teamAdapter.ts:56-59`. These are RFC 7231 dates like 'Thu, 18 Dec 2026 10:00:00 GMT'. `syncEngine.ts:50` and `:69` compare `remoteTs > localTs` lexicographically. If `lastSynced` is ever set to an ISO string, any weekday-prefixed date sorts after '2026-\u2026', so every pull would raise ConflictError. Today `lastSynced` is only declared (`types.ts:320`) and never assigned, so the conflict check never fires. Normalise the timestamps to `Date.parse` or ISO in the adapters or the engine before wiring `lastSynced`.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "WORKSPACES.md",
+   "start_line": 258,
+   "end_line": 258,
+   "message": "S3 provider is documented as working, but the Electron side it depends on does not exist\n\nSection 7 says the Electron main process generates the presigned URL. `client/src/utils/sync/s3Adapter.ts:27-30` throws unless `window.electronAPI.getPresignedUrl` exists. A case-insensitive search for `presign` and `get-presigned` finds no match in `electron/main.js` or `electron/preload.js`. Nothing outside `s3Adapter.ts` mentions it. So every S3 Push, Pull and timestamp call fails, even in Electron. The error is 'S3 presigned URL generation requires Electron'. A user who follows steps 1-7 and the 'Requires Electron \u2705' row cannot get the feature to work. Either add the IPC handler and preload bridge, or mark S3 as not yet functional in this document.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "WORKSPACES.md",
+   "start_line": 285,
+   "end_line": 285,
+   "message": "S3 field reference does not match the config keys the adapter reads\n\nThe Sync tab saves S3 credentials under `accessKeyId` and `secretAccessKey` (`client/src/components/WorkspaceManagerModal.tsx:227-228`). `s3Adapter` reads `config.keyId` and `config.secret` (`client/src/utils/sync/s3Adapter.ts:35-36`). Following the documented 'fill in all five fields' step therefore sends `undefined` credentials to the signer. This is a separate defect from the missing handler, but the doc steps cannot work until the names agree. Align the UI keys with the adapter, or the reverse. Confidence is medium only because the main-process signer, which would be the third consumer, does not exist in the repo.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "WORKSPACES.md",
+   "start_line": 173,
+   "end_line": 173,
+   "message": "Conflict detection is documented for all providers but can never fire\n\nSections 5 and 11 and the comparison table say that before every pull the remote timestamp is compared to the local `lastSynced`, and that a conflict banner appears. `lastSynced` appears only in the type (`client/src/types.ts:320`) and in the two checks in `client/src/utils/syncEngine.ts:49` and `:68`. Nothing in the client writes it. `SyncTab` builds `{ workspaceId, provider, config }` with no `lastSynced` (`client/src/components/WorkspaceManagerModal.tsx:290,303,325`). So `localTs` is always null, the `remoteTs && localTs && ...` check is always false, and Pull and Import once silently overwrite the local workspace. The doc line 634 ('saved when the config was last written') describes behaviour that does not exist. The documented safety net is absent, and a user who relies on it loses local edits. Either set and persist `lastSynced` on push and pull, or remove the claim.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "WORKSPACES.md",
+   "start_line": 71,
+   "end_line": 71,
+   "message": "Docs say sync credentials are encrypted at rest; the code stores them in plaintext\n\nLines 71, 95, 285-286 and the adapter field notes say tokens and secret keys are encrypted with `safeStorage` before being written to `sync-config.json`. `encryptValue` and `decryptValue` are defined in `client/src/utils/storageDriver.ts:195-212` but never called anywhere in `client/src`. `writeSyncConfig` writes the raw `config` object to `sync-config.json` (`storageDriver.ts:186-187`). It also mirrors it to `localStorage` under `apilix_sync_config` (`storageDriver.ts:190`), including in Electron mode. Git PATs, S3 secret keys and team JWTs therefore sit in plaintext in both places. The doc's own plaintext warning covers browser mode only. Users will rely on the stated protection. Either call `encryptValue` and `decryptValue` around `writeSyncConfig` and `readSyncConfig`, or correct the document. In the Electron path, stop mirroring secrets to localStorage.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "WORKSPACES.md",
+   "start_line": 147,
+   "end_line": 147,
+   "message": "'Oldest snapshot is automatically deleted' is not what the code does\n\n`createSnapshot` only trims the history index (`client/src/utils/snapshotEngine.ts:43`). The snapshot blob files are written at `:33` and never removed. A search of `client/src/utils` finds `deleteFile` only in `deleteWorkspace` (`storageDriver.ts:124`), and that call removes the workspace file, not its snapshots. Evicted snapshots stay on disk, each a full copy of the workspace, so disk use grows with every save. Docs at lines 147 and 75 should match, or the pruning should delete the evicted blob. Separately, snapshot read and write helpers return null or do nothing without Electron (`storageDriver.ts:218,225`). The browser-mode section does not say that history is unavailable there.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "WORKSPACES.md",
+   "start_line": 186,
+   "end_line": 186,
+   "message": "Git section calls the local repo 'bare'; it is a normal working-tree repo\n\n`ensureRepo` runs `git.init()` with no `--bare` (`server/index.js:1008`), and `workspace.json` is written into the working tree and committed (`server/index.js:1049-1057`). The word 'bare' is wrong. The doc also does not say that the local clone lives on the machine running the Apilix server, under the `dataDir` the renderer supplies.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "WORKSPACES.md",
+   "start_line": 397,
+   "end_line": 397,
+   "message": "Team server is described as an external project, but the adapter says it is in this repo\n\nSection 10 says the team server is the separate `apilix-team-server` project, and the install snippet clones a `your-org` placeholder URL. `client/src/utils/sync/teamAdapter.ts:4-5` says it is the Express service in `server/team/`. That directory does not exist in the checkout. The Team Server provider and the whole API reference therefore describe a server this PR neither ships nor links to. Say where it lives, and fix the placeholder or the adapter comment so they agree.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/index.js",
+   "start_line": 1066,
+   "end_line": 1066,
+   "message": "Git push with tokenized URL and --set-upstream persists the token in the workspace repo's .git/config\n\n(a) The token leaks to disk. Push is called with the tokenized URL as the target and `--set-upstream`, so branch.<b>.remote is set to the URL with `user:token` in it. It is written into the repo's .git/config in plaintext. Fix: push to the `origin` remote name and pass the credentials another way, such as a credential helper, `http.extraHeader`, or `GIT_ASKPASS`. Alternatively drop `--set-upstream`. (b) The server and client do forward `err.message` unredacted through the 500 JSON, `gitAdapter.ts` and the Sync tab. Git anonymizes URLs in its own error output, so I could not tie the tokenized URL to any specific message. I would still scrub the token from `err.message` before returning it.\n\nHow it breaks:\n1. server/index.js:1060-1065: with config.username and config.token set, `remote` becomes `https://user:TOKEN@host/repo.git`.\n2. server/index.js:1066: `git.push(remote, branch, ['--set-upstream'])` passes that URL, not the `origin` remote name, as the push target, together with `--set-upstream`.\n3. Git's push upstream setup uses the push target string as the remote name when the target is a bare URL (my recollection of git's transport code, not something I ran). It writes `branch.<branch>.remote=<that URL>` to `<dataDir>/git-sync/workspaces/<id>/.git/config`. The token is therefore stored in plaintext on disk after the first successful push.\n4. Nothing prevents this. `ensureRepo` (server/index.js:1015) keeps `origin` tokenless, but the push never uses `origin`. This contradicts the 'token ... stored encrypted' claim at client/src/utils/sync/gitAdapter.ts:12.\n5. Part (b) is mostly mitigated and I could not confirm a leak. The 500 handlers at server/index.js:1068-1069 return `err.message` unchanged. That text is simple-git's stderr capture, and git normally strips credentials from URLs in its own messages. `gitAdapter.ts:38` and `:52` forward the message, and `WorkspaceManagerModal.tsx:295`, `:317` and `:339` render it, so a leak would reach the screen. It would only happen if some error path echoed the raw URL. The `/timestamp` route swallows errors (server/index.js:1137-1138).\n\nQuestion asked: Does the tokenized remote URL (username:token embedded) leak outside the process: (a) does `git push <tokenized-url> <branch> --set-upstream` write branch.<b>.remote=<url with token> into the workspace repo's .git/config, and (b) do the git error messages (simple-git errors echo the failing command and URL) get returned via res.status(500).json({error: err.message}) in push, pull and the timestamp route and then shown in the Sync tab status message? Answer breaks or safe.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "client/src/store.tsx",
+   "start_line": 398,
+   "end_line": 398,
+   "message": "Unvalidated pulled data is dispatched into a throwing reducer and saved to disk, so a bad remote payload bricks the app on every restart\n\n(c) Breaks. HYDRATE_WORKSPACE trusts the shape of remote data. A non-array `collections`, or a collection with no `item`, makes the reducer throw during render. There is no error boundary, so the app goes blank. The caller writes the same raw data to storage after dispatching, so the same crash repeats on every startup. The fix is to validate and normalize the pulled data (`Array.isArray`, default `item` to `[]`) before dispatching and writing. Also persist only after the reducer has accepted the data, and add an error boundary.\\n\\n(a) Real, but lower severity. Pull is awaited while the modal is open. The user can go to the Workspaces tab and switch to B, which calls `onClose` (WorkspaceManagerModal.tsx:65-70). The SyncTab promise keeps running. When it resolves, it dispatches HYDRATE_WORKSPACE with the `state.workspaces` and `state.activeWorkspaceId` captured at click time (lines 306 and 328). That flips the active workspace back to A and discards any workspace list changes made meanwhile, such as a new, renamed or duplicated workspace. The debounced save then writes that stale list to the manifest (store.tsx:646-666). B's data file is not overwritten. The pulled data is written under A's id and the reducer state is also A's, so the data stays consistent for A, but the user is moved and the manifest can lose entries.\\n\\n(b) Minor. HYDRATE_WORKSPACE, unlike SWITCH_WORKSPACE and CREATE_WORKSPACE (store.tsx:433-434), does not reset `tabs` or `activeTabId`. Open tabs can therefore refer to collections that the pull replaced. I did not trace what the tabs hold.\n\nHow it breaks:\n1. The user pulls or imports. httpAdapter.pull returns `body.data` with no shape check (client/src/utils/sync/httpAdapter.ts:44-45). syncEngine.pull passes it through (client/src/utils/syncEngine.ts:58). The other adapters were not read.\n2. The remote returns something like `{data:{collections:'x'}}`, or a collection with no `item` field. `if (data)` is truthy, so the code continues (client/src/components/WorkspaceManagerModal.tsx:305, 327).\n3. The code dispatches HYDRATE_WORKSPACE (WorkspaceManagerModal.tsx:306, 328). The reducer runs `(data.collections ?? []).map(...)` and `ensureIds(col.item)` (client/src/store.tsx:398-401). A string has no `.map`. `ensureIds(undefined)` calls `undefined.map` (store.tsx:8-14). Either one throws during render. The search for ErrorBoundary/componentDidCatch/getDerivedStateFromError in client/src found no matches, so React unmounts the whole tree and the screen goes blank.\n4. dispatch itself does not throw. The raw object is then written to disk by `StorageDriver.writeWorkspace(workspaceId, data)` (WorkspaceManagerModal.tsx:307, 329). `writeWorkspace` calls `lsWrite` and the Electron `writeJsonFile` (client/src/utils/storageDriver.ts:110-116).\n5. On restart, AppProvider init calls `readWorkspace(manifest.activeWorkspaceId)`, which returns the bad file as-is (storageDriver.ts:96-108, store.tsx:622). It dispatches HYDRATE_WORKSPACE, which throws again (store.tsx:623-640). The app never leaves the blank state and the user cannot reach the UI to fix it. Pulling the workspace back, or deleting or restoring it from the UI, is no longer possible.\n\nQuestion asked: After Pull or Import-once returns data, can the stale closure or unvalidated remote shape corrupt local state? Check (a) the modal stays open during the awaited network pull, so if the user switches workspace meanwhile, does HYDRATE_WORKSPACE with the captured state.activeWorkspaceId flip the active workspace back while writeWorkspace writes the pulled data under the old workspaceId; (b) HYDRATE_WORKSPACE does not reset tabs/activeTabId/activeRequest, so do open tabs point at replaced collections; (c) the raw remote object (e.g. HTTP body.data={} or collections not an array, or items lacking item arrays) is written to disk by writeWorkspace and could make ensureIds/reducer throw during render with no error boundary. Answer breaks or safe for each.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 122,
+   "end_line": 122,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 155,
+   "end_line": 155,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 359,
+   "end_line": 359,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 711,
+   "end_line": 711,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 739,
+   "end_line": 739,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 750,
+   "end_line": 750,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 760,
+   "end_line": 760,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 766,
+   "end_line": 766,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 772,
+   "end_line": 772,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 778,
+   "end_line": 778,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 784,
+   "end_line": 784,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 790,
+   "end_line": 790,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 796,
+   "end_line": 796,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "server/package-lock.json",
+   "start_line": 1085,
+   "end_line": 1085,
+   "message": "Lockfile adds a package that no package.json declares\n\nThis lockfile line adds a package that no package.json of the workspace lists, and that no other package in the lockfile depends on. A dependency change should start in a package.json. Find out where it came from before anyone runs an install. No model read this file: the check compares the lockfile with the workspace's package.json files.",
+   "producer": "wachiman"
+  }
+ ]
+}

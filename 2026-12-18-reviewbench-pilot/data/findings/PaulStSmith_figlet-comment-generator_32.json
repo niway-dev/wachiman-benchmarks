@@ -1,0 +1,53 @@
+{
+ "pr": {
+  "repo": "https://github.com/PaulStSmith/figlet-comment-generator",
+  "pr_number": 32,
+  "base": "3750acad624b6b38b768aa8b9aa3ba1573e2f63e",
+  "head": "1d0b6642fcf5ca31fc308c3d603b19ab02ea249e"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": ".github/workflows/publish-figlet-nuget.yml",
+   "start_line": 8,
+   "end_line": 8,
+   "message": "Publish path filter no longer matches the file that holds the version source\n\nThe filter changed from `FIGLet/**` to `FIGLet/**/*.cs`. The `Compute version` step (line 38) reads major.minor from `FIGLet/FIGLet.csproj`. A merged PR that only bumps `<Version>` in the csproj, or changes embedded fonts, resources or the project file, no longer triggers a publish. The same narrowing applies to the other publish workflows: `publish-figlet-ts.yml:8-9` covers only `*.ts`/`*.tsx`, so `FIGLet.TS/package.json` is missed. `publish-figprint.yml:8` and `publish-vs-extension.yml:8-9` cover only `*.cs`, so csproj and vsixmanifest changes are missed. The workflow files are also dropped from the filters, so edits to the pipelines no longer run them. Add the project and manifest files (`*.csproj`, `package.json`, resources) back to the filters.",
+   "producer": "wachiman"
+  },
+  {
+   "file": ".github/workflows/publish-figlet-py.yml",
+   "start_line": 8,
+   "end_line": 8,
+   "message": "Python publish only triggers on .py changes, not pyproject.toml\n\n`FIGLet.Python/**/*.py` excludes `pyproject.toml`. The version step (line 38) reads major.minor from `pyproject.toml`, so a PR that bumps the version there does not publish. Bundled `.flf` fonts are also excluded. The `FIGLet.Python/**` filter was the one that covered them.",
+   "producer": "wachiman"
+  },
+  {
+   "file": ".github/workflows/publish-vscode-extension.yml",
+   "start_line": 8,
+   "end_line": 8,
+   "message": "VS Code publish filter excludes package.json, webpack config and resources\n\nThe filter is now `*.ts`/`*.tsx` only. The version base comes from `package.json` (line 45). Changes to `package.json`, such as commands, settings and version, to `webpack.config.js`, to bundled fonts or to the readme no longer publish. This PR itself edits `FIGLet.VSCodeExtension/package.json` (removing a command and a setting). That edit alone would not trigger a release.",
+   "producer": "wachiman"
+  },
+  {
+   "file": ".github/workflows/publish-figprint.yml",
+   "start_line": 254,
+   "end_line": 254,
+   "message": "Installer manifest drops PortableCommandAlias\n\nThe previous manifest had `PortableCommandAlias: figprint` under `NestedInstallerFiles`. The rewritten per-installer blocks (lines 253-254 and 261-262) only set `RelativeFilePath: FIGPrint.exe`. The changelog entry in `ChangeLog-2026.md:64` says `figprint` is defined as the alias, and the readmes tell users to run `figprint`. Without the alias, winget falls back to its default naming, so the documented command name is not guaranteed. Re-add `PortableCommandAlias: figprint` to both installers.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "FIGLet.VSCodeExtension/src/BannerUtils.ts",
+   "start_line": 75,
+   "end_line": 75,
+   "message": "Insert no longer replaces the selection and always goes at column 0\n\nThe old code replaced a non-empty selection with the banner. The new code always inserts at column 0 of the active line (line 62). The active line is the end of the selection, so a selected text range is left in place and the banner lands above its last line. Neither the PR notes nor the changelog document this behaviour change. If the intent is to match the Visual Studio extension, say so. Otherwise a user who selects a placeholder and runs Insert Banner gets duplicated text.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "FIGLet.VSCodeExtension/src/FigletPanel.ts",
+   "start_line": 178,
+   "end_line": 178,
+   "message": "Concurrent 'ok' messages are not serialized, so a banner can be inserted twice before dispose()\n\nI found no guard on either side. The host's `_handleMessage` (FigletPanel.ts:172-180) awaits `_insertBanner` before `dispose()` and has no in-flight flag or queue. The webview's `handleOk` and `handleKeyDown` (App.tsx:255-266) post on every Enter keydown, and nothing disables the input or button after the first post. This PR adds an extra await at FigletPanel.ts:227, which widens the window before dispose(). It also changes BannerUtils.insertBanner to always insert at column 0 (BannerUtils.ts:62, :75), so a second call now stacks a duplicate banner. The window is milliseconds long, so a held Enter (key repeat) or a fast double activation is needed to hit it. It is a real but low-probability duplicate-action bug, so I rate it \"fix\" rather than \"blocker\". A small fix is an `_inserting`/`_done` flag set at the top of the 'ok' case, or setting a submitted flag in `handleOk`.\n\nHow it breaks:\n1. The webview posts an 'ok' message for each Enter keydown or OK click. FIGLet.VSCodeExtension/src/webview/App.tsx:255 handleOk only checks `inputText.trim()`. handleKeyDown at :265 calls handleOk on every Enter keydown, including auto-repeat. The OK button at :324 is disabled only when the text is empty. Nothing marks the form as submitted.\n2. The host handler at FigletPanel.ts:99 is `(msg) => this._handleMessage(msg)`. It is not queued and has no re-entrancy flag. The first 'ok' reaches FigletPanel.ts:178 and runs `await this._insertBanner(msg)`.\n3. _insertBanner suspends at FigletPanel.ts:227 (`await globalState.update('lastFontUsed', ...)`). It can also suspend at :220 (`await FIGFont.getDefault()`), and later at BannerUtils.insertBanner's `await editor.edit`. this.dispose() at :179 has not run, so the panel and its message listener are still live.\n4. A second 'ok' message arrives during that suspension. `_handleMessage` runs again and calls `_insertBanner` again. No guard exists in _handleMessage, in _insertBanner, or in the webview.\n5. Both calls reach BannerUtils.insertBanner (FigletPanel.ts:230). It now unconditionally does `editBuilder.insert(position at column 0, indentedBanner + '\\n')` (BannerUtils.ts:62 and :75). The old code replaced a non-empty selection, so a second call could not stack on top of the first. Two banners are therefore stacked in the document, and both calls then run dispose().\n\nQuestion asked: Can two 'ok' messages from the webview run _insertBanner at the same time before dispose() at line 179, so that two banners are inserted? Is there a guard anywhere, in the extension host or in App.tsx handleOk/handleKeyDown?",
+   "producer": "wachiman"
+  }
+ ]
+}

@@ -1,0 +1,81 @@
+{
+ "pr": {
+  "repo": "https://github.com/vanyastaff/nebula",
+  "pr_number": 224,
+  "base": "c4879eb1c460e45c11ce28e3e8a305194023b64e",
+  "head": "d5ba86dd1014b79e263d93a1e324eeec0d0b306c"
+ },
+ "agent": "wachiman",
+ "findings": [
+  {
+   "file": "crates/credential/src/context.rs",
+   "start_line": 39,
+   "end_line": 39,
+   "message": "`resolve_scheme` doc and parameter name still say \"kind\" but callers now pass the Debug name of the AuthPattern\n\n`resolve_credential` now calls `resolver.resolve_scheme(credential_id, &expected_pattern)` (context.rs:208-210) with `format!(\"{:?}\", S::pattern())`, e.g. `\"SecretToken\"`. The trait at context.rs:35-39 still names the parameter `expected_kind` and describes it only as an error-message hint. Implementors can't tell they now get a pattern name. Several schemes share one pattern, so this string no longer identifies the scheme type. The `downcast::<S>()` at context.rs:211-213 is the only real type check. Rename the parameter to `expected_pattern` and say in the doc that it is not unique per type.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "crates/credential/src/crypto.rs",
+   "start_line": 205,
+   "end_line": 205,
+   "message": "Public `encrypt`/`encrypt_with_aad` now emit envelopes with empty `key_id` that the EncryptionLayer cannot read back\n\n`encrypt` (crypto.rs:205) and `encrypt_with_aad` (crypto.rs:294) build the envelope with `key_id = \"\"`. `crypto::encrypt` is still re-exported from the crate root (lib.rs:118). The layer's `decrypt_possibly_rotating` (layer/encryption.rs:210-218) compares `key_id` to `current_key_id`, then calls `key_for_id(\"\")`. That returns a \"key '' not found\" error, which is a confusing message for legacy or manually produced envelopes. The `EncryptedData.key_id` doc (crypto.rs:78-81) says legacy records are rejected, and `encrypt_with_key_id` forbids an empty id, so the behaviour is consistent. The empty-id path is still easy to hit through the public helpers. Consider a dedicated error for an empty `key_id`, or a doc note on `encrypt`/`encrypt_with_aad` that their output isn't layer-compatible.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "crates/credential/src/layer/encryption.rs",
+   "start_line": 148,
+   "end_line": 148,
+   "message": "Best-effort lazy rotation write turns a successful decrypt into a hard read failure on any non-conflict store error\n\nSecond question: yes, it breaks. The rotation put at encryption.rs:137-149 is opportunistic, but any error other than VersionConflict propagates and fails the read. This includes NotFound from a concurrent delete and Backend errors on read-only or flaky backends. The fix is to log the error and return the plaintext credential. Nothing downstream catches it: resolver.rs:236-240 and the refresh path propagate it as ResolveError::Store.\n\nFirst question: the version is stale, but it does not break refresh. get() returns `credential` with the version it read, 3 in the example (encryption.rs:152). The rotation CAS bumps the stored version to 4 (store_memory.rs:91), so the resolver's first CAS with expected 3 gets VersionConflict (store_memory.rs:84-89). The retry loop at resolver.rs:307-347 handles this. It sets `current_version = actual` (4) and reuses the already-refreshed `data` without calling C::refresh() again. The second attempt succeeds, so no refreshed token is lost. The cost is one spurious 'CAS conflict on refresh write' warning, and one wasted attempt out of the 3 allowed. A single extra racing writer could then exhaust the retries. The cleaner fix is to return the version from the rotation put (`Ok(stored)`) in `credential.version`. The cache layer sits below the encryption layer and holds ciphertext (cache.rs:5), so it does not change this analysis.\"\n\nHow it breaks:\n1. Record 'c1' is stored at version 3 under old key 'k1'. The layer's current key is 'k2' and 'k1' is still registered (encryption.rs:86-102).\n2. A caller (resolve, refresh or a plain get) calls EncryptionLayer::get. The inner get succeeds and decrypt_possibly_rotating decrypts with 'k1', then re-encrypts with 'k2' (encryption.rs:126-127, 217-222). The plaintext is already in hand.\n3. The layer issues the rotation CAS put with expected_version = 3 (encryption.rs:137-145). The inner store returns StoreError::Backend, for example a read-only replica, a transient I/O error, or a pool timeout.\n4. Only Ok and VersionConflict are tolerated. `Err(other) => return Err(other)` at encryption.rs:148 discards the decrypted credential and returns the error. The comment at lines 131-132 describes rotation as skippable ('rotation will happen on next read'), but only a conflict is skipped.\n5. resolver.rs:236-240 maps that error to ResolveError::Store, so resolve and refresh fail for that credential. The failure persists for as long as the write path is unavailable, even though the data is readable. Reads that would succeed today now fail whenever an old-key record is touched.\n\nQuestion asked: After EncryptionLayer::get lazily re-encrypts an old-key record, does the credential it returns carry a stale `version`, so the resolver's refresh CAS (`expected_version: current_version`) always hits VersionConflict on the first refresh? Separately, does a failing inner put during rotation (`Err(other) => return Err(other)` at line 148) turn a successful read into a hard failure for every caller, including resolve and refresh?",
+   "producer": "wachiman"
+  },
+  {
+   "file": "crates/credential/src/layer/encryption.rs",
+   "start_line": 152,
+   "end_line": 152,
+   "message": "Credential returned after lazy rotation carries a stale `version`\n\nWhen the CAS put on lines 137-149 succeeds, the store has bumped the record to `credential.version + 1` (`store_memory.rs:91`), but line 152 returns `credential` with the pre-rotation version. A caller that reads then CASes with `stored.version` gets a spurious `VersionConflict` on the first attempt. In `resolver.rs:306-343` this costs one wasted CAS plus a `warn!` before it retries with `actual`, consuming one of the 3 attempts; other callers would fail outright. Use the `StoredCredential` returned by the successful `put` (restoring its plaintext `data`) to carry the new version.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "crates/credential/src/layer/encryption.rs",
+   "start_line": 69,
+   "end_line": 69,
+   "message": "Empty-string key alias contradicts the documented 'rejects empty key IDs' contract and is missing from `with_keys`\n\n`new()` registers `\"\"` as an alias so pre-rotation envelopes (key_id `\"\"`, written by `encrypt_with_aad`, `crypto.rs:294`) decrypt and get re-encrypted. But `crypto.rs:78-81` documents that \"The encryption layer rejects empty key IDs at runtime \u2014 a migration must re-encrypt all records before upgrading\", which is not what this code does. `with_keys` (lines 86-102) has no such alias, so the same pre-rotation data fails with \"encryption key '' not found\" under multi-key mode. Align the doc comment with the behaviour and either document or add the alias in `with_keys`.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "crates/credential/src/scheme/signing_key.rs",
+   "start_line": 8,
+   "end_line": 8,
+   "message": "SigningKey claims to cover AWS SigV4 but has no field for the access key ID or region\n\nThe doc comment (lines 8-12) and the algorithm doc (line 45) list AWS SigV4 as a use case. The struct (lines 24-28) holds only `key` and `algorithm`. SigV4 also needs an access key ID, region and service, and the deleted `AwsAuth` carried these. As written, a SigV4 credential cannot be built from `SigningKey` alone. It would have to be paired with another scheme or put into `algorithm`. Either narrow the docs to HMAC and webhook secrets, or state which scheme carries the SigV4 identity fields.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "crates/credential/src/scheme/otp_seed.rs",
+   "start_line": 51,
+   "end_line": 51,
+   "message": "HOTP is advertised, but there is no counter to represent it\n\nThe `with_period` docs say 'Leave unset for HOTP (counter-based) configurations', and the module docs promise TOTP/HOTP. `OtpSeed` has no counter or initial-counter field (lines 25-31). A seed without `period` therefore cannot generate HOTP codes on its own, and the counter has to live elsewhere. `digits` and `algorithm` are also unvalidated, so `digits = 0` or `algorithm = \"foo\"` is accepted. Either add a counter or reword the docs. Consider validating the fields at the point of use.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "crates/webhook/src/rate_limit.rs",
+   "start_line": 63,
+   "end_line": 63,
+   "message": "Doc says 1 000 tracked paths, but the cap is 10 000\n\nThe edited doc comment on WebhookRateLimiter::new now says at most 1 000 distinct paths are tracked, but DEFAULT_MAX_PATHS is 10_000 (crates/webhook/src/rate_limit.rs:23) and max_paths is initialised from it (line 71). The old intra-doc link was correct. The literal is wrong by 10x and will drift again if the constant changes. Restore the link or write 10 000.",
+   "producer": "wachiman"
+  },
+  {
+   "file": "crates/credential/src/snapshot.rs",
+   "start_line": 152,
+   "end_line": 152,
+   "message": "Scheme identity is stored and compared as the Debug string of a coarse pattern\n\nscheme_pattern is format!(\"{:?}\", S::pattern()), and SchemeMismatch now carries two Strings built the same way (lines 169-170, 202-203). First, AuthPattern has only 14 values, and Custom is meant for plugin-defined schemes (crates/core/src/auth_pattern.rs:51-52). A mismatch between two different schemes sharing a pattern, for example two plugin schemes using Custom, reads: expected pattern Custom, got Custom. That tells the user nothing. The old KIND string was per scheme. Consider adding std::any::type_name::<S>() to the error. Second, the stored value is the Debug output of a non_exhaustive enum, so renaming a variant silently changes it. AuthPattern is Copy, so storing it directly would avoid the allocation and the Debug dependency, and scheme_pattern() would return the enum. The accessor rename scheme_kind to scheme_pattern and the changed expected type (&'static str to String) are public API breaks.",
+   "producer": "wachiman"
+  },
+  {
+   "file": ".claude/crates/credential.md",
+   "start_line": 8,
+   "end_line": 8,
+   "message": "Rewrite drops still-live invariants and traps from the crate context file\n\nCLAUDE.md says this file should hold invariants and traps that burned someone. The rewrite deletes several that still apply: `verify_owner` is fail-closed for ownerless credentials (the function still exists at crates/credential/src/layer/scope.rs:219), `CredentialRotationEvent` must never carry credential state, `CredentialSnapshot` is intentionally not `Serialize`, and the `ScopeLayer.list()` N+1 note. It also drops the Relations section and the `CredentialEvent`-in-core note. Some of these are covered elsewhere (core.md keeps the `CredentialEvent` note), but the scope-layer fail-closed rule and the rotation-event rule are now documented nowhere in `.claude/`. Consider restoring them in a short form.",
+   "producer": "wachiman"
+  }
+ ]
+}
