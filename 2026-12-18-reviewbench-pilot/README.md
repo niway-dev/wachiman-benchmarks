@@ -97,6 +97,40 @@ python3 -I scripts/to_reviewbench.py $W/ReviewBench/corpus/test/test.json $W/run
 ANTHROPIC_API_KEY=... scripts/judge.sh $W/ReviewBench $W/runs/<label>/findings $W/runs/<label>/scoring/results.json
 ```
 
+`review.sh` and `judge.sh` write `runs/<label>/run-meta.json`: the Wachiman version and git commit that ran
+(`WACHIMAN_GIT_SHA`, or the checkout that holds the `wachiman` executable; it refuses to start when neither
+resolves), the ReviewBench commit, model, effort and budget, and the SHA-256 of the golden directory, the
+findings directory, `corpus/test/test.json`, the manifest, the converter and `judge-models.json`.
+The pilot predates it: its commit is in the setup table.
+
+## Recall breakdown
+
+Any breakdown of `results.details.json` must resolve its indices against the `golden/<pr_key>.json` files the
+judge was given, not against `corpus/test/findings.json`, which omits records the golden files hold (see
+[IMPROVEMENTS.md](IMPROVEMENTS.md), section 1). `judge.sh` runs [analyze_results.py](scripts/analyze_results.py)
+after judging and writes `results.breakdown.md` and `.json` next to `results.json`. It refuses to print a
+breakdown until every per-PR and micro count, overall and by severity and category, is rebuilt from the golden
+records and equals `results.json`, and exits non-zero otherwise. To run it on the frozen pilot, with the
+ReviewBench checkout at `5aab619`:
+
+```sh
+RB=$W/ReviewBench
+python3 -I scripts/analyze_results.py --results data/scoring/results.json --golden $RB/golden \
+  --findings data/findings --corpus $RB/corpus/test/test.json
+```
+
+On the pilot it reconciles with no mismatch: 126 of 342 goldens covered, 18 of 35 high-severity, and 4 of 10
+on cmik/apilix #12 (G1, G2, G6, G19). The golden files are not in this repository, so the script needs the
+checkout. `--annotations` takes manual audit labels (alternate anchor, duplicate trigger, disputed golden) and
+shows them in their own section; they never change an official count.
+
+Tests, which need no network (the frozen-pilot cases skip unless the checkout is at `$REVIEWBENCH_DIR`, by
+default `~/.cache/wachiman-reviewbench/ReviewBench`):
+
+```sh
+python3 -I -m unittest discover -s scripts -p 'test_*.py'
+```
+
 ## Data
 
 - [data/reviews/](data/reviews/): the 25 Wachiman `ReviewResult` JSON files
