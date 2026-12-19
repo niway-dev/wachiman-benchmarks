@@ -123,6 +123,10 @@ The setup PR takes number 1, so the benchmark PRs of a repository start at #2.
   `CLAUDE_CODE_OAUTH_TOKEN` passed: the release baseline (W31–W33,
   [report](../2026-11-26-v1.21.0-sonnet-baseline/README.md)). For the next release, change only its
   pin. Put on `main` the same way, then `main` went back to `wachi-workflow.yml`.
+- `wachi-workflow-haiku.yml`: `wachi-workflow-sonnet.yml` with `claude-haiku-5-5`, nothing else
+  changed (v1.22.0 on Haiku, [report](../2026-12-02-v1.22.0-haiku/README.md)). It went to `main` with
+  a `git push` over SSH, because the `gh` token lacked the `workflow` scope the contents API needs
+  for workflow files; `main` then went back to `wachi-workflow.yml`.
 - `credential-probe.yml`: runs one plain Claude Code call (no Wachiman) per credential and run, by
   hand from the Actions tab ([credential probe](../2026-11-26-credential-probe/README.md)). Put on
   `main` the same way. The run's summary page opens with the comparison: mean turns per
