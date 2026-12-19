@@ -180,6 +180,60 @@ jq -r '.findings[] | [.severity, "\(.path):\(.line)", .title] | @tsv' replays/ru
 trigger or site. **Missed** is everything else. A finding in the same file on another cause is a near miss,
 which counts as missed; `scores.tsv` names it in `note`.
 
+## Run figures from the usage log (Wachiman 1.24.0 and later)
+
+Since 1.24.0 every `wachiman local` writes one row per run and one row per model call to
+`~/.wachiman/usage.sqlite` (the [usage log](https://github.com/niway-dev/wachiman/blob/main/docs/usage-log.md)).
+`run-set.sh` runs `wachiman local`, so every benchmark run from 1.24.0 on is in it. Runs before
+1.24.0 are not: `run-set.sh` writes `--output` JSON without `--history`, so `wachiman usage import`
+had no run file to import. For those, the figures still come from the run JSON and logs.
+
+[`scripts/usage-figures.py`](scripts/usage-figures.py) reads the log read-only and prints TSV:
+
+```sh
+python3 -I agent-orchestrator/scripts/usage-figures.py --manifest <events.tsv> --since 2026-12-03          # one row per run
+python3 -I agent-orchestrator/scripts/usage-figures.py --manifest <events.tsv> --since 2026-12-03 --by head  # one row per PR, mode and model
+```
+
+`--manifest` takes any TSV with a `head` column (`replays/manifest.tsv`, an events file) and keeps
+only runs of those heads. Run it on the machine that ran the benchmark: the log is per machine and
+is never sent anywhere.
+
+### Where each scoring criterion comes from
+
+| Criterion | Source | Table and column |
+| --- | --- | --- |
+| Caught, partial, missed per known defect (recall) | Blind judges, as in [How to score](#how-to-score) | not in the log |
+| Important, minor, false, unclear (precision) | Blind judges | not in the log |
+| Which call found a defect (review call or a K9 unit) | Run JSON and judges | not in the log: `run_findings` keeps counts only |
+| Findings per run, and per severity and topic | Usage log | `runs.findings`; `run_findings.severity`, `.topic`, `.count` |
+| Cost per run | Usage log | `runs.cost_usd`, with `runs.unknown_cost_calls` beside it: a run whose calls failed reads low |
+| Cost per pull request | Usage log | `runs.cost_usd` summed per `runs.head_sha` (`--by head`) |
+| Cost per finding | Usage log | `runs.cost_usd` / `runs.findings` |
+| Cost per caught defect | Usage log and judges | `runs.cost_usd` divided by the judges' caught count |
+| Tokens | Usage log, live runs only | `calls.input_tokens`, `.output_tokens`, `.cache_read_tokens`, `.cache_write_tokens` |
+| Turns | Usage log, live runs only | `calls.turns` |
+| Failed calls | Usage log, live runs only | `calls.state = 'failed'` or `calls.cost_known = 0`; why it ended in `calls.terminal_reason`; `runs.unknown_cost_calls` |
+| Calls per run, and whether the mode took effect | Usage log, live runs only | count of `calls` per run; a call whose `calls.label` contains ` K9 ` is a K9 unit, so a run with one ran detective. `runs` has no mode column |
+| Engine time per run | Usage log | `runs.ended_at` − `runs.started_at`; per call, `calls.duration_ms` |
+| Script wall-clock time | The runner's own timing | not in the log: it includes the worktree setup |
+| Budget or turn exhaustion | Usage log | `runs.stop`, `calls.terminal_reason` |
+| Files reviewed and skipped | Usage log | `runs.files_reviewed`, `runs.files_skipped`; per file, `run_files.reviewed` |
+| Diff size | Usage log | `runs.files_changed`, `.lines_added`, `.lines_removed` |
+| Model, effort, credential | Usage log | `runs.model`, `.effort`, `.profile`, `.credential`; per call, `calls.model` |
+| Variance across runs | Usage log for cost and findings, judges for catches | several `runs` rows of the same `head_sha` |
+
+Limits of the log for scoring:
+
+- Imported runs (`runs.imported = 1`) have no `calls` rows and `runs.credential = 'unknown'`, so
+  tokens, turns, failed calls and mode are empty for them.
+- `wachiman usage import` can duplicate a run 1.24.0 already logged live
+  ([niway-dev/wachiman#372](https://github.com/niway-dev/wachiman/issues/372)). The script drops the
+  imported copy: same project, `head_sha`, `findings` and `cost_usd`, `started_at` under one second
+  apart, `imported = 1` against `imported = 0`.
+- Costs are the engine's API-equivalent estimates, the same as the `wachiman-cost` line, not a bill.
+- Reviews in GitHub Actions never write the log. Their spend is in the spend ledger.
+
 ## Admission rule for a new case
 
 1. A merged PR into `main`, at most 40 files and 3000 added lines.
