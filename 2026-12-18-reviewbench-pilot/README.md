@@ -5,8 +5,9 @@ One Wachiman run on the 25 pull requests of GitHub ReviewBench's public test set
 with ReviewBench's own evaluator and its leaderboard judge, Claude Sonnet 5.
 
 **Result:** high precision, moderate recall. 92.3% grounded precision, 36.8% grounded recall, 10.2
-comments per PR. Of the 35 high-severity expert findings, Wachiman found 15. Most of the 20 it missed
+comments per PR. Of the 35 high-severity expert findings, Wachiman was credited with 18. Most of the 17 it missed
 need context outside the diff: something the PR should have changed in another file but did not.
+Several of those 17 were reported under a different anchor; see [IMPROVEMENTS.md](IMPROVEMENTS.md).
 
 This is an offline, self-judged pilot. It is not a leaderboard result: the official final runs three
 rounds on the full 219 PRs and is judged by ReviewBench.
@@ -33,7 +34,7 @@ rounds on the full 219 PRs and is judged by ReviewBench.
 | Judged correct (matched + novel true positives) | 227 of 256 (88.7%) |
 | Judged false positives | 29 (9 matched to a golden judged a false positive, 20 unmatched) |
 | High severity (macro): grounded precision / recall / F1 | 90.0% / 49.9% / 64.2% |
-| High severity found (micro) | 15 of 35 |
+| High severity found (micro) | 18 of 35 |
 | Medium severity recall (grounded, macro) | 43.9% |
 | Low severity recall (grounded, macro) | 19.6% |
 
@@ -52,21 +53,22 @@ reviewers judged by different people are not a claim, only context.
 | Wall time | reviews about 45 min with two queues; judge about 10 min | |
 
 Review cost tracks PR size: the three most expensive reviews account for $13 of the $25. The largest
-(simnaut/emdash #2, 406 files) reached $8.22 and ended partial (1 file not reviewed); with the default
-$3 budget it would have stopped much earlier.
+(simnaut/emdash #2, 406 files) reached $8.22 and ended partial (1 file not reviewed) under the engine's default
+$10 budget (`BUDGET_USD`).
 
 ## What to improve
 
-1. **Cross-file omissions.** 18 of the 20 missed high-severity findings are labeled
-   `diff-plus-related-files` or `broader-project-context`. Typical cases: a dependency used but not
+1. **Cross-file omissions.** 15 of the 17 missed high-severity findings are labeled
+   `diff-plus-related-files` (12) or `broader-project-context` (3). Typical cases: a dependency used but not
    declared in `package.json`, an Electron API called but not exposed in `preload.js`, a `Model`
    interface missing the method the command needs, a reverse-proxy bug fixed in one call site and not
    the sibling. Wachiman reviews what the diff does well; it misses what the diff should have touched.
-2. **Volume on large PRs does not buy the serious bugs.** cmik/apilix #12 produced 54 findings and still
-   missed all 6 of its high-severity goldens.
+2. **Volume on large PRs is noise, not coverage.** cmik/apilix #12 produced 54 findings and was credited
+   with 4 of its 10 high-severity goldens. 12 of the run's 29 false positives came from it, all from one
+   deterministic lockfile check that reported each transitive dependency separately.
 3. **Hunk ledger entries are dropped.** In 4 of 25 reviews the model wrote ledger ids with a suffix
    (`H1: path:+1-62`) instead of `H1`, and the engine dropped them: 99 notices on vanyastaff/nebula #224,
-   40 on emdash, 20 on apilix, 7 on Mcp-Docker. Coverage still reports every file reviewed, but those
+   40 on emdash, 20 on apilix, 7 on Mcp-Docker. Four of those 166 notices are unrelated citation downgrades, so 162 are real drops. Coverage still reports every file reviewed, but those
    hunks' ledger entries are lost.
 4. **Security.** Grounded precision 50% and recall 24% on 27 security goldens, the weakest category
    besides performance (12.5% recall on 11).
