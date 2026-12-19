@@ -16,7 +16,7 @@ rounds on the full 219 PRs and is judged by ReviewBench.
 
 | | |
 | --- | --- |
-| Reviewer | Wachiman 2.0.0-beta.4, `wachiman local --format json`, Claude Sonnet 5.5, effort high, budget $10 per review, verifier on (default) |
+| Reviewer | Wachiman `main` at [c9edc4a3](https://github.com/niway-dev/wachiman/tree/c9edc4a3) (reports 2.0.0-beta.4; 11 commits past that tag), `wachiman local --format json`, Claude Sonnet 5.5, effort high, budget $10 per review, verifier on (default) |
 | Corpus | `corpus/test/test.json`: 25 PRs, 25 repositories, 13 languages; 28% of them change more than 1,000 lines |
 | Checkout | Each PR from its frozen mirror `review-bench/<owner>_<repo>`, reviewed as branch `pr-<n>` against the PR's base SHA |
 | Judge | `npm run judge`, provider `anthropic`, model `claude-sonnet-5`, concurrency 4, full golden set |
@@ -53,8 +53,9 @@ reviewers judged by different people are not a claim, only context.
 | Wall time | reviews about 45 min with two queues; judge about 10 min | |
 
 Review cost tracks PR size: the three most expensive reviews account for $13 of the $25. The largest
-(simnaut/emdash #2, 406 files) reached $8.22 and ended partial (1 file not reviewed) under the engine's default
-$10 budget (`BUDGET_USD`).
+(simnaut/emdash #2, 406 files) reached $8.22 and ended partial because one
+file was a pure rename the engine could not read, not because of the budget; it ran under the default $10
+cap (`BUDGET_USD`) and finished.
 
 ## What to improve
 
