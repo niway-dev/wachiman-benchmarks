@@ -1,0 +1,34 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { planBatches, filterFiles, DEFAULT_EXCLUDE, type ReviewFile } from "~/Documents/Workspace/Personal/wachiman-workspace/wachiman/.claude/worktrees/impact-evidence/src/engine.ts";
+import { planImpact, collectImpact, renderImpactSlice, impactCapsOf, IMPACT_CAPS } from "~/Documents/Workspace/Personal/wachiman-workspace/wachiman/.claude/worktrees/impact-evidence/src/impact-evidence.ts";
+import { buildImportIndex } from "~/Documents/Workspace/Personal/wachiman-workspace/wachiman/.claude/worktrees/impact-evidence/src/impact-scope.ts";
+import { siblingGroupsOf, collectSiblings } from "~/Documents/Workspace/Personal/wachiman-workspace/wachiman/.claude/worktrees/impact-evidence/src/impact-siblings.ts";
+import { planEvidence, collectEvidence, addedLinesOf, renderEvidenceSlice, defaultEvidenceIo, gitSymbolSearch, readHeadLines } from "~/Documents/Workspace/Personal/wachiman-workspace/wachiman/.claude/worktrees/impact-evidence/src/evidence.ts";
+const [ao, base, head, wt] = process.argv.slice(2);
+const git = (cwd: string, ...a: string[]) => execFileSync("git", ["-C", cwd, ...a], { encoding: "utf8", maxBuffer: 1 << 28 });
+const names = git(ao, "diff", "-M", "--numstat", base, head).trim().split("\n").filter(Boolean);
+const files: ReviewFile[] = names.map((row) => { const [a, d, f] = row.split("\t"); const raw = git(ao, "diff", "-M", "-U3", "--inter-hunk-context=1", base, head, "--", f); const at = raw.indexOf("@@"); return { filename: f, additions: +a || 0, deletions: +d || 0, patch: at < 0 ? undefined : raw.slice(at).replace(/\n+$/, "") }; });
+const { kept } = filterFiles(files, [...DEFAULT_EXCLUDE], []);
+const batches = planBatches(kept, { maxLines: 1000, maxChars: 140000 });
+const caps = impactCapsOf(process.env);
+const built = buildImportIndex({ git: defaultEvidenceIo.git, readLines: readHeadLines }, wt);
+const index = "index" in built ? built.index : undefined;
+const scopeOf = index ? (file: string) => index.scopeOf(file) : undefined;
+let impactAll = "", callAll = "";
+for (const b of batches) {
+  const read = (p: string) => readHeadLines(wt, p);
+  const plan = planImpact(b.files.map((f) => ({ filename: f.filename, patch: f.patch })), read);
+  const io = { ...defaultEvidenceIo };
+  const bf = b.files.map((f) => f.filename);
+  const search = gitSymbolSearch(io, wt);
+  const { doc } = collectImpact(plan, { repoDir: wt, batchFiles: bf, ...(scopeOf ? { scopeOf } : {}) }, { readLines: readHeadLines, now: Date.now }, search, caps);
+  const groups = b.files.flatMap((f) => siblingGroupsOf(f.filename, f.patch, read(f.filename)));
+  const sib = collectSiblings(groups, { repoDir: wt, batchFiles: bf }, { readLines: readHeadLines, now: Date.now }, search, scopeOf, caps, IMPACT_CAPS.wallClockMs);
+  doc.siblings = sib.entries;
+  impactAll += renderImpactSlice(doc, "/x", caps.sliceBytes) + "\n";
+  const ep = planEvidence(b.files.map((f) => ({ filename: f.filename, addedLines: addedLinesOf(f.patch) })));
+  callAll += renderEvidenceSlice(collectEvidence(ep, { repoDir: wt, batchFiles: b.files.map((f) => f.filename) }, io).doc, "/x") + "\n";
+}
+console.log(JSON.stringify({ batches: batches.length, impactBytes: impactAll.length, callBytes: callAll.length, impact: impactAll, call: callAll }));

@@ -1,0 +1,160 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `ao-replay/9055-r1` of aowt-9055-r1 against 16ae7588fe8c5a9b67e995296cde180b079da91c (merge-base 16ae758)",
+    "repository": {
+      "name": "aowt-9055-r1"
+    },
+    "base": {
+      "sha": "16ae7588fe8c5a9b67e995296cde180b079da91c",
+      "ref": "16ae7588fe8c5a9b67e995296cde180b079da91c"
+    },
+    "head": {
+      "sha": "fb22a438eafe7cc3e1dba99681e052223caacee3",
+      "ref": "ao-replay/9055-r1"
+    },
+    "title": "ao-replay/9055-r1",
+    "description": "fix(chat): take files while an archived chat restores",
+    "author": "Dhruv Sharma"
+  },
+  "engine": {
+    "version": "1.22.2"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.332",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx",
+      "frontend/src/renderer/components/chat/ChatComposer.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.test.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.test.tsx",
+      "frontend/src/renderer/hooks/useConversation.ts"
+    ],
+    "reviewed": [
+      "frontend/src/renderer/components/chat/ChatComposer.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.tsx",
+      "frontend/src/renderer/hooks/useConversation.ts",
+      "frontend/src/renderer/components/chat/ChatComposer.optimistic.test.tsx",
+      "frontend/src/renderer/components/chat/SessionChatSurface.test.tsx",
+      "frontend/src/renderer/hooks/useConversation.test.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "frontend/src/renderer/components/chat/ChatComposer.tsx",
+      "line": 2680,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Remove button on a file attached during an optimistic send is enabled but does nothing",
+      "body": "This PR lets the user attach a file for the next message while a send is in flight (`optimisticSend`). It makes the chip's Remove button enabled then: `disabled={Boolean(disabled) || queuedEditRecovery || attachBlocked}`, and `attachBlocked` is false when `optimisticSend` is true (line 956). The `onClick` still starts with `if (submitInFlight.current) return;`. `submitInFlight.current` is set at line 1804 and stays set until `performSubmit` settles, which awaits `onSend` (line 2192). The same window is `optimisticSend`. So a click on Remove for the new file silently does nothing until the send lands. The other entry points were changed to `submitInFlight.current && !optimisticSend` (lines 2445 and 2589), but this guard was not. Fix: use the same condition here, `if (submitInFlight.current && !optimisticSend) return;`. Removing the next-message file is safe at that point, because `removeImageFromSavedDraft` and `fileAttachments.remove` act on the next draft, not the one being sent. The new optimistic test never clicks Remove during the send, so nothing covers this.",
+      "anchor": "outside"
+    },
+    {
+      "path": "frontend/src/renderer/hooks/useConversation.ts",
+      "line": 1262,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "restoresInFlight entry is deleted unconditionally",
+      "body": "`restoresInFlight.delete(key)` runs in `finally` whatever the map currently holds for `key`. If a second restore for the same session starts while the first is pending (for example, two resume or send mutations before the cache refreshes), the second `set` overwrites the first entry. The first restore then finishes and deletes the second one's entry, so a `useStageAttachments` call that arrives after that no longer waits for the still-running restore and posts to a worktree that is not back yet. A guard avoids this: `if (restoresInFlight.get(key) === restore) restoresInFlight.delete(key)`. Whether two restores can overlap depends on how `send` calls `resume`, which I did not trace, so this may not be reachable.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Enable file staging for an archived chat while its restore runs (`commands.resumingAgent`), and make the staging POST wait for the in-flight restore",
+      "location": "frontend/src/renderer/components/chat/SessionChatSurface.tsx:955",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/components/chat/SessionChatSurface.tsx:955",
+        "frontend/src/renderer/hooks/useConversation.ts:1243",
+        "frontend/src/renderer/hooks/useConversation.ts:1250-1263",
+        "frontend/src/renderer/hooks/useConversation.ts:2438",
+        "frontend/src/renderer/hooks/useConversation.test.tsx:1715-1764"
+      ],
+      "equivalent_path": "Before this change, `onStageAttachments` was `sessionIsActive(session) ? stageAttachments : undefined`, so files were taken only after the restore finished. Cloud archived chats have their own path, which I did not touch.",
+      "before_after": "Before, an archived session offered no staging and kept files as held payloads. Now staging is offered once `resumingAgent` (`useIsMutating` on the resume-agent key, useConversation.ts:1243) is true. `useStageAttachments` awaits `restoresInFlight.get(key)` after reading the files (useConversation.ts:2438), before posting to `/attachments`.",
+      "visible_effect": "The user can attach a file while the archived chat restores. The chip stages once the worktree is back.",
+      "failure_mode": "If the restore fails, the awaited promise rejects with code SESSION_RESTORE_FAILED. Staging throws, and the composer shows its generic file-save failure while the send shows the restore error. Nothing is POSTed, and the test at useConversation.test.tsx:1743 covers this. The map entry is removed in `finally`, so a failed restore leaves nothing behind. The unconditional delete is the only gap (see finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Allow attaching, pasting and dropping a file for the next message while a send is optimistic, and keep it when the send is accepted",
+      "location": "frontend/src/renderer/components/chat/ChatComposer.tsx:2444",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:697",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:929-932",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:956",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:1174",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:1804",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:2445",
+        "frontend/src/renderer/components/chat/ChatComposer.tsx:2680",
+        "frontend/src/renderer/lib/chat-drafts.ts:1660-1667"
+      ],
+      "equivalent_path": "Paste, drop and the file picker previously refused whenever `submitInFlight` or `draftMutationPending` held. They now go through one `acceptsFiles()` that allows attaching during `optimisticSend`. `clearAcceptedChatComposer` already keeps the next draft's attachments when a delivery draft exists (chat-drafts.ts:1665-1667).",
+      "before_after": "The post-accept reconcile at line 1174 now skips `fileAttachments.clear()` while a file is still preparing. A settled new file survives through the kept-ids loop. The strip filters out the ids that were sent (lines 929-932).",
+      "visible_effect": "The Attach button, paste and drop stay usable during a send. The new chip shows in the strip and goes with the next message.",
+      "failure_mode": "The Remove button for that chip is enabled but its onClick returns early while `submitInFlight` is set (line 2680). That is a silent no-op, reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Module-level `restoresInFlight` map shared between `useConversationCommands` (writer) and `useStageAttachments` (reader)",
+      "location": "frontend/src/renderer/hooks/useConversation.ts:973",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/hooks/useConversation.ts:973",
+        "frontend/src/renderer/hooks/useConversation.ts:1250-1263",
+        "frontend/src/renderer/hooks/useConversation.ts:2438"
+      ],
+      "equivalent_path": "The per-key map is the only coordination between the two hooks. The resume mutation's own key (`resume-agent`) is a separate mechanism that only drives `resumingAgent`.",
+      "before_after": "Before, nothing ordered staging against restore. Now the reader's check happens after the `await toWireAttachments`, which is after the writer's `set` for any call made while `resumingAgent` is true. The read is a single synchronous `get`, with no check-then-act gap before the await.",
+      "visible_effect": "A staging call overlapping the restore is serialized behind it.",
+      "failure_mode": "Two overlapping restores for one key: the earlier `finally` deletes the later entry (see finding). Otherwise the key is host-and-session scoped, and both hooks build it the same way.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change is mostly sound and tested. The restore-then-stage ordering is correct, and a failed restore stages nothing. One real defect: during an optimistic send the Remove button on a new next-message chip is enabled, but its onClick still returns early on `submitInFlight.current`, so clicking it silently does nothing. The test for the new behaviour does not click Remove. A minor `restoresInFlight` delete race is raised as a consideration.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 153,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 20,
+      "costUsd": 0.3044517
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "16ae7588fe8c5a9b67e995296cde180b079da91c"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3044517,
+    "usage": {
+      "input": 22,
+      "output": 9917,
+      "cacheRead": 474352,
+      "cacheWrite": 63121
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 20,
+    "durationMs": 76696,
+    "stop": "complete",
+    "notices": []
+  }
+}
