@@ -1,0 +1,1222 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-67876-flat` of sentry-67876-flat against f3b740199ef0b8057c2c68a377fd3b4d42346deb (merge-base f3b7401)",
+    "repository": {
+      "name": "sentry-67876-flat"
+    },
+    "base": {
+      "sha": "f3b740199ef0b8057c2c68a377fd3b4d42346deb",
+      "ref": "f3b740199ef0b8057c2c68a377fd3b4d42346deb"
+    },
+    "head": {
+      "sha": "45d312513b38dc4940b37d3b1d53c71178fa5a3c",
+      "ref": "pr-67876-flat"
+    },
+    "title": "pr-67876-flat",
+    "description": "GitHub OAuth Security Enhancement",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "src/sentry/integrations/github/integration.py",
+      "src/sentry/web/frontend/pipeline_advancer.py",
+      "tests/sentry/integrations/github/test_integration.py"
+    ],
+    "reviewed": [
+      "src/sentry/integrations/github/integration.py",
+      "src/sentry/web/frontend/pipeline_advancer.py",
+      "tests/sentry/integrations/github/test_integration.py"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 402,
+      "severity": "blocker",
+      "topic": "security",
+      "confidence": "high",
+      "title": "OAuth state is a constant, so the callback has no CSRF protection",
+      "body": "`state = pipeline.signature` is an MD5 of the view class names (`pipeline/base.py:132-133`). Every user and session gets the same value, and the tests hardcode it.\n\nTo exploit it:\n1. The attacker installs the app on their own GitHub account and leaves it unlinked in Sentry, so the webhook records them as `sender`.\n2. They obtain their own OAuth `code` for this app.\n3. They get a victim who has a GitHub install pipeline open to visit `/extensions/github/setup/?code=<attacker code>&state=<constant>&installation_id=<attacker id>`.\n\nLine 399 stores the attacker's installation id and line 412 accepts the state. Line 438 records the attacker's login, so the ownership check at line 501 passes. The victim's Sentry organization is then linked to the attacker's GitHub installation. `PipelineAdvancerView` only checks that the session's pipeline is valid.\n\nGenerate a random per-pipeline value (`secrets.token_hex()`), store it with `bind_state(\"state\", ...)` and compare against `fetch_state(\"state\")`, as `OAuth2LoginView` and `OAuth2CallbackView` do (`identity/oauth2.py:245-252`, `325`).",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The OAuth step and its constant state were added by this diff.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "src/sentry/integrations/github/integration.py",
+          "line": 402
+        }
+      ],
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "`state` is `pipeline.signature`, an MD5 of the view class names only, so it is the same for every user and session. The advancer has `csrf_protect = False` and only validates the victim's session pipeline, so an attacker's code and installation_id are accepted by a victim whose pipeline is still at the OAuth step.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/pipeline/base.py",
+            "line": 132
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 412
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 503
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/web/frontend/pipeline_advancer.py",
+            "line": 27
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 503,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "KeyError (500) when the existing Integration has no `sender` metadata",
+      "body": "`integration.metadata[\"sender\"]` is not always present.\n- `build_integration` sets it only when `state` contains `sender` (line 376), which the webhook supplies and the UI pipeline never does.\n- `ensure_integration` then replaces the whole `metadata` (`integrations/pipeline.py:33-42`), so finishing a UI install also removes a `sender` the webhook had stored. `test_basic_flow` asserts metadata without it.\n\nUninstalling from an organization removes the `OrganizationIntegration` but leaves the `Integration` (`deletions/defaults/organizationintegration.py`). Installing that installation again reaches this line and raises `KeyError`. `installation.py:44` already guards for the missing key.\n\nHandle the missing `sender` explicitly. Also decide how these existing integrations prove ownership: rejecting them with the error page would stop them from ever being relinked. Keeping `sender` when the pipeline updates metadata covers only new installs.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The unguarded `metadata[\"sender\"]` access was added by this diff.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "src/sentry/integrations/github/integration.py",
+          "line": 503
+        }
+      ],
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "`sender` is stored only when the pipeline state has it (the webhook path), and `ensure_integration` replaces `metadata` wholesale. An active Integration with no organization link and no `sender` therefore raises KeyError at line 503.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 376
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/pipeline.py",
+            "line": 42
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/installation.py",
+            "line": 44
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 503
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 482,
+      "severity": "fix",
+      "topic": "security",
+      "confidence": "high",
+      "title": "Ownership is not checked when no Integration row exists yet",
+      "body": "On `Integration.DoesNotExist` the view calls `next_step()` without comparing `github_authenticated_user` to anything. This applies when the `installation.created` webhook has not arrived or failed, or the row was deleted.\n\nAny user with a GitHub account can then pass another account's `installation_id` in the setup URL. `build_integration` fetches it with the app's own credentials (lines 346-353) and links it to their organization.\n\nCheck with the user's access token that the installation is one they can access, for example through `GET /user/installations`. `GitHubEnterpriseIntegrationProvider.get_installation_info` already does this (`github_enterprise/integration.py:368-384`), and it does not depend on webhook timing.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "pre-existing",
+      "originReason": "The base also proceeded on `Integration.DoesNotExist` with a caller-supplied installation_id and no ownership check.",
+      "originEvidence": [
+        {
+          "snapshot": "base",
+          "path": "src/sentry/integrations/github/integration.py",
+          "line": 403
+        },
+        {
+          "snapshot": "base",
+          "path": "src/sentry/integrations/github/integration.py",
+          "line": 405
+        }
+      ],
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "When no Integration row exists, the view calls `next_step()` without using `github_authenticated_user`, and `build_integration` fetches the supplied installation with app credentials. The base had the same unchecked path, so the new ownership check is incomplete here rather than newly broken.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 482
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 353
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 403
+          }
+        ]
+      },
+      "tier": "Pre-existing",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 423,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "GitHub request failures during OAuth become a 500",
+      "body": "`safe_urlopen` is outside the `try`, which covers only reading and parsing the body. `get_user_info` at line 434 calls `raise_for_status()` (`identity/github/provider.py:16`) and is not caught either.\n\nA timeout, connection or SSL error on the token exchange, or a 401, 403 or 5xx from `/user`, raises out of the pipeline view instead of showing the install error page. `OAuth2CallbackView.exchange_token` catches `SSLError` and `ConnectionError` for the same request (`identity/oauth2.py:286-308`).\n\nCatch request and decode errors around both calls, log them, and return `error(...)`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "Both outbound calls were added by this diff.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "src/sentry/integrations/github/integration.py",
+          "line": 423
+        },
+        {
+          "snapshot": "head",
+          "path": "src/sentry/integrations/github/integration.py",
+          "line": 434
+        }
+      ],
+      "verification": {
+        "candidateId": "c4",
+        "status": "supported",
+        "reason": "`safe_urlopen` is called outside the `try`, and `get_user_info` calls `raise_for_status()` with no handler. Network errors or HTTP error responses from `/user` propagate out of the view instead of rendering the install error page.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 423
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/identity/github/provider.py",
+            "line": 16
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/identity/oauth2.py",
+            "line": 292
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/integrations/github/test_integration.py",
+      "line": 396,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "test_installation_not_found no longer reaches the not-found path",
+      "body": "The test sends `state=ddd023d87a913d5226e2a882c4c4cc05`, but the pipeline's signature is `9cae5e88803f35ed7970fc131e6e65d3`. The request fails the state check at `integration.py:412`, so the mocked 404 for the installation is never requested.\n\nThe expected text changed from \"The GitHub installation could not be found.\" to \"Invalid installation request.\", which hides this. The 404 handling in `build_integration` is now untested by this test.\n\nStub the OAuth calls, use the correct state, send the installation id again after OAuth, and restore the original assertion.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The diff added this state value and changed the expected message.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "tests/sentry/integrations/github/test_integration.py",
+          "line": 392
+        }
+      ],
+      "verification": {
+        "candidateId": "c5",
+        "status": "supported",
+        "reason": "The test sends state `ddd023d8...`, while the other tests show the signature is `9cae5e88...`. The request is rejected at the state check, so the mocked 404 installation lookup is never reached.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/integrations/github/test_integration.py",
+            "line": 235
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/integrations/github/test_integration.py",
+            "line": 392
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 412
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 356
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 503,
+      "severity": "consider",
+      "topic": "security",
+      "confidence": "medium",
+      "title": "Compare GitHub user ids rather than logins",
+      "body": "The webhook stores both `sender.id` and `sender.login` (`webhook.py:204-207`), but the ownership check compares logins only. A GitHub login can be renamed and later claimed by someone else, while the numeric id stays with the account. A renamed installer would be rejected, and whoever takes the old login would pass. Bind the authenticated user's `id` and compare it with `sender[\"id\"]`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The login-based ownership check was added by this diff.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "src/sentry/integrations/github/integration.py",
+          "line": 503
+        }
+      ],
+      "verification": {
+        "candidateId": "c6",
+        "status": "supported",
+        "reason": "The webhook stores both `sender.id` and `sender.login`, but only the login is bound and compared. A renamed installer would be rejected, and someone who claims the old login would pass.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/webhook.py",
+            "line": 205
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 438
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 503
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 141,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "medium",
+      "title": "`_(error_short)` drops these strings from translation extraction",
+      "body": "`makemessages` extracts only literals passed to the gettext functions. The short messages are now plain literals passed as `error_short` and translated through a variable, including the two that were previously written as `_(\"...\")`. They will drop out of the message catalog. Wrap each literal in `_()` at the call sites and in the default, and use `error_short` directly here.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The diff replaced the literal `_(\"...\")` calls with variable translation.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "src/sentry/integrations/github/integration.py",
+          "line": 141
+        }
+      ],
+      "verification": {
+        "candidateId": "c7",
+        "status": "supported",
+        "reason": "The short messages are now plain literals translated through `_(error_short)`, which `makemessages` cannot extract. Two of them are in the existing catalogs and no other source marks them, so the next extraction would drop them.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 141
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/locale/en/LC_MESSAGES/django.po",
+            "line": 879
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 390
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 421
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Start GitHub install: redirect to GitHub OAuth and handle the callback",
+      "location": "src/sentry/integrations/github/integration.py:401-439",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/integrations/github/integration.py:401-413",
+        "src/sentry/pipeline/base.py:132-133",
+        "src/sentry/identity/oauth2.py:245-252",
+        "src/sentry/identity/oauth2.py:325"
+      ],
+      "equivalent_path": "OAuth2LoginView and OAuth2CallbackView in src/sentry/identity/oauth2.py",
+      "before_after": "The sibling uses a random state stored in the pipeline. The new view uses the constant pipeline signature.",
+      "visible_effect": "The install popup goes to GitHub authorize, then to the app install page or on to completion.",
+      "failure_mode": "A forged callback is accepted. A state mismatch or a missing access token shows the install error page.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Exchange the OAuth code and fetch the GitHub user",
+      "location": "src/sentry/integrations/github/integration.py:423-438",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/integrations/github/integration.py:423-436",
+        "src/sentry/identity/github/provider.py:7-17",
+        "src/sentry/identity/oauth2.py:286-308"
+      ],
+      "equivalent_path": "OAuth2CallbackView.exchange_token",
+      "before_after": "The sibling catches SSL, connection and JSON errors. The new code catches only errors while reading and parsing the body.",
+      "visible_effect": "A network or HTTP error surfaces as a server error instead of the install error page.",
+      "failure_mode": "Uncaught request exception or HTTPError.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Verify that the authenticated GitHub user installed the app",
+      "location": "src/sentry/integrations/github/integration.py:475-507",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/integrations/github/integration.py:481-505",
+        "src/sentry/integrations/github/integration.py:376-377",
+        "src/sentry/integrations/pipeline.py:33-42",
+        "src/sentry/integrations/github_enterprise/integration.py:368-384"
+      ],
+      "equivalent_path": "User-access check in GitHubEnterpriseIntegrationProvider.get_installation_info",
+      "before_after": "Previously there was no check. Now logins are compared only when an active Integration already exists.",
+      "visible_effect": "A mismatch shows the error page. Missing sender metadata raises KeyError.",
+      "failure_mode": "The check is skipped when there is no Integration row, and crashes when sender is absent.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Render install failures through the shared error() helper",
+      "location": "src/sentry/integrations/github/integration.py:129-152",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/integrations/github/integration.py:129-152",
+        "src/sentry/templates/sentry/integrations/github-integration-failed.html:12-15"
+      ],
+      "equivalent_path": "The two inline render_to_response blocks it replaces",
+      "before_after": "Same template, payload shape and document_origin logic. The short message is now translated through a variable.",
+      "visible_effect": "The popup posts success:false to its opener and closes.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change adds a GitHub OAuth step and an installer check to the integration install flow. Two problems block merging. The OAuth `state` is the same constant for everyone, so a forged callback can link a victim's organization to an attacker's installation. The new check also raises `KeyError` for existing integrations without `sender` metadata, which includes those finished through the UI pipeline.\n\nAlso worth fixing: ownership is not checked when no Integration row exists, GitHub request failures become 500s, and `test_installation_not_found` now passes on a state mismatch instead of the 404 it is named for. The `pipeline_advancer.py` change does not alter behavior. No code or tests were run.",
+  "riskMap": {
+    "level": "high",
+    "floor": false,
+    "facts": [
+      {
+        "kind": "auth",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 412,
+        "why": "This state comparison is the only check that ties the GitHub OAuth callback to the flow that started it, and it compares against a constant."
+      },
+      {
+        "kind": "config-or-ci",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 394,
+        "why": "Installing the GitHub integration now needs github-app.client-id, client-secret and a matching OAuth callback URL on the GitHub App, and the two options have no default."
+      }
+    ],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 501,
+        "why": "Only the GitHub user recorded as the installer can link an existing installation, so other owners of the same GitHub organization are refused, and the team must decide whether that is intended."
+      }
+    ],
+    "pathReasons": [],
+    "readFirst": [
+      "src/sentry/integrations/github/integration.py",
+      "src/sentry/web/frontend/pipeline_advancer.py",
+      "tests/sentry/integrations/github/test_integration.py"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 297,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 32,
+      "costUsd": 0.42554070000000005
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "f3b740199ef0b8057c2c68a377fd3b4d42346deb"
+  },
+  "execution": {
+    "costUsdEstimate": 0.7629917,
+    "usage": {
+      "input": 32,
+      "output": 31663,
+      "cacheRead": 547327,
+      "cacheWrite": 156626
+    },
+    "calls": 3,
+    "callsWithOutput": 1,
+    "turns": 43,
+    "durationMs": 201256,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-6",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.2053028,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 402,
+        "title": "OAuth state is a constant, so the callback has no CSRF protection",
+        "topic": "security",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The OAuth step and its constant state were added by this diff.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 402
+          }
+        ],
+        "reason": "`state` is `pipeline.signature`, an MD5 of the view class names only, so it is the same for every user and session. The advancer has `csrf_protect = False` and only validates the victim's session pipeline, so an attacker's code and installation_id are accepted by a victim whose pipeline is still at the OAuth step.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/pipeline/base.py",
+            "line": 132
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 412
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 503
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/web/frontend/pipeline_advancer.py",
+            "line": 27
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 503,
+        "title": "KeyError (500) when the existing Integration has no `sender` metadata",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The unguarded `metadata[\"sender\"]` access was added by this diff.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 503
+          }
+        ],
+        "reason": "`sender` is stored only when the pipeline state has it (the webhook path), and `ensure_integration` replaces `metadata` wholesale. An active Integration with no organization link and no `sender` therefore raises KeyError at line 503.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 376
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/pipeline.py",
+            "line": 42
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/installation.py",
+            "line": 44
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 503
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 482,
+        "title": "Ownership is not checked when no Integration row exists yet",
+        "topic": "security",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "pre-existing",
+        "originReason": "The base also proceeded on `Integration.DoesNotExist` with a caller-supplied installation_id and no ownership check.",
+        "originEvidence": [
+          {
+            "snapshot": "base",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 403
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 405
+          }
+        ],
+        "reason": "When no Integration row exists, the view calls `next_step()` without using `github_authenticated_user`, and `build_integration` fetches the supplied installation with app credentials. The base had the same unchecked path, so the new ownership check is incomplete here rather than newly broken.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 482
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 353
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 403
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c4",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 423,
+        "title": "GitHub request failures during OAuth become a 500",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "Both outbound calls were added by this diff.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 423
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 434
+          }
+        ],
+        "reason": "`safe_urlopen` is called outside the `try`, and `get_user_info` calls `raise_for_status()` with no handler. Network errors or HTTP error responses from `/user` propagate out of the view instead of rendering the install error page.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 423
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/identity/github/provider.py",
+            "line": 16
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/identity/oauth2.py",
+            "line": 292
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c5",
+        "path": "tests/sentry/integrations/github/test_integration.py",
+        "line": 396,
+        "title": "test_installation_not_found no longer reaches the not-found path",
+        "topic": "tests",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The diff added this state value and changed the expected message.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/integrations/github/test_integration.py",
+            "line": 392
+          }
+        ],
+        "reason": "The test sends state `ddd023d8...`, while the other tests show the signature is `9cae5e88...`. The request is rejected at the state check, so the mocked 404 installation lookup is never reached.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/integrations/github/test_integration.py",
+            "line": 235
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/integrations/github/test_integration.py",
+            "line": 392
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 412
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 356
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c6",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 503,
+        "title": "Compare GitHub user ids rather than logins",
+        "topic": "security",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The login-based ownership check was added by this diff.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 503
+          }
+        ],
+        "reason": "The webhook stores both `sender.id` and `sender.login`, but only the login is bound and compared. A renamed installer would be rejected, and someone who claims the old login would pass.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/webhook.py",
+            "line": 205
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 438
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 503
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c7",
+        "path": "src/sentry/integrations/github/integration.py",
+        "line": 141,
+        "title": "`_(error_short)` drops these strings from translation extraction",
+        "topic": "cleanup",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The diff replaced the literal `_(\"...\")` calls with variable translation.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 141
+          }
+        ],
+        "reason": "The short messages are now plain literals translated through `_(error_short)`, which `makemessages` cannot extract. Two of them are in the existing catalogs and no other source marks them, so the next extraction would drop them.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 141
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/locale/en/LC_MESSAGES/django.po",
+            "line": 879
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 390
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/integrations/github/integration.py",
+            "line": 421
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 18,
+    "coveredHunks": 18,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "New imports for the OAuth step",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import additions only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "absolute_uri import",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import addition only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "New error message constant",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "A lazily translated literal.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "The short error strings are no longer extracted for translation",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:141"
+            ],
+            "why": "gettext is called on a variable.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "document_origin handling differs from the removed inline code",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:149-152"
+            ],
+            "why": "These lines keep the same active-organization and customer-domains condition and the same quoted URL or document.origin values.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "The new pipeline view also changes the GitHub Enterprise flow",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/integrations/github_enterprise/integration.py:328-336"
+            ],
+            "why": "The Enterprise subclass overrides get_pipeline_views, so it never includes OAuthLoginView.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "A constant OAuth state allows a forged callback",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:402",
+              "src/sentry/pipeline/base.py:132-133"
+            ],
+            "why": "The state is derived only from view class names.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Token exchange and user lookup errors are uncaught",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:423-436",
+              "src/sentry/identity/github/provider.py:16"
+            ],
+            "why": "Both calls can raise outside any handler.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "A denied or bad code proceeds without a token",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:431-432"
+            ],
+            "why": "A response without access_token returns the error page before any user lookup.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "metadata['sender'] raises KeyError for existing integrations",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:503",
+              "src/sentry/integrations/github/integration.py:376-377",
+              "src/sentry/integrations/pipeline.py:41-42"
+            ],
+            "why": "The UI pipeline stores metadata without sender.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The ownership check is skipped when no Integration exists",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:481-482"
+            ],
+            "why": "This branch advances without any comparison.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Ownership is compared by mutable login",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:501-504",
+              "src/sentry/integrations/github/webhook.py:204-207"
+            ],
+            "why": "A stable id is stored but not used.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The installation id is lost across the OAuth redirect",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/integrations/github/integration.py:398-399",
+              "src/sentry/integrations/github/integration.py:448-450"
+            ],
+            "why": "The id is bound before redirecting and read back from pipeline state when the query string lacks it.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "Removing FORWARD_INSTALL_FOR breaks an importer",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/web/frontend/pipeline_advancer.py:40-44"
+            ],
+            "why": "The only use is now the inline comparison, and a search of Python files found no other reference to the name.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "The forwarding condition changed behavior",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/web/frontend/pipeline_advancer.py:40-48"
+            ],
+            "why": "Equality with \"github\" matches the same providers as membership in the one-element list it replaces.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "Fixture import",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "json import",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H12",
+        "claims": [
+          {
+            "claim": "OAuth stubs match the production requests",
+            "disposition": "safe",
+            "evidence": [
+              "tests/sentry/integrations/github/test_integration.py:117-123",
+              "src/sentry/integrations/github/integration.py:426-435"
+            ],
+            "why": "The stub returns a form-encoded access_token and a login field, which are what the view parses and requires.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H13",
+        "claims": [
+          {
+            "claim": "The call index for the JWT header is wrong after adding OAuth calls",
+            "disposition": "safe",
+            "evidence": [
+              "tests/sentry/integrations/github/test_integration.py:238-258",
+              "src/sentry/integrations/github/integration.py:423-434"
+            ],
+            "why": "The token POST and user GET are made first, so index 2 is the first app-authenticated request.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H14",
+        "claims": [
+          {
+            "claim": "The another-org test does not reach the installed-elsewhere branch",
+            "disposition": "safe",
+            "evidence": [
+              "tests/sentry/integrations/github/test_integration.py:342-348"
+            ],
+            "why": "It completes OAuth and asserts the message specific to that branch.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H15",
+        "claims": [
+          {
+            "claim": "The retry step only adds the OAuth callback",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "One added request that mirrors the new flow.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H16",
+        "claims": [
+          {
+            "claim": "test_installation_not_found now fails on the state check, not on the 404",
+            "disposition": "finding",
+            "evidence": [
+              "tests/sentry/integrations/github/test_integration.py:388-396",
+              "src/sentry/integrations/github/integration.py:412-413"
+            ],
+            "why": "The state value does not match the signature.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The user mismatch test passes on a state failure instead of a login mismatch",
+            "disposition": "safe",
+            "evidence": [
+              "tests/sentry/integrations/github/test_integration.py:442-454"
+            ],
+            "why": "It sends the correct signature as state, so it gets past the state check with the stubbed token and user.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H17",
+        "claims": [
+          {
+            "claim": "The test adds the OAuth callback before the existing assertions",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "One added request that mirrors the new flow.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H18",
+        "claims": [
+          {
+            "claim": "The test adds the OAuth callback before asserting success",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "One added request that mirrors the new flow.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "standard",
+    "reason": "1 structural signal",
+    "signals": [
+      "state handling in src/sentry/integrations/github/integration.py"
+    ],
+    "maxSpecialists": 2,
+    "escalated": false,
+    "specialists": 0,
+    "breaks": 0,
+    "safe": 0,
+    "cannotTell": 0,
+    "playbooks": [],
+    "costUsd": 0.1321482,
+    "status": "the lead asked for no specialist"
+  }
+}

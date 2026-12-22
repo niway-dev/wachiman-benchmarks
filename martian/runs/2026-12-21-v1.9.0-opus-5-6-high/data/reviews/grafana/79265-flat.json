@@ -1,0 +1,293 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-79265-flat` of grafana-79265-flat against 7ddcd0c9611882858701f4f876fb8e449fe73980 (merge-base 7ddcd0c)",
+    "repository": {
+      "name": "grafana-79265-flat"
+    },
+    "base": {
+      "sha": "7ddcd0c9611882858701f4f876fb8e449fe73980",
+      "ref": "7ddcd0c9611882858701f4f876fb8e449fe73980"
+    },
+    "head": {
+      "sha": "1ac848883795d232d69850166dd2016fc9162aef",
+      "ref": "pr-79265-flat"
+    },
+    "title": "pr-79265-flat",
+    "description": "Anonymous: Add configurable device limit",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "packages/grafana-data/src/types/config.ts",
+      "packages/grafana-runtime/src/config.ts",
+      "pkg/api/dtos/frontend_settings.go",
+      "pkg/api/frontendsettings.go",
+      "pkg/services/anonymous/anonimpl/anonstore/database.go",
+      "pkg/services/anonymous/anonimpl/anonstore/database_test.go",
+      "pkg/services/anonymous/anonimpl/api/api.go",
+      "pkg/services/anonymous/anonimpl/client.go",
+      "pkg/services/anonymous/anonimpl/impl.go",
+      "pkg/services/anonymous/anonimpl/impl_test.go",
+      "pkg/setting/setting.go"
+    ],
+    "reviewed": [
+      "packages/grafana-data/src/types/config.ts",
+      "packages/grafana-runtime/src/config.ts",
+      "pkg/api/dtos/frontend_settings.go",
+      "pkg/api/frontendsettings.go",
+      "pkg/services/anonymous/anonimpl/anonstore/database_test.go",
+      "pkg/services/anonymous/anonimpl/anonstore/database.go",
+      "pkg/services/anonymous/anonimpl/api/api.go",
+      "pkg/services/anonymous/anonimpl/client.go",
+      "pkg/services/anonymous/anonimpl/impl_test.go",
+      "pkg/services/anonymous/anonimpl/impl.go",
+      "pkg/setting/setting.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "pkg/services/anonymous/anonimpl/impl.go",
+      "line": 147,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A rejected device is let in on its next request",
+      "body": "The device limit only rejects one request per device per cache window. `tagDeviceUI` writes the device key to `localCache` at line 87, before it calls `CreateOrUpdateDevice` at line 93, and nothing removes the key on error.\n\nWith `device_limit = 1` and one active device, a second device sends two requests:\n1. The first gets `ErrDeviceLimitReached`, and `client.go:45` rejects it.\n2. The second finds the key at line 83, so `tagDeviceUI` returns nil and `Authenticate` returns a full anonymous identity.\n\nThe device then has access for up to 29 minutes (the cache TTL, line 42) without being stored or counted. The frontend sends the device header on every API call once the fingerprint is loaded (`backend_srv.ts:159-161`), so a normal page load gets past the limit by itself.\n\nThe same ordering loses devices when the write fails for another reason. The write now uses the request context, so a request the browser aborts leaves the key cached and the device uncounted.\n\nSet the cache key only after `CreateOrUpdateDevice` succeeds, or delete it on error. Add a test that calls `TagDevice` twice for an over-limit device and expects `ErrDeviceLimitReached` both times.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/setting/setting.go",
+      "line": 1654,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "GF_AUTH_ANONYMOUS_DEVICE_LIMIT is silently ignored because the key is not in defaults.ini",
+      "body": "`device_limit` is read here but was not added to `[auth.anonymous]` in `conf/defaults.ini` (lines 581-592). The environment override loop only visits keys that already exist in the parsed file (`setting.go:690-694`), and `applyCommandLineProperties` does the same (lines 803-808).\n\nAn admin who sets only `GF_AUTH_ANONYMOUS_DEVICE_LIMIT=100`, or `cfg:auth.anonymous.device_limit=100`, gets 0. That means no limit, with no warning. The other four keys in this section work through env vars because they are in `defaults.ini`.\n\nAdd `device_limit =` with a comment to `conf/defaults.ini`, and the commented equivalent to `conf/sample.ini`. The option is also missing from the anonymous authentication docs (`docs/sources/setup-grafana/configure-security/configure-authentication/grafana/index.md:66-77`), so users have no way to discover it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/anonymous/anonimpl/anonstore/database.go",
+      "line": 84,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Retrying the UPDATE prepends the query to args a second time",
+      "body": "`args` is captured from the outer scope and reassigned inside the callback. `WithDbSession` runs the callback again on SQLite `ErrLocked`/`ErrBusy` when `query_retries` is above 0 (`session.go:86-102`). The second run then calls `Exec(query, query, clientIP, ...)`, which passes seven arguments for six placeholders. The retry fails, so the device's `updated_at` is not refreshed.\n\n`query_retries` defaults to 0 (`conf/defaults.ini:161`), so this only affects installs that turned retries on. Build the slice once outside the callback, or use a local variable inside it. The existing upsert at line 150 has the same pattern.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/anonymous/anonimpl/anonstore/database.go",
+      "line": 110,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Count and insert are not atomic, so concurrent new devices can exceed the limit",
+      "body": "`CountDevices` and the later upsert run in separate sessions with no transaction or lock. If several new devices arrive while the count is `limit - 1`, each one reads a count below the limit and each one inserts. The same happens across instances in an HA setup.\n\nThe overshoot then stays, because all of those devices are now known and `updateDevice` keeps refreshing them. If the limit is meant to be approximate, say so in the setting's description. If it is meant to be strict, the check and the insert need to be a single atomic step.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/anonymous/anonimpl/client.go",
+      "line": 44,
+      "severity": "consider",
+      "topic": "security",
+      "confidence": "high",
+      "title": "Requests without the device header are never limited",
+      "body": "`TagDevice` returns nil when `X-Grafana-Device-Id` is missing (`impl.go:119-122`) or when the IP cannot be parsed (`impl.go:126-129`). `Authenticate` then grants the anonymous identity without checking the limit. Any script or non-browser client gets past the limit by leaving the header out.\n\nThe Grafana UI also sends early requests without the header, because the fingerprint is loaded asynchronously (`backend_srv.ts:95-99`, `159`). Rejecting requests with no header would therefore break normal page loads.\n\nThe setting works as a usage cap for browsers, not as access control. Document it that way so admins do not rely on it to restrict access.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/anonymous/anonimpl/client.go",
+      "line": 44,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Device tagging now blocks anonymous requests even when no limit is set",
+      "body": "Tagging used to run in a goroutine with its own two-minute timeout. It now runs inline for every install, including the default `device_limit = 0`, where its result cannot change the outcome. On each cache miss, the anonymous request waits for the upsert, plus a `COUNT` when a limit is set. No timeout is applied here.\n\nOnly the limited case needs the synchronous result. Keeping the background path when `a.cfg.AnonymousDeviceLimit == 0` would leave existing installs unchanged.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/anonymous/anonimpl/anonstore/database.go",
+      "line": 18,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Users over the limit get a generic 401 with no reason",
+      "body": "`ErrDeviceLimitReached` is a plain `fmt.Errorf`. The context handler stores it in `LookupTokenErr` (`contexthandler.go:124`), and `notAuthorized` passes it to `WriteErrOrFallback` (`middleware/auth.go:39`). That function only exposes the message of an `errutil.Error` (`model.go:117-125`); anything else falls back to \"Unauthorized\".\n\nThe first HTML request has no device header, so the page loads and then its API calls fail with \"Unauthorized\". Nothing tells the visitor that the device limit is the cause or that signing in would help.\n\nDefining it with `errutil.Unauthorized(\"anonymous.device-limit-reached\", ...)` and a public message, as `authnimpl/service.go:46-47` does for its errors, would show the reason. It would also let `errorLogFunc` use the error's own log level instead of logging every rejected request at Warn.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/anonymous/anonimpl/anonstore/database_test.go",
+      "line": 51,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "The new test covers only one rejected insert",
+      "body": "This test checks that a second device is rejected once at the store level. These behaviours have no test:\n- A known device can still refresh itself when the limit is reached. This is the purpose of `updateDevice`, and its success path is never run.\n- `TagDevice` keeps rejecting an over-limit device on repeat requests. It currently does not, because of the cache order in `tagDeviceUI`.\n- `Anonymous.Authenticate` returns an error for `ErrDeviceLimitReached` but still succeeds for other tagging errors. `anontest.FakeService.TagDevice` always returns nil and ignores `ExpectedError` (`anontest/fake.go:23-25`), so the fake needs a small change first.\n\nThe second device is also named \"keep\", copied from the deletion test, although here it is the one being rejected.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/anonymous/anonimpl/anonstore/database.go",
+      "line": 52,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "The Wire registration for ProvideAnonDBStore is now dead",
+      "body": "`ProvideAnonymousDeviceService` now builds the store itself (`impl.go:43`), but `pkg/server/wire.go:374-375` still registers `ProvideAnonDBStore` and binds `AnonStore` to it. The constructor now needs a bare `int64`, which is not something Wire should inject. The next service that asks for `anonstore.AnonStore` will either fail Wire generation or get a second store.\n\nRemove those two lines. Alternatively, take `*setting.Cfg` here instead of an `int64` and keep injecting the store, which would also avoid changing the service's constructor.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/anonymous/anonimpl/anonstore/database.go",
+      "line": 16,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "The 30-day window is defined three times",
+      "body": "`anonymousDeviceExpiration` is declared here and again in `api/api.go:18`, and `impl.go:25` still has `thirtyDays` with the same value for the usage stats. The limit, the device list and the reported count must all use the same window, or admins will see a count that does not match what is enforced. Export one constant from `anonstore`, which both other packages already import.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/grafana-runtime/src/config.ts",
+      "line": 97,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "anonymousDeviceLimit has type undefined instead of number | undefined",
+      "body": "Without an annotation, TypeScript infers the type `undefined` for this property under strict null checks. Code that reads `config.anonymousDeviceLimit` from `@grafana/runtime` cannot use it as a number, although the backend always sends one (`frontend_settings.go:195`). Nothing reads it yet, so nothing breaks today.\n\nDeclare it as `anonymousDeviceLimit: number | undefined = undefined;`, the way `loginError` is declared at line 85.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "An anonymous request carrying a device ID is checked against the device limit during authentication",
+      "location": "pkg/services/anonymous/anonimpl/client.go:44",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/anonymous/anonimpl/client.go:44-50",
+        "pkg/services/anonymous/anonimpl/impl.go:80-98",
+        "pkg/services/anonymous/anonimpl/impl.go:42",
+        "pkg/services/authn/authnimpl/service.go:199-222",
+        "pkg/services/contexthandler/contexthandler.go:116-131",
+        "pkg/middleware/auth.go:37-41",
+        "pkg/services/contexthandler/model/model.go:104-153",
+        "public/app/core/services/backend_srv.ts:159-162"
+      ],
+      "equivalent_path": "The previous code tagged the device in a goroutine with a separate two-minute context and never rejected the request.",
+      "before_after": "Tagging now runs inline on the request context. ErrDeviceLimitReached rejects the request; any other error is logged and the request continues. The cache key is still set before the write, so the rejection does not repeat.",
+      "visible_effect": "The first over-limit API call returns a generic 401. Later calls within the cache TTL succeed because the key is already cached.",
+      "failure_mode": "A failed or aborted write leaves the key cached, so the device is neither counted nor checked again for up to 29 minutes. Reported as a blocker.",
+      "evidence_checked": true
+    },
+    {
+      "action": "When the limit is reached, the store only updates devices that were active in the last 30 days",
+      "location": "pkg/services/anonymous/anonimpl/anonstore/database.go:109",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/anonymous/anonimpl/anonstore/database.go:73-118",
+        "pkg/services/anonymous/anonimpl/anonstore/database.go:158-166",
+        "pkg/services/sqlstore/sqlstore.go:287",
+        "pkg/services/sqlstore/session.go:86-128",
+        "conf/defaults.ini:161"
+      ],
+      "equivalent_path": "The existing upsert in CreateOrUpdateDevice",
+      "before_after": "Below the limit the upsert is unchanged. At the limit, updateDevice refreshes a row inside the 30-day window and returns ErrDeviceLimitReached when no row matches. MySQL reports matched rows because the connection uses clientFoundRows=true, so an unchanged row is not mistaken for a missing one.",
+      "visible_effect": "Known active devices keep access; new or expired devices are rejected.",
+      "failure_mode": "The count and the insert are not atomic, so concurrent new devices can exceed the limit. On a SQLite lock retry, args is prepended twice and the update fails.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Read device_limit from the auth.anonymous section",
+      "location": "pkg/setting/setting.go:1654",
+      "status": "closed",
+      "evidence": [
+        "pkg/setting/setting.go:1649-1654",
+        "pkg/setting/setting.go:690-694",
+        "pkg/setting/setting.go:797-812",
+        "pkg/setting/setting.go:916-923",
+        "conf/defaults.ini:581-592"
+      ],
+      "equivalent_path": "The sibling keys enabled, org_name, org_role and hide_version in the same section",
+      "before_after": "The sibling keys exist in defaults.ini, so environment and command-line overrides reach them. device_limit does not, so it only works when set in a config file.",
+      "visible_effect": "With only the environment variable set, the limit stays 0 and anonymous access is unlimited.",
+      "failure_mode": "Silent: no log line reports the ignored variable.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Expose the device limit in the frontend settings",
+      "location": "pkg/api/frontendsettings.go:198",
+      "status": "closed",
+      "evidence": [
+        "pkg/api/frontendsettings.go:197-198",
+        "pkg/api/dtos/frontend_settings.go:194-195",
+        "packages/grafana-data/src/types/config.ts:199-200",
+        "packages/grafana-runtime/src/config.ts:96-97"
+      ],
+      "equivalent_path": "AnonymousEnabled, which is copied from the same config on the line above",
+      "before_after": "The new field follows the same path from Cfg to the DTO to the boot config. The runtime class declares it without a type annotation.",
+      "visible_effect": "None yet; no frontend code reads the value.",
+      "evidence_checked": true
+    },
+    {
+      "action": "The anonymous service builds its own device store",
+      "location": "pkg/services/anonymous/anonimpl/impl.go:43",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/anonymous/anonimpl/impl.go:36-61",
+        "pkg/services/anonymous/anonimpl/anonstore/database.go:52-54",
+        "pkg/server/wire.go:374-375",
+        "pkg/server/wireexts_oss.go:55"
+      ],
+      "equivalent_path": "The store was previously injected by Wire",
+      "before_after": "The service and the devices API share the one store built here. The old Wire registration remains but has no consumer.",
+      "visible_effect": "None at runtime.",
+      "failure_mode": "A future consumer of anonstore.AnonStore would hit the leftover registration, whose constructor now needs an int64.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "This pull request adds a `device_limit` setting for anonymous access, but the limit does not hold. An over-limit device is rejected once and then let in on its next request, because its key is cached before the limit is checked. That needs fixing before merge.\n\n`GF_AUTH_ANONYMOUS_DEVICE_LIMIT` is also silently ignored, because the new key is missing from `conf/defaults.ini`.\n\nThe remaining points are optional: concurrent requests can exceed the limit, requests without the device header skip it, rejected users see only \"Unauthorized\", and the tests cover a single rejected insert. I read the code but did not build it or run any tests.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 11,
+      "lines": 142,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 38,
+      "costUsd": 1.2517176
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "7ddcd0c9611882858701f4f876fb8e449fe73980"
+  },
+  "execution": {
+    "costUsdEstimate": 1.2517176,
+    "usage": {
+      "input": 10,
+      "output": 14764,
+      "cacheRead": 286388,
+      "cacheWrite": 112390
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 38,
+    "durationMs": 133563,
+    "stop": "complete",
+    "notices": []
+  }
+}

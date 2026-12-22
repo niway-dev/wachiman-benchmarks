@@ -1,0 +1,214 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-14943` of cal.com-14943 against 917c7b0764f4c6bfdca95db2c5f73dbfdbe11757 (merge-base 917c7b0)",
+    "repository": {
+      "name": "cal.com-14943"
+    },
+    "base": {
+      "sha": "917c7b0764f4c6bfdca95db2c5f73dbfdbe11757",
+      "ref": "917c7b0764f4c6bfdca95db2c5f73dbfdbe11757"
+    },
+    "head": {
+      "sha": "c790227e0cda780e6fea9bb03af27948d9e286b9",
+      "ref": "pr-14943"
+    },
+    "title": "pr-14943",
+    "description": "feat: atoms team booking (#14525)\nfix: add prisma client generated types to atoms package (#14916)\nfeat: cal-3452 parameter for impersonation  (#14605)\nAsync scalars & less queries due to grouping (#14904)\nfeat: redirect after booking: option to forward parameters (#14235)\nchore: Release/v4.0.7 (#14933)\nfix: pass query params to dynamic meetings (#14920)\nfeat: Added admin-api page (#14890)\nfeat: handleCreateBooking for platform booker (#14939)\nfix: redis cache key overlap (#14938)\nfeat: Redirect when event type does not match booking type (#14460)\nchore: Update PR template to include more mandatory tasks (#14941)\nadd retry count to workflow reminder\nadd logic to for retry count\nMerge branch 'main' into fix/add-retry-count-workflow-reminder\nMerge branch 'main' into fix/add-retry-count-workflow-reminder\nMerge branch 'main' into fix/add-retry-count-workflow-reminder\nMerge branch 'main' into fix/add-retry-count-workflow-reminder\nMerge branch 'main' into fix/add-retry-count-workflow-reminder",
+    "author": "Udit Takkar"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "packages/features/ee/workflows/api/scheduleSMSReminders.ts",
+      "packages/prisma/migrations/20240508134359_add_retry_count_to_workflow_reminder/migration.sql",
+      "packages/prisma/schema.prisma"
+    ],
+    "reviewed": [
+      "packages/prisma/migrations/20240508134359_add_retry_count_to_workflow_reminder/migration.sql",
+      "packages/prisma/schema.prisma",
+      "packages/features/ee/workflows/api/scheduleSMSReminders.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/features/ee/workflows/api/scheduleSMSReminders.ts",
+      "line": 40,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Two failed cron runs permanently delete reminders that are still up to 7 days away",
+      "body": "The cron runs every 15 minutes (`.github/workflows/cron-scheduleSMSReminders.yml:8`) and tries every unscheduled reminder due in the next 7 days (line 53). Any exception adds 1 to `retryCount`, with no backoff and no check on the kind of error. Two failures bring it to 2, and the next run deletes the row through `retryCount > 1`.\n\nFailing input: Twilio is unreachable, or its credentials are missing (`createTwilioClient` throws, `twilioProvider.ts:15`), for two consecutive runs. Every pending SMS reminder due within 7 days is then hard-deleted about 30 minutes after the first failure, and those SMS are never sent. The only trace is a generic `console.log` that does not name the reminder. Before this change the rows stayed and were retried until `scheduledDate`, so a short outage cost nothing.\n\nSuggestion: count only permanent per-recipient errors (such as an invalid number), or space the attempts across the time left before `scheduledDate`. When giving up, exclude the row from the `findMany` instead of deleting it, and log the reminder id.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/api/scheduleSMSReminders.ts",
+      "line": 184,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A temporary SMS lock counts as a failed attempt, so reminders are deleted before an admin can unlock",
+      "body": "Outside an exception, `scheduleSMS` returns a falsy value only when the user or team is locked for SMS sending (`twilioProvider.ts:92-95`). This `else` therefore runs only for locked accounts, and it treats the lock as a delivery failure.\n\nThe lock is reversible: admins clear it through `setSMSLockState.handler.ts:24` and `:58`. With this change, an account locked for two cron runs (about 15 to 30 minutes) has all its reminders due in the next 7 days deleted by the following run. Unlocking it afterwards does not bring them back, and nobody is told. Previously they were scheduled on the first run after the unlock.\n\nDrop this `else` branch, or have `scheduleSMS` report the locked state so it does not use up a retry.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/api/scheduleSMSReminders.ts",
+      "line": 190,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Unguarded update in the catch block can abort the whole batch and hide the original error",
+      "body": "The `catch` now awaits a Prisma `update` that can itself throw, and nothing inside the loop catches that. Prisma's `update` rejects when the row no longer exists, and rows do get deleted while this loop runs: cancelling a booking calls `deleteScheduledSMSReminder` (`handleCancelBooking.ts:458`), which deletes the reminder (`smsReminderManager.ts:251`).\n\nIf that happens after the `findMany`, the update at line 169 or 179 throws, then this one throws for the same missing row. The error leaves the `for` loop, `defaultHandler` returns a 500, and every remaining reminder is skipped for that run. Reminders close to their send time may miss it. The original error is also lost, because the `console.log` comes after the failing await. Before this change the catch only logged, and the loop went on.\n\nLog first, then make the write non-throwing: use `updateMany({ where: { id: reminder.id }, ... })`, which tolerates a missing row, inside its own try/catch for database errors.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/api/scheduleSMSReminders.ts",
+      "line": 39,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "The retryCount delete is not limited to SMS reminders",
+      "body": "The second `OR` branch has no `method` filter, so this SMS cron deletes any `WorkflowReminder` with `retryCount > 1`, including EMAIL and WHATSAPP rows. Today only this file increments `retryCount`, so no other row matches yet. The column is on the shared model, though, and as soon as the email or WhatsApp cron starts using it, this job will silently delete their reminders. The sibling crons both scope their `deleteMany` by method (`scheduleEmailReminders.ts:66`, `scheduleWhatsappReminders.ts:25`).\n\nMove `method: WorkflowMethods.SMS` out of the `OR` so it applies to both branches.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/api/scheduleSMSReminders.ts",
+      "line": 195,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "medium",
+      "title": "Use an atomic increment for retryCount",
+      "body": "`reminder.retryCount + 1` writes a value read by the `findMany` at the start of the run. The loop awaits Twilio once per reminder, and nothing in the handler prevents a second invocation from overlapping. Two overlapping runs that both fail would record one attempt instead of two. `retryCount: { increment: 1 }` avoids the stale read, and it also removes the need to select `retryCount` and widen the cast on line 60. The same applies to line 184.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/api/scheduleSMSReminders.ts",
+      "line": 38,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "The new delete-after-retries logic has no test",
+      "body": "I found no test file that references this cron handler, and this change makes it delete user reminders based on a counter. Useful cases: a reminder that fails once and then succeeds, one that reaches the limit, a locked account, a row deleted in the middle of the loop, and an EMAIL or WHATSAPP row that must survive the SMS cleanup.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Delete reminders whose retryCount is greater than 1 at the start of each SMS cron run",
+      "location": "packages/features/ee/workflows/api/scheduleSMSReminders.ts:29",
+      "status": "closed",
+      "evidence": [
+        "packages/features/ee/workflows/api/scheduleSMSReminders.ts:29-45",
+        "packages/features/ee/workflows/api/scheduleSMSReminders.ts:48-60",
+        "packages/features/ee/workflows/api/scheduleEmailReminders.ts:64-71",
+        "packages/features/ee/workflows/api/scheduleWhatsappReminders.ts:23-30",
+        ".github/workflows/cron-scheduleSMSReminders.yml:8"
+      ],
+      "equivalent_path": "The deleteMany in the email and WhatsApp crons, which is scoped by method and only removes reminders whose date has passed.",
+      "before_after": "The siblings filter by method and by a past scheduledDate. The new branch filters by neither, so it removes future reminders, and would remove other methods' rows if they ever carried a count.",
+      "visible_effect": "The attendee or organizer never receives the SMS. Nothing in the handler reports the deletion.",
+      "failure_mode": "After two failed runs 15 minutes apart, a reminder up to 7 days away is permanently lost. Reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Increment retryCount when scheduleSMS returns nothing",
+      "location": "packages/features/ee/workflows/api/scheduleSMSReminders.ts:179",
+      "status": "closed",
+      "evidence": [
+        "packages/features/ee/workflows/lib/reminders/providers/twilioProvider.ts:79-114",
+        "packages/features/ee/workflows/api/scheduleWhatsappReminders.ts:100-110",
+        "packages/trpc/server/routers/viewer/admin/setSMSLockState.handler.ts:16-64",
+        "packages/features/ee/workflows/api/scheduleSMSReminders.ts:168-187"
+      ],
+      "equivalent_path": "The WhatsApp cron calls the same scheduleSMS and does nothing when the result is falsy, so the row is retried on the next run.",
+      "before_after": "scheduleSMS returns undefined only for a locked user or team. The sibling keeps the row untouched; the new path spends one of two attempts.",
+      "visible_effect": "None while the account is locked. After an admin unlocks it, the reminders are already gone.",
+      "failure_mode": "Silent loss of reminders for accounts locked for two or more runs. Reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Increment retryCount from the catch block",
+      "location": "packages/features/ee/workflows/api/scheduleSMSReminders.ts:190",
+      "status": "closed",
+      "evidence": [
+        "packages/features/ee/workflows/api/scheduleSMSReminders.ts:189-199",
+        "packages/features/ee/workflows/api/scheduleWhatsappReminders.ts:112-114",
+        "packages/features/ee/workflows/api/scheduleEmailReminders.ts:300-302",
+        "packages/lib/server/defaultHandler.ts:17-23",
+        "packages/features/bookings/lib/handleCancelBooking.ts:454-461",
+        "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts:245-259"
+      ],
+      "equivalent_path": "The catch blocks in the WhatsApp and email crons, which only log and let the loop continue.",
+      "before_after": "The siblings cannot throw from their catch. The new code awaits a database write before logging, and that write can reject.",
+      "visible_effect": "The cron call returns a 500 and the remaining reminders wait for the next run.",
+      "failure_mode": "If the row was deleted during the run, or the database errors, the rejection escapes the loop to defaultHandler and the original error is not logged. Reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Bound on the whole retry loop",
+      "location": "packages/features/ee/workflows/api/scheduleSMSReminders.ts:67",
+      "status": "open",
+      "evidence": [
+        "packages/features/ee/workflows/api/scheduleSMSReminders.ts:48-67",
+        "packages/features/ee/workflows/api/scheduleSMSReminders.ts:158-199",
+        "packages/features/ee/workflows/api/scheduleWhatsappReminders.ts:49-115",
+        ".github/workflows/cron-scheduleSMSReminders.yml:16-23"
+      ],
+      "equivalent_path": "The WhatsApp cron uses the same sequential loop with no overall deadline.",
+      "before_after": "Attempts per reminder are now limited to two, plus the existing scheduledDate limit. Within one run the reminders are processed one after another with no deadline or page size, and each failure now adds a database write.",
+      "visible_effect": "No user waits on this call. If the run is cut off, later reminders wait for the next run.",
+      "failure_mode": "If Twilio hangs instead of failing, the run lasts one client timeout per reminder. The handler sets no limit of its own.",
+      "open_question": "What are the Twilio client's per-request timeout and the hosting platform's function limit? The Twilio package is not installed in this checkout, and I found no maxDuration setting in apps/web.",
+      "candidates": [
+        "node_modules/twilio/lib/base/RequestClient.js",
+        "apps/web/vercel.json"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR adds `WorkflowReminder.retryCount` and makes the SMS cron delete reminders after two failed attempts. The migration and the schema match, and adding the column with a default of 0 is safe for existing rows.\\n\\nThe main problem is how quickly and how broadly it gives up. The cron runs every 15 minutes, so a Twilio outage spanning two runs permanently deletes every pending SMS reminder due in the next 7 days. A temporary SMS lock uses up attempts in the same way, even though an admin can lift it. The new write in the `catch` block can also throw, which stops the rest of the batch and hides the original error.\\n\\nSmaller points: the new delete condition is not limited to SMS, the counter is not incremented atomically, and I found no tests for this handler. This was a read-only review; nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 44,
+      "maxRisk": 6,
+      "status": "reviewed",
+      "turns": 28,
+      "costUsd": 0.6714978
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "917c7b0764f4c6bfdca95db2c5f73dbfdbe11757"
+  },
+  "execution": {
+    "costUsdEstimate": 0.6714978,
+    "usage": {
+      "input": 10,
+      "output": 9900,
+      "cacheRead": 145569,
+      "cacheWrite": 55543
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 28,
+    "durationMs": 84733,
+    "stop": "complete",
+    "notices": []
+  }
+}

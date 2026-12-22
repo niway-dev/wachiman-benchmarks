@@ -1,0 +1,1182 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-97529-flat` of grafana-97529-flat against 871af07203177ce59a24e742107119409274f48a (merge-base 871af07)",
+    "repository": {
+      "name": "grafana-97529-flat"
+    },
+    "base": {
+      "sha": "871af07203177ce59a24e742107119409274f48a",
+      "ref": "871af07203177ce59a24e742107119409274f48a"
+    },
+    "head": {
+      "sha": "55a3ddf1a886899dd136e18397bf7a655629d609",
+      "ref": "pr-97529-flat"
+    },
+    "title": "pr-97529-flat",
+    "description": "Unified Storage Performance Optimizations",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "pkg/server/module_server_test.go",
+      "pkg/storage/unified/resource/search.go",
+      "pkg/storage/unified/resource/server.go",
+      "pkg/storage/unified/search/bleve.go",
+      "pkg/storage/unified/sql/backend.go"
+    ],
+    "reviewed": [
+      "pkg/storage/unified/resource/search.go",
+      "pkg/storage/unified/resource/server.go",
+      "pkg/storage/unified/search/bleve.go",
+      "pkg/storage/unified/sql/backend.go",
+      "pkg/server/module_server_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "pkg/storage/unified/search/bleve.go",
+      "line": 137,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Concurrent builds of one key can leave the older index cached and lose documents",
+      "body": "`BuildIndex` now locks only the map write. `GetIndex` therefore returns nil for the whole duration of a build, and nothing else deduplicates builds (`getOrCreateIndex`, search.go:292-298). Before this change, `GetIndex` blocked on `cacheMu` while a build was running.\n\nSequence for a namespace/kind that is not cached yet:\n1. A `Search` request starts build A, which lists storage.\n2. Object X is created.\n3. The watch goroutine handles X's event (search.go:237), gets nil from `GetIndex` and starts build B, which includes X.\n4. B stores its index and writes X to it.\n5. A finishes afterwards and overwrites `b.cache[key]` with its older snapshot.\n\nX is then missing from search results, with no error, until something else rewrites it or the process restarts. The same race makes two first-time searches do the full listing twice and add to `IndexedKinds` twice (search.go:368). If `index_file_threshold` is below the lazy build's size of 10, both builds also call `bleve.New` on the same directory.\n\nFix: deduplicate builds per key, for example with `singleflight` or a per-key lock that covers both the cache check and the build. That keeps different keys building in parallel.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The base held the write lock across the whole build, so GetIndex waited for an in-progress build.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "pkg/storage/unified/search/bleve.go",
+          "line": 137
+        },
+        {
+          "snapshot": "base",
+          "path": "pkg/storage/unified/search/bleve.go",
+          "line": 88
+        }
+      ],
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "BuildIndex now locks only the map write, and getOrCreateIndex has no per-key dedup or re-check. A watch event during a lazy build can therefore start a second build, and the older snapshot can then overwrite the newer cached index. In the base, GetIndex blocked on cacheMu for the whole build.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 60
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 138
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 292
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 237
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 88
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/resource/search.go",
+      "line": 216,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "TotalDocs reads the index cache without a lock while builds can write it",
+      "body": "`bleveBackend.TotalDocs` ranges over `b.cache` without taking `cacheMu` (bleve.go:146). This new call runs after the watch goroutine has started (search.go:207-213). An event for a key that is not cached makes that goroutine call `BuildIndex`, which writes the map (bleve.go:138). If the two overlap, Go aborts the process with `concurrent map iteration and map write`.\n\nThe metrics collector already calls `TotalDocs` the same way (bleve_index_metrics.go:96), so a scrape during a lazy build hits the same race.\n\nFix: take `b.cacheMu.RLock()` in `TotalDocs`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The base init did not call TotalDocs after starting the watch goroutine.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "pkg/storage/unified/resource/search.go",
+          "line": 216
+        }
+      ],
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "TotalDocs ranges over b.cache without cacheMu. The new log call at search.go:216 runs after the event goroutine has started, and that goroutine can call BuildIndex and write the map. The metrics collector had the same unlocked read before, but this call adds a new path.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 146
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 207
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 216
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/bleve_index_metrics.go",
+            "line": 96
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 216
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/resource/search.go",
+      "line": 190,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Index builds now run in parallel while sharing `err` and `totalBatchesIndexed`",
+      "body": "`BuildIndex` used to hold `cacheMu` for the whole build, so the `errgroup` workers built one at a time. They now overlap. Every worker assigns the outer `err` and then returns it, and increments `totalBatchesIndexed` without synchronization.\n\nA successful worker can overwrite a failed worker's `err` between the assignment and the return, so `group.Wait()` misses the failure. Declare `err` locally with `_, _, err := s.build(...)`, and make the counter atomic or use `len(stats)`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "The errgroup workers share the outer err and increment totalBatchesIndexed without synchronization, so one worker can overwrite another's error before returning it. The base had the same unsynchronized lines, but removing the build-wide lock lets the builds overlap and widens the window.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 189
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 190
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 191
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 88
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "outside"
+    },
+    {
+      "path": "pkg/storage/unified/resource/server.go",
+      "line": 258,
+      "severity": "consider",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "A search index error now aborts server startup; does a restart with file indexes still boot?",
+      "body": "With eager `Init`, any error from `search.init` makes `NewResourceServer` fail. `sql.NewResourceServer` passes that error up to startup. Before, the same error was cached by `once` and returned on each request.\n\nOne case to check: kinds above `index_file_threshold` are built with `bleve.New(dir, ...)` (bleve.go:97-98), and I found nothing that removes `dir` on shutdown or startup. As far as I know, `bleve.New` fails when the path already exists, though I could not read the library here. If so, a restart with unified search enabled and the same `index_path` would now fail to boot. Is that intended, or should the directory be removed or reopened?",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The base did not run Init inside NewResourceServer, so the error did not abort startup.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "pkg/storage/unified/resource/server.go",
+          "line": 258
+        }
+      ],
+      "verification": {
+        "candidateId": "c4",
+        "status": "supported",
+        "reason": "NewResourceServer now returns any search init error, and file indexes are created with bleve.New on a fixed directory that nothing removes or reopens. Bleve rejects New on an existing index path (library contract; its source was not readable here), so a restart over the same directory would fail to boot.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 258
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 98
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/sql/server.go",
+            "line": 77
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/sql/server.go",
+            "line": 62
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/server/module_server_test.go",
+      "line": 36,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Storage server startup test is now skipped on Postgres",
+      "body": "The test already skips SQLite (line 32), so it no longer covers Postgres either. This PR moves DB and index initialization into `NewResourceServer`, which is the startup path this test exercises. The skip message does not say why it fails in Drone. Please find the cause, or link a tracking issue, so a real Postgres startup failure is not hidden.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The Postgres skip was added by this diff.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "pkg/server/module_server_test.go",
+          "line": 36
+        }
+      ],
+      "verification": {
+        "candidateId": "c5",
+        "status": "supported",
+        "reason": "The diff adds an unconditional Postgres skip next to the existing SQLite skip, with no tracking link. This removes Postgres coverage of the storage server startup path that the change modifies.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 32
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 36
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 45
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/search/bleve.go",
+      "line": 98,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A file index left by the previous run makes bleve.New fail on restart, and NewResourceServer now turns that into a startup failure",
+      "body": "Breaks. With search enabled and more than 10 objects of one kind in a namespace, a restart that keeps the previous run's index directory fails inside NewResourceServer.\n\nBefore this change, the same bleve.New error happened, but only on the first RPC, when the lazy Init ran. sync.Once cached it in initErr, so the process started and every storage RPC, IsHealthy included, returned the error. Search and unified storage were therefore already unusable after a restart. What the change adds is that the whole Grafana process or storage service now refuses to start.\n\nOne correction to the suspected sequence: index_path defaults to empty, so the directory is `default/dashboards.dashboard.grafana.app` under the working directory, not under a configured data path. A deployment that starts each run with a fresh filesystem would not hit this.\n\nThe bleve v2.4.3 source was outside the readable directories. The refusal to create over an existing index is the library's documented `New` contract, not something I read here. A fix would open or remove the existing directory before building. If it reopens, it must also handle stale contents.\n\nHow it breaks:\n1. unifiedStorageSearch is enabled and the settings are the defaults. index_path is empty, index_file_threshold is 10 and index_min_count is 1 (pkg/setting/setting_unified_storage.go:41-45). The backend is built with those values (pkg/storage/unified/sql/server.go:59-69).\n2. Namespace `default` holds 25 dashboards. GetResourceStats returns that row because 25 > 1 (pkg/storage/unified/sql/backend.go:147-148), and init calls build for it (pkg/storage/unified/resource/search.go:186-191).\n3. On the first boot 25 > 10, so bleve.New creates a file index at `default/dashboards.dashboard.grafana.app` (pkg/storage/unified/search/bleve.go:96-98). With an empty index_path this is relative to the process working directory. Nothing under pkg/storage/unified removes or reopens it.\n4. The process restarts in the same working directory. The cache is a new empty map (pkg/storage/unified/search/bleve.go:52), so init builds the index again and calls bleve.New on the same directory. bleve.New refuses an existing index and returns `cannot create new index, path already exists`. BuildIndex returns that error (pkg/storage/unified/search/bleve.go:107-109).\n5. The error passes through build (pkg/storage/unified/resource/search.go:358-359), group.Wait (search.go:195-197) and Init (pkg/storage/unified/resource/server.go:304-305).\n6. NewResourceServer now calls Init and returns `nil, err` (pkg/storage/unified/resource/server.go:258-262).\n7. sql.NewResourceServer returns the error (pkg/storage/unified/sql/server.go:77-80). In the embedded SQL mode the client provider fails (pkg/storage/unified/client.go:101-104), and in the storage service `start` fails (pkg/storage/unified/sql/service.go:113-116). Every later restart repeats this until the directory is deleted by hand.\n\nQuestion asked: With unified storage search enabled and an index large enough to be file-backed, does the second process start fail in NewResourceServer because the index directory left by the first run still exists? Answer breaks or safe, and say what was different before this change.",
+      "sources": [
+        {
+          "call": "squad:specialist",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The base ran Init lazily on each RPC, so the same error did not stop process startup.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "pkg/storage/unified/resource/server.go",
+          "line": 258
+        }
+      ],
+      "verification": {
+        "candidateId": "c6",
+        "status": "supported",
+        "reason": "With search enabled, init rebuilds a file-backed index with bleve.New on the same directory after a restart, nothing removes it, and the error now propagates out of NewResourceServer. The refusal to create over an existing path is bleve's library contract, not read here; the underlying bleve.New error predates this change, but the startup failure does not.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 98
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 190
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 305
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 261
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/setting/setting_unified_storage.go",
+            "line": 41
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/sql/backend.go",
+            "line": 147
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/sql/server.go",
+            "line": 59
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "NewResourceServer runs Init eagerly; the per-RPC lazy Init calls are removed",
+      "location": "pkg/storage/unified/resource/server.go:258-262",
+      "status": "closed",
+      "evidence": [
+        "pkg/storage/unified/resource/server.go:229-262",
+        "pkg/storage/unified/resource/server.go:293-318",
+        "pkg/storage/unified/sql/server.go:77-80",
+        "pkg/storage/unified/sql/service.go:113-116",
+        "pkg/storage/unified/client.go:101-104"
+      ],
+      "equivalent_path": "Previously each RPC called s.Init(ctx) guarded by sync.Once",
+      "before_after": "Before: initialization ran on the first request, and a failure was returned by every RPC. After: it runs during construction with the server's background context, and a failure makes construction fail.",
+      "visible_effect": "Startup blocks until search indexing finishes, and an indexing or DB error stops startup.",
+      "failure_mode": "The error is returned to the caller of sql.NewResourceServer or NewResourceServer. The startup context cannot cancel the index build, because Init receives a context derived from context.Background.",
+      "evidence_checked": true
+    },
+    {
+      "action": "BuildIndex no longer holds cacheMu while building",
+      "location": "pkg/storage/unified/search/bleve.go:137-139",
+      "status": "closed",
+      "evidence": [
+        "pkg/storage/unified/search/bleve.go:60-69",
+        "pkg/storage/unified/search/bleve.go:137-139",
+        "pkg/storage/unified/resource/search.go:287-307"
+      ],
+      "equivalent_path": "getOrCreateIndex calling GetIndex and then build",
+      "before_after": "Before: GetIndex blocked during any build. After: GetIndex returns nil for a key being built, so concurrent callers build it again and the last to finish wins.",
+      "visible_effect": "Search results can be missing recently written objects.",
+      "failure_mode": "Silent; no error is returned or logged.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR moves resource server initialization into the constructor, starts the watcher after search indexing, and narrows the bleve cache lock.\n\nThe main problem is that narrower lock. The same key can now be built concurrently, and an older snapshot can replace a newer index, silently dropping documents from search. The new `TotalDocs` log call also reads the cache map without a lock.\n\nSmaller points: parallel index builds share variables, index errors are now fatal at startup, and the storage server test is skipped on Postgres. I did not build or run any code.",
+  "riskMap": {
+    "level": "medium",
+    "floor": false,
+    "facts": [
+      {
+        "kind": "concurrency",
+        "path": "pkg/storage/unified/search/bleve.go",
+        "line": 137,
+        "why": "The cache lock now covers only the map insert, so builds of the same key can run concurrently and overwrite each other."
+      },
+      {
+        "kind": "concurrency",
+        "path": "pkg/storage/unified/resource/server.go",
+        "line": 258,
+        "why": "Initialization, including the search index build and watcher start, now runs inside the constructor before any request is served."
+      }
+    ],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "pkg/storage/unified/resource/server.go",
+        "line": 258,
+        "why": "Eager initialization surfaces errors early, but it delays startup by the full index build and makes a failure of the optional search index fatal."
+      }
+    ],
+    "pathReasons": [],
+    "readFirst": [
+      "pkg/storage/unified/resource/server.go",
+      "pkg/storage/unified/search/bleve.go",
+      "pkg/storage/unified/resource/search.go",
+      "pkg/storage/unified/sql/backend.go",
+      "pkg/server/module_server_test.go"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 82,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 20,
+      "costUsd": 0.3823782
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "871af07203177ce59a24e742107119409274f48a"
+  },
+  "execution": {
+    "costUsdEstimate": 1.06223,
+    "usage": {
+      "input": 52,
+      "output": 45916,
+      "cacheRead": 919685,
+      "cacheWrite": 204399
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 60,
+    "durationMs": 331777,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-6",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.19011679999999997,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "pkg/storage/unified/search/bleve.go",
+        "line": 137,
+        "title": "Concurrent builds of one key can leave the older index cached and lose documents",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The base held the write lock across the whole build, so GetIndex waited for an in-progress build.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 137
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 88
+          }
+        ],
+        "reason": "BuildIndex now locks only the map write, and getOrCreateIndex has no per-key dedup or re-check. A watch event during a lazy build can therefore start a second build, and the older snapshot can then overwrite the newer cached index. In the base, GetIndex blocked on cacheMu for the whole build.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 60
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 138
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 292
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 237
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 88
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "pkg/storage/unified/resource/search.go",
+        "line": 216,
+        "title": "TotalDocs reads the index cache without a lock while builds can write it",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The base init did not call TotalDocs after starting the watch goroutine.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 216
+          }
+        ],
+        "reason": "TotalDocs ranges over b.cache without cacheMu. The new log call at search.go:216 runs after the event goroutine has started, and that goroutine can call BuildIndex and write the map. The metrics collector had the same unlocked read before, but this call adds a new path.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 146
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 207
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 216
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/bleve_index_metrics.go",
+            "line": 96
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 216
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "pkg/storage/unified/resource/search.go",
+        "line": 190,
+        "title": "Index builds now run in parallel while sharing `err` and `totalBatchesIndexed`",
+        "topic": "bug",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The errgroup workers share the outer err and increment totalBatchesIndexed without synchronization, so one worker can overwrite another's error before returning it. The base had the same unsynchronized lines, but removing the build-wide lock lets the builds overlap and widens the window.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 189
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 190
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 191
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 88
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c4",
+        "path": "pkg/storage/unified/resource/server.go",
+        "line": 258,
+        "title": "A search index error now aborts server startup; does a restart with file indexes still boot?",
+        "topic": "question",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The base did not run Init inside NewResourceServer, so the error did not abort startup.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 258
+          }
+        ],
+        "reason": "NewResourceServer now returns any search init error, and file indexes are created with bleve.New on a fixed directory that nothing removes or reopens. Bleve rejects New on an existing index path (library contract; its source was not readable here), so a restart over the same directory would fail to boot.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 258
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 98
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/sql/server.go",
+            "line": 77
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/sql/server.go",
+            "line": 62
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c5",
+        "path": "pkg/server/module_server_test.go",
+        "line": 36,
+        "title": "Storage server startup test is now skipped on Postgres",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The Postgres skip was added by this diff.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 36
+          }
+        ],
+        "reason": "The diff adds an unconditional Postgres skip next to the existing SQLite skip, with no tracking link. This removes Postgres coverage of the storage server startup path that the change modifies.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 32
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 36
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/server/module_server_test.go",
+            "line": 45
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c6",
+        "path": "pkg/storage/unified/search/bleve.go",
+        "line": 98,
+        "title": "A file index left by the previous run makes bleve.New fail on restart, and NewResourceServer now turns that into a startup failure",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The base ran Init lazily on each RPC, so the same error did not stop process startup.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 258
+          }
+        ],
+        "reason": "With search enabled, init rebuilds a file-backed index with bleve.New on the same directory after a restart, nothing removes it, and the error now propagates out of NewResourceServer. The refusal to create over an existing path is bleve's library contract, not read here; the underlying bleve.New error predates this change, but the startup failure does not.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/search/bleve.go",
+            "line": 98
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/search.go",
+            "line": 190
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 305
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/resource/server.go",
+            "line": 261
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/setting/setting_unified_storage.go",
+            "line": 41
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/sql/backend.go",
+            "line": 147
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/storage/unified/sql/server.go",
+            "line": 59
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 22,
+    "coveredHunks": 22,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "Removing the grafana-cli logger import",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import removal paired with the switch to s.log at search.go:280.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "Reassigning ctx to the span context in init breaks cancellation or the watch goroutine",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:202-211"
+            ],
+            "why": "The watch goroutine uses its own context.Background watchctx, so the span context does not reach it.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Parallel builds in init race on the shared err and totalBatchesIndexed",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:186-195"
+            ],
+            "why": "Workers write outer variables without synchronization, and builds are no longer serialized by the cache lock.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "TotalDocs iterates the cache concurrently with BuildIndex writes from the watch goroutine",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/search/bleve.go:144-154",
+              "pkg/storage/unified/resource/search.go:207-216"
+            ],
+            "why": "TotalDocs takes no lock while the goroutine started just above can insert into the map.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "Using s.log instead of the CLI logger can hit a nil logger",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:113"
+            ],
+            "why": "newSearchSupport always sets log to a non-nil slog logger.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "Reassigning ctx to the span context in build changes what ListIterator and BuildDocument receive in a harmful way",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:310-311"
+            ],
+            "why": "The new context is a child of the incoming one with the span attached, and the span ends only when build returns.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "A search init error now aborts startup, including on restart with existing file indexes",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-262",
+              "pkg/storage/unified/search/bleve.go:96-109"
+            ],
+            "why": "Construction now returns the Init error, and file index creation reuses the same directory across restarts.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Eager Init breaks the legacy dashboard storage, which has no GetResourceStats",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/registry/apis/dashboard/legacy_storage.go:28-36",
+              "pkg/storage/unified/resource/server.go:250-256"
+            ],
+            "why": "That caller sets no Search.Resources, so search stays nil and GetResourceStats is never called.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "Starting the watcher after search init breaks search init or loses events that search depends on",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:202-213",
+              "pkg/storage/unified/resource/server.go:303-311"
+            ],
+            "why": "Search subscribes to WatchWriteEvents itself and does not use the server broadcaster.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "Create can run on an uninitialized server",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-264"
+            ],
+            "why": "The only constructor returns the server only after Init succeeds.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "Update can run on an uninitialized server",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-264"
+            ],
+            "why": "Init has succeeded before the server is returned to any caller.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "Delete can run on an uninitialized server",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-264"
+            ],
+            "why": "Init has succeeded before the server is returned to any caller.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "Removing the Init gate lets Read proceed after Stop, where it used to be rejected",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:27-32"
+            ],
+            "why": "The ResourceServer interface returned to callers does not expose Stop, and a search of pkg/storage found no call to it on this server.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H12",
+        "claims": [
+          {
+            "claim": "List loses a required initialization step",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-264"
+            ],
+            "why": "Init has succeeded before the server is returned to any caller.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H13",
+        "claims": [
+          {
+            "claim": "Watch can use a nil broadcaster without the lazy Init",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:309-311",
+              "pkg/storage/unified/resource/server.go:258-262"
+            ],
+            "why": "initWatcher runs inside Init, and a failure aborts construction.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H14",
+        "claims": [
+          {
+            "claim": "Search without the Init call dereferences a nil search support",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:917-919"
+            ],
+            "why": "The nil check on s.search remains.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H15",
+        "claims": [
+          {
+            "claim": "History or Origin panics when search is nil",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/search.go:132-139"
+            ],
+            "why": "Both methods ignore their receiver and only return an error.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "IsHealthy can reach an uninitialized backend",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:296-301",
+              "pkg/storage/unified/resource/server.go:258-262"
+            ],
+            "why": "The lifecycle Init that sets up the DB runs during construction, and its failure aborts construction.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H16",
+        "claims": [
+          {
+            "claim": "PutBlob needs the removed Init",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-264"
+            ],
+            "why": "Init has succeeded before the server is returned to any caller.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H17",
+        "claims": [
+          {
+            "claim": "GetBlob needs the removed Init before reading from the backend",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/resource/server.go:258-264"
+            ],
+            "why": "Init has succeeded before the server is returned to any caller.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H18",
+        "claims": [
+          {
+            "claim": "Without the lock over the build, concurrent builds of one key overwrite a newer index with an older one",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/storage/unified/search/bleve.go:137-139",
+              "pkg/storage/unified/resource/search.go:292-298"
+            ],
+            "why": "Nothing deduplicates in-flight builds per key.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H19",
+        "claims": [
+          {
+            "claim": "Removing the TODO log line changes error handling for bleve.New",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/search/bleve.go:107-109"
+            ],
+            "why": "The error from bleve.New is still checked after the branch.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H20",
+        "claims": [
+          {
+            "claim": "The cache map write is unprotected against GetIndex",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/search/bleve.go:61-64",
+              "pkg/storage/unified/search/bleve.go:137-139"
+            ],
+            "why": "GetIndex reads under RLock and the insert holds the write lock.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H21",
+        "claims": [
+          {
+            "claim": "Passing the span context into WithTx changes query behaviour harmfully",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/storage/unified/sql/backend.go:126-136"
+            ],
+            "why": "The context is a child of the caller's and the span stays open until the function returns.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H22",
+        "claims": [
+          {
+            "claim": "Skipping the test on Postgres removes startup coverage and may hide a failure",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/server/module_server_test.go:32-38"
+            ],
+            "why": "SQLite was already skipped, and now Postgres is too.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "exhaustive",
+    "reason": "2 danger signals",
+    "signals": [
+      "state written elsewhere: Init (pkg/storage/unified/resource/server.go:293) tests initErr, which is set at pkg/storage/unified/sql/backend.go:88",
+      "state written elsewhere: Search (pkg/storage/unified/resource/server.go:916) tests search, which is set at pkg/registry/apis/dashboard/v0alpha1/register.go:78"
+    ],
+    "maxSpecialists": 3,
+    "escalated": true,
+    "specialists": 1,
+    "breaks": 1,
+    "safe": 0,
+    "cannotTell": 0,
+    "playbooks": [
+      "outside"
+    ],
+    "costUsd": 0.48973500000000003,
+    "status": "1 breaks, 0 safe, 0 cannot tell"
+  }
+}

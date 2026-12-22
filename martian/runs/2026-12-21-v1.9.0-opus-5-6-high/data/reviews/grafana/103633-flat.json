@@ -1,0 +1,213 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-103633-flat` of grafana-103633-flat against 5634ca44f799a82161f0401dadc286452f3bdbf8 (merge-base 5634ca4)",
+    "repository": {
+      "name": "grafana-103633-flat"
+    },
+    "base": {
+      "sha": "5634ca44f799a82161f0401dadc286452f3bdbf8",
+      "ref": "5634ca44f799a82161f0401dadc286452f3bdbf8"
+    },
+    "head": {
+      "sha": "7b24a502e02148ea181045ca836a919dc4594418",
+      "ref": "pr-103633-flat"
+    },
+    "title": "pr-103633-flat",
+    "description": "AuthZService: improve authz caching",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "pkg/services/authz/rbac.go",
+      "pkg/services/authz/rbac/cache.go",
+      "pkg/services/authz/rbac/service.go",
+      "pkg/services/authz/rbac/service_test.go"
+    ],
+    "reviewed": [
+      "pkg/services/authz/rbac.go",
+      "pkg/services/authz/rbac/cache.go",
+      "pkg/services/authz/rbac/service.go",
+      "pkg/services/authz/rbac/service_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "pkg/services/authz/rbac/service.go",
+      "line": 116,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Denial cache key ignores identity type, so an anonymous denial also denies the renderer",
+      "body": "`permDenialKey` is built from `checkReq.UserUID` without `checkReq.IdentityType`. Anonymous and render identities both have the ID `0` (`pkg/services/user/identity.go:295-298`, and `anonymous:0` / `render:0` in `service_test.go:803` and `:853`). `validateSubject` strips the type, so both produce the same key: `<ns>.perm_0_<action>_<name>_<parent>`.\n\nFailure: with anonymous access enabled, an anonymous viewer requests a dashboard they cannot read, and line 154 stores the denial. For the next 30s, any `render:0` check on that dashboard hits line 117 and returns `Allowed: false`. The renderer is meant to have `*` on dashboards, folders and datasources (`getRendererPermissions`, line 446), but that code is never reached. Screenshots rendered as org admin with no user ID use this identity (`pkg/services/authn/clients/render.go:43-47`), so an unauthenticated visitor can break them by repeating the denied request.\n\nThe allow path avoids this because it switches on the identity type (lines 346-364) and uses a dedicated anonymous key. Include the identity type in the denial key, or skip the denial cache for `TypeRenderService` and give anonymous its own key. Add a test that denies `anonymous:0` and then checks `render:0` on the same resource.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/authz/rbac/cache.go",
+      "line": 31,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Joining name and parent with \"_\" lets different resources share a denial entry",
+      "body": "`_` is a legal character in Grafana UIDs (`pkg/util/shortid_generator.go:33`), so `action + \"_\" + name + \"_\" + parent` is ambiguous. Dashboard `a` in folder `b_c` and dashboard `a_b` in folder `c` both end in `_a_b_c`.\n\nIf a user is denied on the first, `Check` returns a denial for the second from `service.go:117` for up to 30s without looking at their permissions, even if they have a direct grant. Nothing is logged. The existing keys do not have this problem because they never join two free-form UIDs.\n\nUse a separator that cannot appear in a UID (for example `/` or `:`), or length-prefix or hash the parts.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/authz/rbac/service_test.go",
+      "line": 982,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Denial-cache test passes even if the denial cache is never read",
+      "body": "The comment says the cached permission allows access \"to prove this is not checked\", but the map value is `false`. `checkPermission` reads the value (`scopeMap[t.scope(req.Name)]`, `service.go:558`), so this entry denies. The database fallback also denies, because `setupService` uses an empty `fakeStore`.\n\nDeleting the lookup at `service.go:117-121` would leave this test green. Set the value to `true` so that only the denial entry can produce the expected result.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/authz/rbac/service.go",
+      "line": 154,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Denials computed from a stale folder tree are cached for another 30s",
+      "body": "The fallback re-reads permissions from the database, but `checkPermission` still resolves inheritance through `buildFolderTree`, which returns the cached tree (lines 613-616, 30s TTL). For a subfolder created after the tree was cached, `Ancestors` yields nothing (`tree.go:73-77`), so a user whose access comes from a parent folder is denied.\n\nThat denial is now stored with its own 30s TTL, so it can outlast the stale tree and the 403 can last close to 60s in this service. The same applies to the cached team and basic-role lookups in `getUserPermissions`. Consider not caching the denial when `ParentFolder` is missing from the tree, or rebuilding the tree once before denying.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/authz/rbac/service.go",
+      "line": 139,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Each distinct denied resource now costs a permission query, even with a warm cache",
+      "body": "When the cached permissions do not allow the request, `Check` always calls `getIdentityPermissions`, which no longer reads `permCache`. The denial cache only helps when the same name and parent are requested again. A user probing N different resources they cannot access triggers N `GetUserPermissions` queries, where the previous code ran one per 30s.\n\nThe fallback on an outdated cache is clearly intended (there is a test for it), but it could be bounded, for example by refreshing at most once every few seconds per user and action.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/authz/rbac/service_test.go",
+      "line": 367,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "`cacheHit` branches in TestService_getUserPermissions are now dead",
+      "body": "The only case with `cacheHit: true` was removed, and `getUserPermissions` no longer reads the cache. The `cacheHit` field, the `if tc.cacheHit` setup here and the `require.Equal(t, 1, store.calls)` branch at lines 388-389 can never run. Remove them so the test does not suggest that this function still serves from cache.",
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Check returns a denial from permDenialCache before looking at permissions",
+      "location": "pkg/services/authz/rbac/service.go:117",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/authz/rbac/service.go:116-121",
+        "pkg/services/authz/rbac/service.go:346-364",
+        "pkg/services/authz/rbac/cache.go:30-32",
+        "pkg/services/authz/rbac/cache.go:58-68",
+        "pkg/services/user/identity.go:295-298",
+        "pkg/storage/unified/resource/server.go:669-673"
+      ],
+      "equivalent_path": "The allow path through getCachedIdentityPermissions, which switches on identity type and uses separate keys for anonymous and users, and no cache for the renderer",
+      "before_after": "The allow path resolves the identity type before choosing a key. The denial path uses the raw UserUID with no type, so anonymous:0 and render:0 share entries. Name and parent are also joined with an ambiguous separator.",
+      "visible_effect": "The caller gets Allowed=false, which the storage server turns into a 403 on read and delete.",
+      "failure_mode": "A cache read error is logged and treated as a miss, so the check continues. A key collision gives a wrong denial for up to 30s with no log.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Check falls back to the database when cached permissions do not allow the request, then stores the denial",
+      "location": "pkg/services/authz/rbac/service.go:139",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/authz/rbac/service.go:123-158",
+        "pkg/services/authz/rbac/service.go:370-417",
+        "pkg/services/authz/rbac/service.go:485-489",
+        "pkg/services/authz/rbac/service.go:519-522",
+        "pkg/services/authz/rbac/service.go:609-616"
+      ],
+      "equivalent_path": "The previous getUserPermissions, which returned the cached permissions whether or not they allowed the request",
+      "before_after": "Permissions are now re-read and permCache is rewritten on every denial that is not already cached. Folder tree, team and basic-role lookups still come from their own caches.",
+      "visible_effect": "A new direct grant takes effect on the next check unless a denial for that resource is already cached. A denial caused by a stale folder tree can persist for a further 30s.",
+      "failure_mode": "A store error is logged and returned with a deny response, and no denial is cached. If the identifier lookup fails in the cached path, the error is dropped and the same lookup is repeated in the fallback, which then reports it.",
+      "evidence_checked": true
+    },
+    {
+      "action": "List reads cached permissions first and queries the store only on a miss",
+      "location": "pkg/services/authz/rbac/service.go:180",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/authz/rbac/service.go:180-196",
+        "pkg/services/authz/rbac/service.go:342-368",
+        "pkg/services/authz/rbac/service.go:419-439"
+      ],
+      "equivalent_path": "The cache read that used to live inside getUserPermissions and getAnonymousPermissions",
+      "before_after": "Same keys and TTL as before. The lookup moved up to List, and listPermission is unchanged.",
+      "visible_effect": "List results can lag permission changes by up to 30s, as before.",
+      "failure_mode": "Any error from the cached path falls through to the store path, whose error is logged and returned.",
+      "evidence_checked": true
+    },
+    {
+      "action": "The in-process authz client uses NoopCache instead of a 30s local cache",
+      "location": "pkg/services/authz/rbac.go:103",
+      "status": "open",
+      "evidence": [
+        "pkg/services/authz/rbac.go:101-105",
+        "pkg/services/authz/rbac.go:160-167",
+        "pkg/services/authz/rbac.go:239-251"
+      ],
+      "equivalent_path": "newRemoteRBACClient, which keeps the 30s local cache",
+      "before_after": "In-process calls now always reach the service, whose own caches apply. Remote clients still cache on the client side.",
+      "visible_effect": "In-process checks no longer add client-side staleness on top of the service cache.",
+      "failure_mode": "Get always returns cache.ErrNotFound, and Set and Delete succeed without doing anything.",
+      "open_question": "The authlib client source is outside the checkout, so how it handles cache.ErrNotFound on every Get was not confirmed.",
+      "candidates": [
+        "github.com/grafana/authlib/authz/client.go"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR adds a denial cache to the authz service, retries against the database when cached permissions do not allow a request, and turns off client-side caching for the in-process client.\\n\\nThe denial cache key needs fixing before merge. It leaves out the identity type, so a denial for `anonymous:0` also denies `render:0` on the same resource for 30s. It also joins name and parent with `_`, which is valid in UIDs, so different resources can share an entry. The test for the denial cache would pass even if the cache were never read.\\n\\nThe pull request body is a single line with no specific claims to verify. The authlib client source is not in the checkout, so its behaviour with `NoopCache` was not confirmed.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 4,
+      "lines": 273,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 29,
+      "costUsd": 0.9698977999999999
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "5634ca44f799a82161f0401dadc286452f3bdbf8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.9698977999999999,
+    "usage": {
+      "input": 10,
+      "output": 11299,
+      "cacheRead": 235909,
+      "cacheWrite": 87087
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 29,
+    "durationMs": 119702,
+    "stop": "complete",
+    "notices": []
+  }
+}

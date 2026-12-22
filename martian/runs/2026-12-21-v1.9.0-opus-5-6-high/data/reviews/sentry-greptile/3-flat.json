@@ -1,0 +1,268 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-3-flat` of sentry-greptile-3-flat against 83f40559985e1365a43f35ba3febb7ea4fabb5d5 (merge-base 83f4055)",
+    "repository": {
+      "name": "sentry-greptile-3-flat"
+    },
+    "base": {
+      "sha": "83f40559985e1365a43f35ba3febb7ea4fabb5d5",
+      "ref": "83f40559985e1365a43f35ba3febb7ea4fabb5d5"
+    },
+    "head": {
+      "sha": "2f1ccf00863c0c0f5df4581368118fefe3889cf1",
+      "ref": "pr-3-flat"
+    },
+    "title": "pr-3-flat",
+    "description": "feat(upsampling) - Support upsampled error count with performance optimizations",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "pyproject.toml",
+      "sentry-repo",
+      "src/sentry/api/endpoints/organization_events_stats.py",
+      "src/sentry/api/helpers/error_upsampling.py",
+      "src/sentry/search/events/datasets/discover.py",
+      "src/sentry/testutils/factories.py",
+      "tests/sentry/api/helpers/test_error_upsampling.py",
+      "tests/snuba/api/endpoints/test_organization_events_stats.py"
+    ],
+    "reviewed": [
+      "pyproject.toml",
+      "sentry-repo",
+      "src/sentry/api/endpoints/organization_events_stats.py",
+      "src/sentry/api/helpers/error_upsampling.py",
+      "src/sentry/search/events/datasets/discover.py",
+      "src/sentry/testutils/factories.py",
+      "tests/sentry/api/helpers/test_error_upsampling.py",
+      "tests/snuba/api/endpoints/test_organization_events_stats.py"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/sentry/api/endpoints/organization_events_stats.py",
+      "line": 233,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Top-events queries select two different aggregates under the alias `count`",
+      "body": "Only `timeseries_columns` is transformed here; `selected_columns` (line 255) still carries the request's raw `count()`. `TopEventsQueryBuilder` merges both lists with `list(set(selected_columns + timeseries_functions))` (`src/sentry/search/events/builder/discover.py:336`) and selects every aggregate (line 251).\n\nThe usual request is `topEvents=5&field=count()&field=message&orderby=-count()&yAxis=count()`. Before this change the two `count()` strings collapsed into one. For an allowlisted project the query now contains both `count() AS count` and `toInt64(sum(sample_weight)) AS count`. A result row has only one `count` key, so the query either fails on the conflicting alias or returns an arbitrary one of the two. The orderby must be a selected field (`builder/base.py:904`), so every top-N-by-count chart hits this.\n\nThe ranking query (`src/sentry/snuba/errors.py:254`, `src/sentry/snuba/discover.py:491`) also still orders by the raw count, so the top N can differ from the upsampled series.\n\nTransform the `count()` entries in `selected_columns` the same way, keep the orderby resolving to the same alias, and add a top-events test. The medium confidence covers only how Snuba reacts to the duplicate alias, which I could not read.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/search/events/datasets/discover.py",
+      "line": 1048,
+      "severity": "blocker",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Do events without a client sample rate count as 0 in `sum(sample_weight)`?",
+      "body": "The comment says `sample_weight` exists for all events in allowlisted projects. The ingest code does not guarantee that. `_derive_client_error_sampling_rate` sets `sample_rate` only when the project is already allowlisted and the client sent a valid `contexts.error_sampling.client_sample_rate` (`src/sentry/event_manager.py:776-787`). Events from SDKs that don't send the context, and all events stored before the project was allowlisted, have no rate.\n\nWhat does Snuba store in `sample_weight` for those events? If it is NULL or 0, `sum` skips them, and allowlisting a project makes its unsampled errors disappear from the chart with no error shown. In that case the aggregate needs a fallback weight of 1, e.g. `sum(ifNull(sample_weight, 1))`.\n\nEvery event in the new endpoint tests that is counted with upsampling has a rate, so the tests don't answer this.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/helpers/error_upsampling.py",
+      "line": 137,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "The substring check also matches `!event.type:error` and mixed queries",
+      "body": "`\"event.type:error\" in query` is true for `!event.type:error`, which asks for everything except errors. It is also true for `event.type:error OR event.type:transaction`. On the discover dataset with allowlisted projects, both get `count()` replaced by `sum(sample_weight)`, although the docstring at lines 105-107 says `sample_weight` doesn't exist for transactions. The transaction counts are then wrong, or the query fails.\n\nThe repo already treats these forms as distinct: `static/app/views/alerts/utils/utils.spec.tsx:40` and `:47` assert that neither is an errors datasource.\n\nDecide from the parsed search filters, or at least reject negated terms and queries that also allow other event types. Add both cases to `test_is_error_focused_query`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/helpers/error_upsampling.py",
+      "line": 95,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "`transformAliasToInputFormat=1` returns 0 for every upsampled bucket",
+      "body": "With this parameter the builder renames result columns to the original function string (`src/sentry/search/events/builder/base.py:1566-1572`). That string is the full input passed to `resolve_function` (lines 746-748), here `upsampled_count() as count`. The endpoint still looks up the untransformed `query_columns[0]`, which is `count()` (`src/sentry/api/bases/organization_events.py:605-607`, `resolve_axis_column` at 75-76). The serializer reads `r.get(column, 0)` (`src/sentry/api/serializers/snuba.py:92`), so every point is 0 and no error is raised.\n\nAny request with `transformAliasToInputFormat=1&yAxis=count()` for an allowlisted errors query hits this. The frontend callers I found are all under `views/insights`; API clients can send it too. Map the upsampled column back to the requested name before serializing, and add a test with this parameter.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/endpoints/organization_events_stats.py",
+      "line": 221,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Eligibility uses the request's dataset instead of the one being queried",
+      "body": "`_get_event_stats` receives `scoped_dataset`, but this check uses the outer `dataset` from line 170. For dashboard widgets with a metrics dataset, `fn` calls it with `discover` for the errors half (lines 363-380 and 386-394), while `dataset` is still `metrics_performance` or `metrics_enhanced_performance`. `_should_apply_sample_weight_transform` then returns False (`error_upsampling.py:127`). An error widget with `event.type:error` in its query therefore shows raw counts, while the same query sent directly to discover shows upsampled counts.\n\nPass `scoped_dataset`. Pass the `query` argument as well: the check reads `request.GET[\"query\"]`, which doesn't include the `AND event.type:transaction` added at line 426. With `scoped_dataset` alone, that transactions-only query could be upsampled.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/helpers/error_upsampling.py",
+      "line": 92,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Equations containing `count()` are not upsampled",
+      "body": "Only a column that is exactly `count()` is rewritten. A y-axis such as `equation|count() * 2` falls through to the `else` branch, and the builder resolves the inner `count()` as a raw count. With `yAxis=count()&yAxis=equation|count() * 2`, one response mixes an upsampled series with an equation computed from the raw count, and nothing tells the user.\n\n`eps()` and `epm()` (`src/sentry/search/events/datasets/discover.py:653` and `:661`) also stay unscaled. Rewrite `count()` operands inside equations too, or skip upsampling for the whole request when a y-axis can't be converted, so that the series agree.",
+      "anchor": "diff"
+    },
+    {
+      "path": "sentry-repo",
+      "line": 1,
+      "severity": "fix",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Stray submodule pointer committed without a `.gitmodules` entry",
+      "body": "This adds a gitlink to commit `a5d29095`, but the repository has no `.gitmodules` file and nothing in `.github` refers to `sentry-repo`. It looks like a nested clone picked up by `git add`. Git can't resolve a URL for it, so `git submodule update --init` and recursive clones fail. Remove it with `git rm --cached sentry-repo`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/helpers/error_upsampling.py",
+      "line": 38,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "The 60s eligibility cache adds staleness and saves little",
+      "body": "The options manager already caches option values to avoid database queries (`src/sentry/options/manager.py:330-332`), so this cache replaces an option lookup and a list membership test with another cache round trip. In exchange, allowlist changes take up to 60 seconds to show here, while ingest reads the option directly (`event_manager.py:776`).\n\n`invalidate_upsampling_cache` (line 67) says it should be called when the allowlist changes, but nothing calls it. The docstring at lines 50-53 also promises \"the latest configuration state\", which the cache contradicts. I'd drop the cache and the invalidation helper.\n\nAlso, on line 58 the second argument of `options.get` is `silent`, not a default (`manager.py:285`), so the `[]` does not do what it appears to.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/endpoints/organization_events_stats.py",
+      "line": 226,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "The same transform is repeated in three branches",
+      "body": "`upsampling_enabled` only renames `should_upsample`, and the identical `if upsampling_enabled: final_columns = ...` appears at lines 232, 276 and 295. Computing `final_columns` once before `if top_events > 0` is equivalent.\n\nThe RPC copy at line 276 never runs: `use_rpc` requires `spans_rpc` or `ourlogs` (line 204), and `_should_apply_sample_weight_transform` returns False for both. The comments about \"late transformation\" and \"better query optimization and caching\" describe behavior the code doesn't have.",
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/snuba/api/endpoints/test_organization_events_stats.py",
+      "line": 3605,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Endpoint tests cover only a single-axis discover query with a sample rate on every event",
+      "body": "No upsampling test sends `dataset=errors`, although the helper always upsamples that dataset. None uses `topEvents`, `transformAliasToInputFormat`, several y-axes, or an error event without `error_sampling`. Those are the paths where I found problems or have open questions.\n\nI'd add at least a top-events case with `field=count()&orderby=-count()`, a `dataset=errors` case with `is:unresolved`, and one that mixes events with and without a client sample rate.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/testutils/factories.py",
+      "line": 1049,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "The factory sets `sample_rate` in cases where ingestion would not",
+      "body": "`store_event` now sets `sample_rate` for any truthy `client_sample_rate`. Production does it only for allowlisted projects and only when the value is in (0, 1] (`src/sentry/event_manager.py:776-787`). Since `store_event` calls `manager.save` right after, setting the `issues.client_error_sampling.project_allowlist` option in the test would exercise the real code.\n\nThe upsampling tests store events with no allowlist option set and rely on this helper, so they don't show that events ingested before allowlisting have no rate. The two `except Exception: pass` blocks also hide malformed test data.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Replace count() with upsampled_count() for a single-axis timeseries on allowlisted projects",
+      "location": "src/sentry/api/endpoints/organization_events_stats.py:295",
+      "status": "open",
+      "evidence": [
+        "src/sentry/api/endpoints/organization_events_stats.py:294-324",
+        "src/sentry/search/events/datasets/discover.py:1041-1052",
+        "src/sentry/search/events/builder/base.py:1566-1572",
+        "src/sentry/api/bases/organization_events.py:605-615",
+        "src/sentry/api/serializers/snuba.py:92",
+        "src/sentry/event_manager.py:774-798",
+        "src/sentry/search/events/builder/errors.py:51-59"
+      ],
+      "equivalent_path": "The unchanged count() path through discover.timeseries_query and errors.timeseries_query",
+      "before_after": "count() needs no column. upsampled_count() reads sample_weight as an unqualified column, and it keeps the alias count so the default serializer lookup still matches.",
+      "visible_effect": "The chart shows sum(sample_weight) per bucket. With transformAliasToInputFormat=1 the lookup misses and every bucket is 0.",
+      "failure_mode": "Events with no client sample rate may add nothing to the total. An errors query joined to group_attributes may be rejected because the column has no entity.",
+      "open_question": "What does Snuba store in sample_weight when an event has no sample_rate, and does snuba_sdk accept an unqualified column in a Join query? Neither source is in this repository.",
+      "candidates": [
+        "snuba errors processor and events schema (external)",
+        "snuba_sdk query validation (external)"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Replace count() with upsampled_count() in the top-events timeseries",
+      "location": "src/sentry/api/endpoints/organization_events_stats.py:233",
+      "status": "open",
+      "evidence": [
+        "src/sentry/api/endpoints/organization_events_stats.py:229-272",
+        "src/sentry/search/events/builder/discover.py:326-340",
+        "src/sentry/search/events/builder/discover.py:246-251",
+        "src/sentry/snuba/errors.py:252-285",
+        "src/sentry/snuba/discover.py:489-523",
+        "src/sentry/search/events/builder/base.py:899-904"
+      ],
+      "equivalent_path": "The unchanged top-events path, where field and yAxis both contain count() and collapse into one column",
+      "before_after": "Before, the set union removed the duplicate count(). Now it keeps count() and upsampled_count() as count, two aggregates with the same alias. The ranking query still uses the raw count.",
+      "visible_effect": "The series is read from the single count key of each row, and the order comes from the raw count.",
+      "failure_mode": "The query fails on the conflicting alias or returns an arbitrary one of the two values.",
+      "open_question": "Does Snuba reject the duplicate alias or silently pick one expression? The result is wrong in both cases.",
+      "candidates": [
+        "snuba query parser alias validation (external)"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Decide upsampling eligibility and cache the allowlist result for 60 seconds",
+      "location": "src/sentry/api/helpers/error_upsampling.py:13",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/api/helpers/error_upsampling.py:27-40",
+        "src/sentry/api/helpers/error_upsampling.py:67-74",
+        "src/sentry/api/helpers/error_upsampling.py:103-140",
+        "src/sentry/event_manager.py:776",
+        "src/sentry/options/manager.py:285-334",
+        "src/sentry/api/endpoints/organization_events_stats.py:170",
+        "src/sentry/api/endpoints/organization_events_stats.py:220-222",
+        "src/sentry/api/endpoints/organization_events_stats.py:359-394"
+      ],
+      "equivalent_path": "event_manager reads the same allowlist option directly at ingest",
+      "before_after": "Ingest reads the option for every event. This path reads it through an extra 60-second cache keyed by organization and project ids, and nothing calls the invalidation helper.",
+      "visible_effect": "After an allowlist change, charts can keep the old behavior for up to 60 seconds. Dashboard error widgets on a metrics dataset are never upsampled because the outer dataset is checked.",
+      "failure_mode": "The substring check also accepts negated and mixed event types, so non-error queries get upsampled without any visible sign.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change makes events-stats return `sum(sample_weight)` instead of `count()` for error queries when every project is allowlisted. The basic single-axis discover case is wired correctly, but several neighboring paths are not.\n\n**Before merging**\n- Top-events requests now select two different aggregates under the alias `count`, so top-N-by-count charts break or show an arbitrary value for allowlisted projects.\n- Two questions depend on Snuba code outside this repository: whether events without a client sample rate count as 0, and whether the unqualified `sample_weight` column works when an errors query joins `group_attributes` (e.g. `is:unresolved`).\n\n**Wrong today**\n- `!event.type:error` and mixed event-type queries are treated as error queries.\n- `transformAliasToInputFormat=1` returns zeros.\n- Dashboard error widgets on a metrics dataset are never upsampled.\n- Equations containing `count()` stay raw.\n- A stray `sentry-repo` submodule pointer was committed.\n\nThe \"performance optimizations\" in the PR body amount to a 60-second cache over an option that is already cached, plus an invalidation helper nothing calls. This was a read-only review; no tests were run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 8,
+      "lines": 486,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 47,
+      "costUsd": 1.4354734000000002
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "83f40559985e1365a43f35ba3febb7ea4fabb5d5"
+  },
+  "execution": {
+    "costUsdEstimate": 1.4354734000000002,
+    "usage": {
+      "input": 16,
+      "output": 20888,
+      "cacheRead": 512207,
+      "cacheWrite": 114401
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 47,
+    "durationMs": 223405,
+    "stop": "complete",
+    "notices": []
+  }
+}

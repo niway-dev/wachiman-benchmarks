@@ -1,0 +1,233 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-97529-flat` of grafana-97529-flat against 871af07203177ce59a24e742107119409274f48a (merge-base 871af07)",
+    "repository": {
+      "name": "grafana-97529-flat"
+    },
+    "base": {
+      "sha": "871af07203177ce59a24e742107119409274f48a",
+      "ref": "871af07203177ce59a24e742107119409274f48a"
+    },
+    "head": {
+      "sha": "3f9895e6194eb19d497f19d4e1c6f218f069b8ac",
+      "ref": "pr-97529-flat"
+    },
+    "title": "pr-97529-flat",
+    "description": "Unified Storage Performance Optimizations",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "pkg/server/module_server_test.go",
+      "pkg/storage/unified/resource/search.go",
+      "pkg/storage/unified/resource/server.go",
+      "pkg/storage/unified/search/bleve.go",
+      "pkg/storage/unified/sql/backend.go"
+    ],
+    "reviewed": [
+      "pkg/server/module_server_test.go",
+      "pkg/storage/unified/resource/search.go",
+      "pkg/storage/unified/resource/server.go",
+      "pkg/storage/unified/search/bleve.go",
+      "pkg/storage/unified/sql/backend.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "pkg/storage/unified/search/bleve.go",
+      "line": 137,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Concurrent builds of one key can overwrite the live index and lose events",
+      "body": "`cacheMu` used to be held for the whole build. A concurrent `GetIndex` (line 61) blocked until the index was cached, and same-key builds ran one after another. Now the lock covers only the map write, and `getOrCreateIndex` (resource/search.go:292-298) has no per-key guard; its TODO says one is needed. Two callers that both see `nil` therefore build in parallel, and the last to finish wins.\n\nFailure sequence, for a key not built at startup (`Count <= index_min_count`):\n1. Searches S1 and S2 both start a build, and S2 lists the rows.\n2. S1 finishes and caches index A.\n3. A resource is written, and `handleEvent` indexes it into A.\n4. S2 finishes and replaces A with index B, whose listing predates the write.\n\nThe event is not replayed, so the resource stays missing from search (or a deleted one stays visible) until it is written again or the process restarts, with no error. A search build racing the build inside `handleEvent` has the same result. The losing index is never closed, and `IndexTenants` and `IndexedKinds` are counted twice.\n\nKeep different keys parallel but serialise per key: use a `singleflight` or per-key mutex in `getOrCreateIndex`, and re-check the cache after acquiring it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/resource/search.go",
+      "line": 216,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "TotalDocs() iterates the cache map without a lock while the event goroutine can write it",
+      "body": "`bleveBackend.TotalDocs` (search/bleve.go:144-154) ranges over `b.cache` without taking `cacheMu`. This new call runs right after the event goroutine starts (lines 207-213). That goroutine goes through `handleEvent`, `getOrCreateIndex` and `BuildIndex`, and writes `b.cache[key]` for any namespace/resource not indexed at startup. If the two overlap, Go aborts the process with `fatal error: concurrent map iteration and map write`, which cannot be recovered. Since init now runs in the constructor, that kills startup.\n\nThe Prometheus collector (bleve_index_metrics.go:96) calls the same unlocked method on every scrape, so it is exposed too, including while the parallel startup builds write to the map.\n\nTake `b.cacheMu.RLock()` in `TotalDocs`. That fixes both callers.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/resource/server.go",
+      "line": 258,
+      "severity": "fix",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Eager Init runs migrations and a 100ms DB poller on default installs that never use unified storage",
+      "body": "`ProvideUnifiedStorageClient` is in the main wire set (pkg/server/wire.go:212). Its `default:` branch, which includes the default `storage_type = legacy`, builds the local SQL resource server (client.go:42, 100-105). Until now that was inert: `Init` ran on the first request, and resources in the default dual-writer Mode0 return the legacy store (apiserver/builder/helper.go:183, 209-210), so no request arrived.\n\nWith `Init` in the constructor, every such Grafana now does the following at boot:\n- It runs the resource-store migrations (dbimpl.go:147-151).\n- It starts `backend.poller` through `initWatcher`. The poller opens a transaction for `listLatestRVs` every 100ms for the life of the process (sql/backend.go:28, 570-582), about 10 transactions per second per instance against an unused store.\n- It fails to start if any of this errors, because the error propagates out of wire. Previously only unified-storage requests failed.\n\nKeep eager init for the storage-server target and for configurations that use unified storage. For example, call `Init` explicitly from `service.start` and from the client provider when unified storage is configured, and stay lazy otherwise.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/server/module_server_test.go",
+      "line": 36,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "The Postgres skip hides a hardcoded localhost that eager Init now exposes",
+      "body": "The \"works locally, not in Drone\" failure is explained by this file. For Postgres, `addStorageServerToConfig` hardcodes `db_host = localhost` (line 76), but in Drone the database host is `postgres` (.drone.yml:1155, `POSTGRES_HOST: postgres`). The MySQL branch already parses the host from the connection string for this reason (line 81).\n\nIt passed before because the storage server never connected at startup. Now `NewResourceServer` calls `Init`, which runs migrations and pings the database, so the wrong host makes the service fail to start.\n\nUse `POSTGRES_HOST`, falling back to `localhost`, as `postgresTestDB` does (pkg/services/sqlstore/sqlutil/sqlutil.go:138-141), and `POSTGRES_PORT` likewise. Then remove the skip. Otherwise the storage-server target loses its Postgres startup test in the PR that changes how it starts.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/resource/server.go",
+      "line": 261,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Does a restart with an existing file-based index now stop Grafana from booting?",
+      "body": "With `unifiedStorageSearch` enabled, any resource with more than `index_file_threshold` (default 10) objects is built with `bleve.New(dir, mapper)` at a fixed path (search/bleve.go:96-98). I found nothing under pkg/storage/unified that removes or reopens that directory. My understanding is that `bleve.New` returns a \"path already exists\" error for an existing index, but I could not read the bleve source here to confirm it.\n\nIf so, the second start fails in `search.init`. Before this change that error surfaced on unified-storage requests. Now `NewResourceServer` returns it, `ProvideUnifiedStorageClient` returns it (client.go:101-104), and the whole server fails to start.\n\nHave you tested a restart with a persistent `index_path` and more than 10 dashboards? If it fails, the directory needs to be cleared or opened with `bleve.Open` before the error can be fatal at boot.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/storage/unified/resource/search.go",
+      "line": 190,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Parallel startup builds share `err` and `totalBatchesIndexed` without synchronisation",
+      "body": "Each `group.Go` closure assigns the outer `err` (`_, _, err = s.build(...)`) and then returns it, and also does `totalBatchesIndexed++`. These lines predate the PR, but removing the build-wide lock in `BuildIndex` is what makes up to `index_workers` (default 10) builds truly run in parallel.\n\nBoth are data races. If one worker fails and another assigns `nil` before the first reaches `return err`, `group.Wait()` reports success and the startup failure is lost. The counter can also undercount.\n\nUse a local variable (`_, _, err := s.build(...)`) and an `atomic.Int64`.",
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Construct a resource server, which now runs Init eagerly (lifecycle/migrations, search index build, watcher)",
+      "location": "pkg/storage/unified/resource/server.go:258",
+      "status": "closed",
+      "evidence": [
+        "pkg/storage/unified/resource/server.go:258-262",
+        "pkg/storage/unified/resource/server.go:293-318",
+        "pkg/storage/unified/client.go:100-105",
+        "pkg/server/wire.go:212",
+        "pkg/services/apiserver/builder/helper.go:183",
+        "pkg/services/apiserver/builder/helper.go:209-210",
+        "pkg/storage/unified/sql/db/dbimpl/dbimpl.go:147-151",
+        "pkg/storage/unified/sql/backend.go:570-582",
+        "pkg/storage/unified/sql/service.go:113-116"
+      ],
+      "equivalent_path": "The removed per-request s.Init(ctx) calls, guarded by the same sync.Once",
+      "before_after": "Before, Init ran on the first request. Now it runs inside the constructor, called from the main wire graph (local SQL client, including storage_type=legacy), the storage-server service start and the dashboard legacy store. Default installs whose resources stay in Mode0 now run migrations and a 100ms poller they did not run before.",
+      "visible_effect": "Startup waits for migrations and index builds, and the database receives constant polling even when unified storage is unused.",
+      "failure_mode": "The error is logged and returned from the constructor. In the wire path it aborts Grafana startup; previously only unified-storage requests failed.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Build a search index while holding the cache lock only for the final map write",
+      "location": "pkg/storage/unified/search/bleve.go:137",
+      "status": "closed",
+      "evidence": [
+        "pkg/storage/unified/search/bleve.go:60-69",
+        "pkg/storage/unified/search/bleve.go:126-140",
+        "pkg/storage/unified/resource/search.go:237-271",
+        "pkg/storage/unified/resource/search.go:287-307"
+      ],
+      "equivalent_path": "The previous BuildIndex, which held cacheMu for the whole build and so blocked GetIndex and other builds",
+      "before_after": "Different keys now build in parallel at startup, as intended. Same-key builds also run in parallel because getOrCreateIndex has no per-key guard, and the last finisher overwrites the cached index.",
+      "visible_effect": "Search results can miss a resource, or keep showing a deleted one, when a stale build replaces an index that already received events.",
+      "failure_mode": "Silent: no log or error. The event is not replayed, so the gap lasts until the resource is written again or the process restarts.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Log the total document count at the end of search init",
+      "location": "pkg/storage/unified/resource/search.go:216",
+      "status": "closed",
+      "evidence": [
+        "pkg/storage/unified/resource/search.go:207-216",
+        "pkg/storage/unified/search/bleve.go:137-154",
+        "pkg/storage/unified/resource/bleve_index_metrics.go:96"
+      ],
+      "equivalent_path": "BleveIndexMetrics.Collect calls TotalDocs on each scrape, also without a lock",
+      "before_after": "The new call runs after the event goroutine has started, and that goroutine can write the same map through BuildIndex.",
+      "visible_effect": "One info log line with the duration and document count.",
+      "failure_mode": "If map iteration overlaps a map write, the Go runtime aborts the process with a fatal error that cannot be recovered.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Create a file-based index during startup when a resource exceeds the file threshold",
+      "location": "pkg/storage/unified/search/bleve.go:98",
+      "status": "open",
+      "evidence": [
+        "pkg/storage/unified/search/bleve.go:96-109",
+        "pkg/storage/unified/sql/server.go:59-69",
+        "pkg/setting/setting_unified_storage.go:41-45",
+        "pkg/storage/unified/client.go:101-104"
+      ],
+      "equivalent_path": "The same bleve.New call, previously reached from the first request",
+      "before_after": "The path is fixed per namespace and resource, and nothing found under pkg/storage/unified clears or reopens it between runs. Its error now propagates out of the constructor.",
+      "visible_effect": "If bleve rejects an existing path, the server does not start on the second run.",
+      "failure_mode": "The error is returned from NewResourceServer and aborts startup.",
+      "open_question": "Does bleve v2.4.3 New() return an error when the index directory already exists? The dependency source was not readable here.",
+      "candidates": [
+        "go.mod"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Pass the span context into the GetResourceStats query and the search init/build calls",
+      "location": "pkg/storage/unified/sql/backend.go:126",
+      "status": "closed",
+      "evidence": [
+        "pkg/storage/unified/sql/backend.go:125-155",
+        "pkg/storage/unified/sql/backend.go:173-175",
+        "pkg/storage/unified/resource/search.go:172-184",
+        "pkg/storage/unified/resource/search.go:309-332"
+      ],
+      "equivalent_path": "create, update and delete in the same file already use ctx, span := tracer.Start",
+      "before_after": "Child spans now nest under the parent. The context derives from the caller's, so its cancellation and claims are unchanged.",
+      "visible_effect": "Traces show the queries under the right parent span.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR moves resource server initialisation from the first request into the constructor, lets search indexes build in parallel, and fixes trace context propagation. The tracing and logger changes are correct.\\n\\nNarrowing the bleve lock introduces two concurrency problems. Same-key builds can overwrite a live index and silently lose events, and the new `TotalDocs()` log call iterates the cache map while the event goroutine may write it.\\n\\nEager init also reaches default `storage_type = legacy` installs, which now run the resource migrations and poll the database every 100ms for a store they do not use. Any failure there now stops Grafana from starting.\\n\\nThe skipped Postgres test looks fixable: its config hardcodes `localhost`, while Drone's database host is `postgres`. One question remains open: whether a restart with an existing file-based index now fails at boot.\\n\\nThis was a read-only review; no code was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 82,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 41,
+      "costUsd": 1.3022854000000001
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "871af07203177ce59a24e742107119409274f48a"
+  },
+  "execution": {
+    "costUsdEstimate": 1.3022854000000001,
+    "usage": {
+      "input": 12,
+      "output": 17090,
+      "cacheRead": 367067,
+      "cacheWrite": 110878
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 41,
+    "durationMs": 167162,
+    "stop": "complete",
+    "notices": []
+  }
+}

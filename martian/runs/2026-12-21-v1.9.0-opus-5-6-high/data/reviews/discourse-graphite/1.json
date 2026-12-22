@@ -1,0 +1,224 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-1` of discourse-graphite-1 against 3f71fa15c93bb0b751bb92abae1b5dc9a21bd4ca (merge-base 3f71fa1)",
+    "repository": {
+      "name": "discourse-graphite-1"
+    },
+    "base": {
+      "sha": "3f71fa15c93bb0b751bb92abae1b5dc9a21bd4ca",
+      "ref": "3f71fa15c93bb0b751bb92abae1b5dc9a21bd4ca"
+    },
+    "head": {
+      "sha": "ffbaf8c54269df2ce510de91245760fddce09896",
+      "ref": "pr-1"
+    },
+    "title": "pr-1",
+    "description": "FEATURE: automatically downsize large images",
+    "author": "Régis Hanol"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "app/assets/javascripts/discourse/lib/utilities.js",
+      "app/controllers/uploads_controller.rb",
+      "app/models/optimized_image.rb"
+    ],
+    "reviewed": [
+      "app/assets/javascripts/discourse/lib/utilities.js",
+      "app/controllers/uploads_controller.rb",
+      "app/models/optimized_image.rb"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "app/models/optimized_image.rb",
+      "line": 149,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Second `downsize` definition replaces the first and breaks the emoji resize job",
+      "body": "Ruby has no overloading, so this `self.downsize(from, to, dimensions, opts={})` replaces the `max_width, max_height` version at line 145, which is now dead code.\n\nThe only other caller, `app/jobs/regular/resize_emoji.rb:14`, passes five arguments: `OptimizedImage.downsize(path, path, 100, 100, opts)`. The surviving method takes three or four, so every `resize_emoji` job raises `ArgumentError`. `Emoji.create_for` (`app/models/emoji.rb:73`) enqueues that job after storing the file, so the admin sees a successful upload while the emoji stays at its original size.\n\nKeep a single definition that takes `dimensions`, and change the job to `OptimizedImage.downsize(path, path, \"100x100\", opts)`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "app/assets/javascripts/discourse/lib/utilities.js",
+      "line": 182,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Hard-coded 10MB client limit blocks uploads on sites configured above 10MB",
+      "body": "This check used to read `max_image_size_kb` or `max_attachment_size_kb`. Both are admin-editable, and their descriptions tell admins to raise nginx's `client_max_body_size` to match (`config/locales/server.en.yml:1037-1038`).\n\nWith `max_attachment_size_kb` at 51200, for example, a 20MB attachment that worked before is now refused in the browser. No setting can lift that. Both the composer and the upload mixin go through this function.\n\nAttachments also lose their early check in the other direction. They are never downsized, so with the default 3072 a 9MB zip uploads in full and is then rejected by `lib/validators/upload_validator.rb:80-87`.\n\nKeep the site setting for attachments, and use something like `Math.max(10 * 1024, Discourse.SiteSettings.max_image_size_kb)` for images. The 413 message at line 246 has the same problem: it reports 10240kb whatever limit is configured.",
+      "anchor": "diff"
+    },
+    {
+      "path": "app/assets/javascripts/discourse/lib/utilities.js",
+      "line": 182,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Existing \"files that are too big\" QUnit test now fails",
+      "body": "`test/javascripts/lib/utilities-test.js.es6:52-61` sets `max_image_size_kb = 5`, validates a 10KB image, and expects a rejection with `max_size_kb: 5`. With the limit fixed at 10240KB that image is accepted and no alert is shown, so both assertions fail. The test needs updating with this change.\n\nThe new server-side downsizing has no spec either. An upload above `max_image_size_kb` in `spec/controllers/uploads_controller_spec.rb` would cover it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "app/controllers/uploads_controller.rb",
+      "line": 66,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "`tempfile.size` goes stale after the first pass, so larger images are over-shrunk and still rejected",
+      "body": "`Tempfile#size` stats the already-open file descriptor, not the path. Each `downsize` ends with `ImageOptim.new.optimize_image!(to)` (`app/models/optimized_image.rb:164`). In image_optim 0.20.2 that replaces the file by renaming a new one over the path. I know this from the gem's behaviour; its source is not in this checkout.\n\nAfter the first pass that optimizes anything, `tempfile` therefore points at the old, unlinked inode and its size stops changing. Take an 8MB JPEG that is still above 3MB after one 80% pass:\n- The loop runs all five passes, taking the image to about 33% of its dimensions.\n- The stale size is then passed as `filesize` on line 72.\n- `UploadValidator` compares that value with the limit (`lib/validators/upload_validator.rb:84`) and rejects the upload as too large, although the file on disk is now small.\n\nUse `File.size(tempfile.path)` in the loop condition and for the `filesize` argument on line 72.",
+      "anchor": "diff"
+    },
+    {
+      "path": "app/controllers/uploads_controller.rb",
+      "line": 67,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Oversized animated GIFs silently become a still image",
+      "body": "Any GIF above `max_image_size_kb` that does not take the animated branch goes through `convert #{from}[0]` (`app/models/optimized_image.rb:129`), which keeps only the first frame. Before this change the user got a \"too large\" error. Now the upload succeeds and the animation is gone, with no message.\n\nThis happens in two cases:\n- **`allow_animated_thumbnails` is off.** That setting is about thumbnails, but here it flattens the original upload.\n- **Normal browser uploads, even with the setting on.** The animated branch needs `from =~ /\\.GIF$/i` (`optimized_image.rb:155`), and `from` is `tempfile.path`. Rack 1.5.5, the version in `Gemfile.lock`, names multipart tempfiles `RackMultipart…` with no extension, as I recall; the gem source is not in this checkout.\n\nWhen the path does end in `.gif` (API `url` uploads), the command becomes `gifsicle --resize-fit 80%`. gifsicle expects `WxH` there and takes percentages through `--scale 0.8`, so all five attempts fail and the GIF is still rejected.\n\nDecide on animation from `filename` rather than the temp path, use `--scale` for percentages, and don't flatten a GIF when animation can't be preserved.",
+      "anchor": "diff"
+    },
+    {
+      "path": "app/controllers/uploads_controller.rb",
+      "line": 55,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Remote files over 10MB are truncated and can now be stored as valid uploads",
+      "body": "`FileHelper.download` does not raise when a file exceeds the limit. It stops reading once `f.size` passes `max_file_size` and returns the partial file (`lib/file_helper.rb:18-25`). Previously the limit was `max_image_size_kb`, so a truncated image was always larger than the setting and the validator rejected it.\n\nWith a fixed 10MB that no longer holds:\n- **Limit set above about 10.5MB.** With `max_image_size_kb` at 20480, a 15MB remote image is cut at roughly 10.5MB, passes the size validation and is stored corrupt. Attachments behave the same way under `max_attachment_size_kb`.\n- **Default 3MB limit.** The truncated image goes into the new downsize loop. If `convert` can decode the partial data, as it commonly does for JPEG, the result can be stored with the missing part blank.\n\nNeither case reports an error to the API caller. Reject the download when `tempfile.size` exceeds the download limit, before the downsize step, and derive that limit from the larger of 10MB and the configured settings.",
+      "anchor": "diff"
+    },
+    {
+      "path": "app/controllers/uploads_controller.rb",
+      "line": 64,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Should SVGs be excluded from the downsize loop?",
+      "body": "`FileHelper.is_image?` matches `svg` (`lib/file_helper.rb:31`), so on sites that authorize SVG, one above `max_image_size_kb` is now passed through ImageMagick's `convert -resize 80%`. That is likely to rasterize or re-trace the vector file and overwrite the original. `OptimizedImage.create_for` avoids this by copying SVGs instead of resizing them (`app/models/optimized_image.rb:45-47`). Is running them through `convert` here intended, or should they skip the loop and get the usual \"too large\" error?",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Upload an image larger than max_image_size_kb and have the server shrink it in place before validation",
+      "location": "app/controllers/uploads_controller.rb:64",
+      "status": "open",
+      "evidence": [
+        "app/controllers/uploads_controller.rb:63-72",
+        "app/models/optimized_image.rb:126-169",
+        "app/models/upload.rb:98-102",
+        "app/models/upload.rb:124",
+        "lib/validators/upload_validator.rb:80-87",
+        "app/assets/javascripts/discourse/views/composer.js.es6:320-331"
+      ],
+      "equivalent_path": "Upload.create_for already resizes cropped image types in place with OptimizedImage.resize and then runs ImageOptim on the path",
+      "before_after": "Before: an oversized image was refused by the client, or by UploadValidator on the server. After: up to five 80% passes run on the temp file, then Upload.create_for receives tempfile.size as filesize. The existing path passes explicit WxH dimensions; the new one passes a percentage, which the gifsicle --resize-fit instruction also receives.",
+      "visible_effect": "The upload or its errors are published on MessageBus /uploads/<type>. The composer inserts the image markdown, or shows the errors in an alert.",
+      "failure_mode": "The return value of downsize is ignored. If convert or gifsicle fails, the loop retries up to five times and the validator then reports the file as too large, which the user sees. A flattened GIF or a truncated download is stored with no error.",
+      "open_question": "Two premises rest on gems that are not in the checkout: whether image_optim 0.20.2 replaces the file by rename (making Tempfile#size stale), and whether Rack 1.5.5 multipart tempfiles have no extension.",
+      "candidates": [
+        "image_optim-0.20.2/lib/image_optim/image_path.rb",
+        "rack-1.5.5/lib/rack/multipart/parser.rb"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "OptimizedImage.downsize signature changes from (from, to, max_width, max_height, opts) to (from, to, dimensions, opts)",
+      "location": "app/models/optimized_image.rb:149",
+      "status": "closed",
+      "evidence": [
+        "app/models/optimized_image.rb:145-151",
+        "app/jobs/regular/resize_emoji.rb:14",
+        "app/models/emoji.rb:63-76",
+        "app/controllers/admin/emojis_controller.rb:11-26"
+      ],
+      "equivalent_path": "Jobs::ResizeEmoji calls downsize with five positional arguments",
+      "before_after": "Before: custom emoji were downsized to fit 100x100 after upload. After: the later definition overrides the earlier one and the five-argument call raises ArgumentError.",
+      "visible_effect": "The emoji appears as uploaded successfully but keeps its original dimensions.",
+      "failure_mode": "The error is raised inside a background job, so the admin who uploaded the emoji is not told.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Client-side size check uses a fixed 10MB limit for images and attachments",
+      "location": "app/assets/javascripts/discourse/lib/utilities.js:182",
+      "status": "closed",
+      "evidence": [
+        "app/assets/javascripts/discourse/lib/utilities.js:180-186",
+        "app/assets/javascripts/discourse/lib/utilities.js:244-248",
+        "app/assets/javascripts/discourse/views/composer.js.es6:339-344",
+        "app/assets/javascripts/discourse/mixins/upload.js.es6:40-47",
+        "lib/validators/upload_validator.rb:80-87",
+        "config/site_settings.yml:513-518"
+      ],
+      "equivalent_path": "The same check previously read max_image_size_kb or max_attachment_size_kb; the server still enforces those settings in UploadValidator",
+      "before_after": "Before: the client and server limits matched. After: files between the setting and 10MB are sent to the server, and files above 10MB are refused even when the setting allows them.",
+      "visible_effect": "A bootbox alert states a 10240kb maximum whatever the configured limit is.",
+      "failure_mode": "Attachments above the setting but below 10MB upload fully, then the server error is shown through MessageBus and displayErrorForUpload. Files above 10MB cannot be uploaded from the browser at all.",
+      "evidence_checked": true
+    },
+    {
+      "action": "API upload by URL downloads up to a fixed 10MB instead of max_image_size_kb",
+      "location": "app/controllers/uploads_controller.rb:55",
+      "status": "closed",
+      "evidence": [
+        "app/controllers/uploads_controller.rb:54-72",
+        "lib/file_helper.rb:9-26",
+        "lib/validators/upload_validator.rb:80-87"
+      ],
+      "equivalent_path": "FileHelper.download, which stops reading past the limit and returns the partial file without raising",
+      "before_after": "Before: a truncated image always exceeded max_image_size_kb and was rejected. After: a truncated file can pass validation when the setting is above about 10.5MB, or be downsized below the limit first.",
+      "visible_effect": "The API caller receives a normal upload record for a corrupt file.",
+      "failure_mode": "Truncation is silent. A download that raises is rescued to nil, and the later tempfile.size call on nil then raises, as it did before this change.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change lets images above `max_image_size_kb` upload by shrinking them on the server, but it should not merge as is.\n\n**Blockers**\n- The second `OptimizedImage.downsize` definition replaces the first, so every custom emoji resize job raises `ArgumentError`.\n- The hard-coded 10MB client limit blocks uploads on sites whose configured limits are higher.\n\n**Fix in this pull request**\n- The downsize loop reads a size that likely goes stale after the first pass, so larger images are over-shrunk and still rejected.\n- Oversized animated GIFs can silently lose their animation.\n- Remote files over 10MB are truncated and can be stored as valid uploads.\n- An existing QUnit test on the size limit now fails, and the new server path has no spec.\n\nThere is also one question, about whether SVGs should go through the downsize loop. The stale-size finding and part of the GIF finding depend on how `image_optim` 0.20.2 and Rack 1.5.5 behave; their source is not in the checkout, so those are marked medium confidence. Nothing was run; this is from reading the code only.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 32,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 27,
+      "costUsd": 0.6789094
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "3f71fa15c93bb0b751bb92abae1b5dc9a21bd4ca"
+  },
+  "execution": {
+    "costUsdEstimate": 0.6789094,
+    "usage": {
+      "input": 8,
+      "output": 13529,
+      "cacheRead": 92407,
+      "cacheWrite": 48727
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 27,
+    "durationMs": 129304,
+    "stop": "complete",
+    "notices": []
+  }
+}

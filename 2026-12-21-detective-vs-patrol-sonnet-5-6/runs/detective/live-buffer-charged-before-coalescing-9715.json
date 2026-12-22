@@ -1,0 +1,157 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 108f295 of wachiman-bench-t3code against its parent (d536b05)",
+    "repository": {
+      "name": "wachiman-bench-t3code"
+    },
+    "base": {
+      "sha": "d536b0580d044967dc644498d8c5a6e96464f767",
+      "ref": "d536b05"
+    },
+    "head": {
+      "sha": "108f295cc3672716c3cb8291ce487846df5ce098",
+      "ref": "108f295"
+    },
+    "title": "fix(server): bound slow-client event buffers (#9715)",
+    "description": "fix(server): bound slow-client event buffers (#9715)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration/LiveStreamBudget.test.ts",
+      "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.test.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "apps/server/src/server.test.ts",
+      "apps/server/src/ws.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "apps/server/src/ws.ts",
+      "apps/server/src/orchestration/LiveStreamBudget.test.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.test.ts",
+      "apps/server/src/server.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "line": 87,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A single large event fails the subscription even when the client is not slow",
+      "body": "`retain` overflows whenever one item alone exceeds `maxSerializedBytes`, even with an empty buffer. The shell path (`ws.ts:1437`) and the thread path (`ThreadLiveEventCoalescer.ts:170`) both charge the raw event, before it is reduced to a shell summary or passed through `projectActivityEvent`.\n\nSo one raw event over 8 MiB fails every live shell subscription, and that thread's detail subscriptions, however fast the clients are. The client records a stream error and resubscribes after 250 ms. If this is not intended, admit a single item when nothing else is retained, which still bounds the buffer to one oversized event.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "line": 170,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Raw tool payloads can overflow the 8 MiB budget even when the client is keeping up",
+      "body": "The budget charges the raw event before projection, not what will be sent.\n\n1. Ingestion copies tool `data` into the activity without truncating it (`ProviderRuntimeIngestion.ts:867`, `:899`, `:931`).\n2. `budget.retain(input.event)` charges that whole object. `LiveStreamBudget.ts:87` fails the subscription if this one item exceeds 8 MiB, even with nothing else retained and the consumer idle.\n3. Delivery would have sent only the `projectActivityEvent` result, which summarizes outputs such as `aggregatedOutput` and `rawOutput.stdout`.\n\nFor example, a `tool.completed` event with 9 MiB of command output used to arrive as a small item. It now ends the thread stream with \"The live event buffer is full\". The client resubscribes, and the replay check (`ws.ts:552`) rejects the range as over 8 MiB, so the client downloads a fresh snapshot.\n\nThe shell stream does the same at `ws.ts:1437` for such an event in any thread, although shell items never carry the payload. Smaller `tool.updated` payloads pending in the same 50 ms window add up in the same way (for example, 100 updates of 100 KiB), even though they would coalesce to one item.\n\nSuggested fix: charge what is actually kept for delivery. Project tool events before retaining them on the thread path, keeping the fields that coalescing needs. On the shell path, retain only the fields that `toShellStreamEvent` reads. Alternatively, let a single item through when nothing else is retained.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Shell subscription buffers live events under a budget of 1,000 items and 8 MiB, and delivers them through `deliver`",
+      "location": "apps/server/src/ws.ts:1411",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/ws.ts:1411-1459",
+        "apps/server/src/ws.ts:1477-1547",
+        "apps/server/src/orchestration/LiveStreamBudget.ts:131-184",
+        "packages/client-runtime/src/rpc/client.ts:255-269",
+        "packages/client-runtime/src/state/shell.ts:122-136",
+        "packages/client-runtime/src/state/shell.ts:203-253"
+      ],
+      "equivalent_path": "The previous unbounded queue fed by `streamDomainEvents` and coalesced with `groupedWithin`; the thread path's coalescer",
+      "before_after": "Events were queued without limit. Now raw events of all aggregates are charged until coalesced and acknowledged. Overflow stops the producer, clears the queue and fails the stream. The completion marker still goes through the same queue as live events.",
+      "visible_effect": "A stalled client gets `OrchestrationGetSnapshotError`. The client sets the shell error message and resubscribes after 250 ms with its snapshot sequence, getting a replay or a fresh snapshot.",
+      "failure_mode": "If overflow happens during snapshot or catch-up delivery, it surfaces when `deliver` starts, through `check` or the marker's `retain`. Events are recovered from persisted state on resubscribe.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Thread subscription feeds the bounded coalescer with `offerAll` and queues the completion marker with `offer`",
+      "location": "apps/server/src/ws.ts:1588",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/ws.ts:1587-1596",
+        "apps/server/src/ws.ts:1643-1698",
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:160-229",
+        "packages/client-runtime/src/state/threads.ts:619-643"
+      ],
+      "equivalent_path": "The previous `offer` into an unbounded input queue, then `offerAndWait` and `takeAll` for the marker",
+      "before_after": "Source batches are now processed under the mutex. The marker flushes pending updates and is appended to the output queue, so it stays behind events already processed. Overflow clears pending and queued items and fails the stream.",
+      "visible_effect": "The client sets the thread stream error and resubscribes after 250 ms from `lastSequence`, so dropped events are replayed or covered by a snapshot.",
+      "failure_mode": "The producer is raced against `failed`, so it detaches from PubSub even while delivery waits for an ACK. No later event is emitted after the first one that is refused.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Overlapping writers of the budget and the coalescer state: producer, flush timer, close and delivery",
+      "location": "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:206",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration/LiveStreamBudget.ts:79-129",
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:125-156",
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:163-223",
+        "apps/server/src/ws.ts:1416-1433"
+      ],
+      "equivalent_path": "The previous single consumer of the input queue plus the mutex",
+      "before_after": "`retain`, `replace` and `release` each check and mutate inside one synchronous `Effect.suspend`, with no await between. `pendingUpdates` is changed by the producer, the timer and `close` under the same mutex, and `flushPending` is uninterruptible. The shell close sets its flag before its first await.",
+      "failure_mode": "No lost or reordered update found.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The budget, the overflow cleanup and the client's resume path hold together. I found no case where an event is lost or reordered: after an overflow the client resubscribes from its last sequence. One optional point is that a single raw event over 8 MiB fails subscriptions even for fast clients. The limits for slow links on busy servers are a judgement call. This was a read-only review, so no tests were run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 891,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 49,
+      "costUsd": 1.2483083000000001
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "d536b0580d044967dc644498d8c5a6e96464f767"
+  },
+  "execution": {
+    "costUsdEstimate": 1.2483083000000001,
+    "usage": {
+      "input": 36,
+      "output": 44293,
+      "cacheRead": 824363,
+      "cacheWrite": 289148
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 49,
+    "durationMs": 93673,
+    "stop": "complete",
+    "notices": []
+  }
+}

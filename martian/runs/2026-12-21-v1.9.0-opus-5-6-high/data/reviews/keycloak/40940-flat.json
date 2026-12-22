@@ -1,0 +1,148 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-40940-flat` of keycloak-40940-flat against 7fd37690c44c7068cb19ecee3aa6ff99c46a821d (merge-base 7fd3769)",
+    "repository": {
+      "name": "keycloak-40940-flat"
+    },
+    "base": {
+      "sha": "7fd37690c44c7068cb19ecee3aa6ff99c46a821d",
+      "ref": "7fd37690c44c7068cb19ecee3aa6ff99c46a821d"
+    },
+    "head": {
+      "sha": "58db8ffad86bb46e3b996d5667d66897ba735757",
+      "ref": "pr-40940-flat"
+    },
+    "title": "pr-40940-flat",
+    "description": "Fix concurrent group access to prevent NullPointerException",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/GroupAdapter.java",
+      "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/entities/CachedGroup.java",
+      "services/src/main/java/org/keycloak/utils/GroupUtils.java",
+      "tests/base/src/test/java/org/keycloak/tests/admin/group/GroupTest.java"
+    ],
+    "reviewed": [
+      "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/GroupAdapter.java",
+      "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/entities/CachedGroup.java",
+      "services/src/main/java/org/keycloak/utils/GroupUtils.java",
+      "tests/base/src/test/java/org/keycloak/tests/admin/group/GroupTest.java"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/GroupAdapter.java",
+      "line": 268,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Paginated getSubGroupsStream overloads still throw the same NPE for a concurrently deleted group",
+      "body": "The PR guards `getSubGroupsCount()` against `modelSupplier.get()` returning null, but the three overloads just above it (lines 256, 262 and 268) still dereference `modelSupplier.get()` unguarded. The supplier returns null when the group is still in the cache but its row is gone (`getGroupModel()` at line 299, `JpaRealmProvider.getGroupById` line 513).\n\n`GET /groups/{id}/children` reaches this. `GroupsResource.getGroupById` (line 140) gets a cached adapter, so its null check passes. `GroupResource.getSubGroups` (line 180) then calls `group.getSubGroupsStream(search, exact, -1, -1)`, which lands on line 268. If another request deletes the group in between, the caller gets an NPE instead of an empty list or a 404.\n\nApply the same null check in these three methods and return `Stream.empty()`. `GroupModel` documents these streams as never null, and `CachedGroup.getSubGroups` already falls back to an empty set when the source is null.",
+      "anchor": "outside"
+    },
+    {
+      "path": "tests/base/src/test/java/org/keycloak/tests/admin/group/GroupTest.java",
+      "line": 149,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Reader thread is never joined, so failures can be missed and the thread can leak",
+      "body": "The reader thread is started without keeping a reference, and the test never waits for it.\n\n- **Missed failures:** `deletedAll.set(true)` is followed immediately by the assertion on `caughtExceptions`. A `groups()` call still in flight can fail after the assertion has run, so its exception is lost and the test passes. That request also overlaps with the next test or the realm teardown.\n- **Leaked thread:** if any `remove()` in the delete loop throws, `deletedAll` is never set. The non-daemon thread then keeps calling the server and appending to the `CopyOnWriteArrayList` for as long as the JVM runs, including through later tests.\n\nKeep the `Thread` in a variable, set the flag in a `finally` around the delete loop, and `join()` it with a timeout before asserting. Also register `managedRealm.cleanup()` for the created groups, or delete them in the `finally`, so a mid-test failure does not leave \"Test Group N\" groups in the realm for other tests.",
+      "anchor": "diff"
+    },
+    {
+      "path": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/GroupAdapter.java",
+      "line": 275,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Returning null breaks the documented contract of getSubGroupsCount",
+      "body": "`GroupModel.getSubGroupsCount()` is documented as \"Never returns {@code null}\" (`GroupModel.java` line 296), and both the default and the JPA implementation honour that. This is now the only implementation that can return null, so a provider or extension that unboxes the result gets the NPE this change is meant to remove.\n\nThe only in-tree caller, `GroupUtils.populateSubGroupCount`, tolerates null, but the null then reaches the clients. The admin UI's `GroupPickerDialog.tsx` tests `subGroupCount !== 0` (lines 324 and 379), so it would treat the deleted group as having children.\n\nReturning `0L` keeps the contract and matches the empty fallbacks `CachedGroup` uses for a missing source. If null is meant to signal \"group is gone\", update the Javadoc on `GroupModel`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "services/src/main/java/org/keycloak/utils/GroupUtils.java",
+      "line": 47,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Hierarchy building still fails if a parent group is deleted during the request",
+      "body": "This is the same race, one step further along the listing path. `session.groups().getGroupById(realm, currGroup.getParentId())` returns null when the parent has been deleted and evicted from the cache (`RealmCacheSession.getGroupById` line 973). For an admin with `canView()`, nothing checks `parentModel` before `toRepresentation(groupEvaluator, parentModel, full)` at line 57, which calls `group.getId()` on null (`ModelToRepresentation.java` line 152).\n\nIt is reachable from `GET /groups?search=...` or `?q=...`, where matched subgroups are resolved first and their parents afterwards. The new test only lists top-level groups with a null search, so it never enters this loop.\n\nSince the PR aims to stop NPEs on concurrent group access, consider handling a null parent here, for example by dropping the orphaned child as the no-permission branch at lines 52-53 does.",
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Read the subgroup count of a cached group whose database row was deleted by a concurrent request",
+      "location": "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/GroupAdapter.java:274",
+      "status": "closed",
+      "evidence": [
+        "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/GroupAdapter.java:254-276",
+        "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/GroupAdapter.java:70-76",
+        "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/GroupAdapter.java:298-300",
+        "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/LazyModel.java:15-20",
+        "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/DefaultLazyLoader.java:45-58",
+        "model/infinispan/src/main/java/org/keycloak/models/cache/infinispan/RealmCacheSession.java:964-986",
+        "model/jpa/src/main/java/org/keycloak/models/jpa/JpaRealmProvider.java:511-517",
+        "model/jpa/src/main/java/org/keycloak/models/jpa/GroupAdapter.java:190-207",
+        "server-spi/src/main/java/org/keycloak/models/GroupModel.java:293-300",
+        "services/src/main/java/org/keycloak/utils/GroupUtils.java:89-92",
+        "js/apps/admin-ui/src/groups/components/GroupTree.tsx:204-217",
+        "js/apps/admin-ui/src/components/group/GroupPickerDialog.tsx:324"
+      ],
+      "equivalent_path": "The JPA GroupAdapter.getSubGroupsCount runs a count query and always returns a value. Inside the cache adapter, the lazy loaders for attributes, role mappings and subgroups use an empty fallback when the source model is null.",
+      "before_after": "Before, the adapter fetched the delegate on every call and dereferenced it, giving an NPE when the row was gone. Now it goes through the memoizing modelSupplier and returns null when the row is gone. For existing groups the count query still runs on each call, because only the model is memoized, not the count. The sibling paginated getSubGroupsStream overloads still dereference the supplier unguarded.",
+      "visible_effect": "GroupUtils.populateSubGroupCount copies the value into GroupRepresentation.subGroupCount, so the group list responds normally and includes the just-deleted group with a null count. The admin UI group tree treats a missing count as no children, while the group picker treats it as having children.",
+      "failure_mode": "No exception is thrown for a deleted group in this method. The null contradicts the GroupModel Javadoc, and the case is not logged. If the adapter was already invalidated in the same session, isUpdated() still throws IllegalStateException.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The null check in `getSubGroupsCount()` removes the NPE when listing top-level groups during concurrent deletes. The fix is partial: the three paginated `getSubGroupsStream` overloads in the same class still dereference the same nullable model, and `GET /groups/{id}/children` reaches them. Hierarchy building in `GroupUtils` has a similar gap when a parent is deleted mid-request.\n\nThe new test never joins its reader thread, so it can miss late failures and leak the thread if a delete throws. Returning null also contradicts the \"never returns null\" contract on `GroupModel`; `0L` would keep it.\n\nThe removed `GroupUtils` helper had no remaining callers, and the `@Override` on `CachedGroup.getRealm()` does not change behaviour. This review is from reading the code only; nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 4,
+      "lines": 62,
+      "maxRisk": 5,
+      "status": "reviewed",
+      "turns": 36,
+      "costUsd": 1.0692856
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "7fd37690c44c7068cb19ecee3aa6ff99c46a821d"
+  },
+  "execution": {
+    "costUsdEstimate": 1.0692856,
+    "usage": {
+      "input": 10,
+      "output": 11215,
+      "cacheRead": 197888,
+      "cacheWrite": 100671
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 36,
+    "durationMs": 95321,
+    "stop": "complete",
+    "notices": []
+  }
+}

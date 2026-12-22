@@ -1,0 +1,167 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 108f295 of wachiman-bench-t3code against its parent (d536b05)",
+    "repository": {
+      "name": "wachiman-bench-t3code"
+    },
+    "base": {
+      "sha": "d536b0580d044967dc644498d8c5a6e96464f767",
+      "ref": "d536b05"
+    },
+    "head": {
+      "sha": "108f295cc3672716c3cb8291ce487846df5ce098",
+      "ref": "108f295"
+    },
+    "title": "fix(server): bound slow-client event buffers (#9715)",
+    "description": "fix(server): bound slow-client event buffers (#9715)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration/LiveStreamBudget.test.ts",
+      "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.test.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "apps/server/src/server.test.ts",
+      "apps/server/src/ws.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration/LiveStreamBudget.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "apps/server/src/ws.ts",
+      "apps/server/src/orchestration/LiveStreamBudget.test.ts",
+      "apps/server/src/orchestration/ThreadLiveEventCoalescer.test.ts",
+      "apps/server/src/server.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/ws.ts",
+      "line": 1437,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Shell budget counts every uncoalesced domain event",
+      "body": "Every domain event from every thread is charged here at its full raw size, and stays charged until coalescing runs. Coalescing only runs when delivery pulls (`ws.ts:1455-1458`), which waits for the client's ACK.\n\nWith several agents streaming, or while a large initial snapshot is in flight, a slow remote client can pass 1,000 events even though they would collapse to a few shell items. The stream then fails. Because the gap is over `SHELL_RESUME_MAX_GAP` (1,000), the retry downloads a full snapshot, which puts the same pressure on the link again.\n\nConsider keeping only the latest event per aggregate while events wait, or giving the shell its own limits.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts",
+      "line": 170,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Raw payloads can overflow the budget before projection or coalescing",
+      "body": "The raw event is charged before `projectActivityEvent` strips it and before `tool.updated` events are coalesced (lines 129-136).\n\nUp to 512 pending updates may accumulate in the 50 ms window, so about 16 KB of raw payload each already reaches the 8 MiB limit. A single raw tool event over 8 MiB fails at once. In both cases a client that is keeping up gets a stream error and resubscribes, although what it would have received is small.\n\nConsider coalescing pending updates before rejecting on bytes, or charging the projected size where the raw event is not kept.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "A thread subscription now fails with OrchestrationGetSnapshotError when its live buffer exceeds 1,000 items or 8 MiB",
+      "location": "apps/server/src/orchestration/LiveStreamBudget.ts:64",
+      "status": "closed",
+      "evidence": [
+        "packages/client-runtime/src/rpc/client.ts:255-269",
+        "packages/client-runtime/src/state/threads.ts:619-641",
+        "packages/client-runtime/src/state/threads.ts:243-252",
+        "apps/server/src/ws.ts:1620-1656",
+        "apps/server/src/ws.ts:529-552"
+      ],
+      "equivalent_path": "Other expected failures of subscribeThread, handled by the client's durable subscription",
+      "before_after": "Before, the buffers were unbounded. Now the stream fails and the client re-runs makeSubscribeInput after 250 ms, resuming from lastSequence.",
+      "visible_effect": "The thread's error state is set briefly, then the client resubscribes and replays or receives a fresh snapshot.",
+      "failure_mode": "Events dropped from the server buffer are recovered from the persisted store through replay (gap and payload bounded) or a snapshot. The batch awaiting an ACK stays charged until the stream ends.",
+      "evidence_checked": true
+    },
+    {
+      "action": "A shell subscription now fails when its live buffer is full",
+      "location": "apps/server/src/ws.ts:1411",
+      "status": "closed",
+      "evidence": [
+        "packages/client-runtime/src/state/shell.ts:203-252",
+        "apps/server/src/ws.ts:1499-1547",
+        "apps/server/src/ws.ts:334"
+      ],
+      "equivalent_path": "The client's shell resubscribe on an expected failure",
+      "before_after": "Before, the queue was unbounded. Now the client retries after 250 ms. It resumes from snapshotSequence if it applied an authoritative snapshot on this session, and otherwise reloads the HTTP snapshot.",
+      "visible_effect": "A synchronization error state, then replay or a full snapshot.",
+      "failure_mode": "A gap over 1,000 events falls back to a snapshot, so removals are recovered. Repeated overflow under load repeats the snapshot download (see finding).",
+      "evidence_checked": true
+    },
+    {
+      "action": "The completion marker is offered through the coalescer mutex and delivered by the single live stream, replacing offerAndWait and takeAll",
+      "location": "apps/server/src/ws.ts:1645",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:160-203",
+        "apps/server/src/ws.ts:1685-1691"
+      ],
+      "equivalent_path": "The previous offerAndWait followed by takeAll",
+      "before_after": "offer flushes pending updates and then queues the marker, so earlier processed events still come before it. It fails if the budget has already overflowed.",
+      "visible_effect": "The client reaches synchronized after the buffered events, as before.",
+      "failure_mode": "On overflow no marker is sent, the stream errors and the client resubscribes.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Producer, coalescer, window timer and close share the retained set and pending updates",
+      "location": "apps/server/src/orchestration/LiveStreamBudget.ts:98",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration/LiveStreamBudget.ts:79-129",
+        "apps/server/src/orchestration/ThreadLiveEventCoalescer.ts:141-223",
+        "apps/server/src/ws.ts:1449-1454"
+      ],
+      "before_after": "retain and replace check and write synchronously inside Effect.suspend. The thread coalescer serializes offers, flushes and close with one mutex. The shell consumer awaits refetches between reading and replace, and replace rechecks failure and membership.",
+      "failure_mode": "No lost update or stale overwrite found.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change bounds the thread and shell live buffers, including the batch waiting for an ACK. The client-runtime subscriptions resubscribe after the new overflow error and recover by replay or snapshot. I found no correctness defect in the paths I read.\n\nTwo points are worth considering, both about how early the limits trip. The shell budget counts every uncoalesced domain event, and the thread budget counts raw payloads before projection and coalescing. Either can make a slow client, or in a large burst a healthy one, resubscribe even though what it would receive is small.\n\nI read `ws.ts` only around the changed subscription code and its helpers, not the whole file. Nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 891,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 13,
+      "costUsd": 0.3891068
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "d536b0580d044967dc644498d8c5a6e96464f767"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3891068,
+    "usage": {
+      "input": 10,
+      "output": 15851,
+      "cacheRead": 260143,
+      "cacheWrite": 81825
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 13,
+    "durationMs": 104872,
+    "stop": "complete",
+    "notices": []
+  }
+}

@@ -1,0 +1,163 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 3fdcef0 of wachiman-bench-t3code against its parent (48745ff)",
+    "repository": {
+      "name": "wachiman-bench-t3code"
+    },
+    "base": {
+      "sha": "48745ffba50d8c00e430fc3d06244b4317690227",
+      "ref": "48745ff"
+    },
+    "head": {
+      "sha": "3fdcef09944955a3e94e906ecf892bfbc1f7efc4",
+      "ref": "3fdcef0"
+    },
+    "title": "fix(server): recover pulls from unrelated ref locks (#22107)",
+    "description": "fix(server): recover pulls from unrelated ref locks (#22107)",
+    "author": "Yash Singh"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2670,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Pull can hang for minutes on a status fetch that is stuck or has not started",
+      "body": "`Fiber.await(pending)` has no limit. A fiber is put in `statusFetches` (line 1310) before it gets one of the 4 `statusFetchProcesses` permits (line 1302), and the 5-minute timeout (line 1291) only starts once git runs.\n\nIf 4 remotes hang (for example, hosts behind a VPN that is down), a healthy repository's status fetch queues behind them. Pull on that repository then waits for a fetch that holds no reference locks, for about 5 minutes, or longer with more queued remotes. A hung fetch on the pull's own remote also holds Pull for up to 5 minutes before its 30 s timeout starts. Before this change the pull waited at most for the 5 s status refresh.\n\nWait only for a fetch whose git process has started (a queued one can be left queued or cancelled), and put a limit on that wait that ends in a visible error. Add a test for a pull while all 4 slots are busy.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2693,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "An `index.lock` failure is treated and reported as a reference lock",
+      "body": "`isRefLockFailure` also matches `fatal: Unable to create '….lock':` (line 592), which includes `.git/index.lock`. A pull blocked by a stale index lock is then retried. Its error says Git \"could not update a local reference\" and that something \"may be blocking the fetch\" (line 581), although the checkout update is what failed. Consider excluding `index.lock` here, or giving it its own message.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Pull now reads local status only and waits for any in-flight status fetch of the branch's remote before running git pull",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:2642",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2664-2671",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1288-1311",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2241-2252",
+        "apps/server/src/ws.ts:2756-2763"
+      ],
+      "equivalent_path": "statusDetails refreshes the upstream through the cache (5 s wait) and then reads local status; pull previously used it",
+      "before_after": "Before: pull did the bounded status refresh first. After: no refresh is started, but an existing fetch is awaited with no limit, including one still queued for a permit.",
+      "visible_effect": "The Pull action stays pending while waiting; ws vcsPull refreshes git status after success.",
+      "failure_mode": "A hung or queued fetch delays the pull by 5 minutes or more. A failed fetch is ignored by Fiber.await and the pull proceeds.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Status refresh runs git fetch in a service-scoped fiber and waits for it for at most 5 s",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:1288",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1278-1322",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1520-1557",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:924-925"
+      ],
+      "equivalent_path": "The former direct fetch with a 5 s timeout inside the refresh cache lookup",
+      "before_after": "Before: the fetch was killed at 5 s. After: it continues for up to 5 minutes, in one of 4 slots, shared by all callers for the same repository and remote. Failure cooldown is recorded inside the fiber.",
+      "visible_effect": "Status reads use the last fetched refs; a later poll reads the new ones.",
+      "failure_mode": "Failures log a warning and back off. With 4 hung remotes, other repositories' fetches queue and their ahead/behind counts stay stale, with only a debug log.",
+      "evidence_checked": true
+    },
+    {
+      "action": "A pull that fails on a lock is retried once, scoped to the configured upstream",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:2693",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2693-2741",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:3932-3947",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:588-596"
+      ],
+      "equivalent_path": "fetchRemote reruns the same fetch once on a ref lock failure",
+      "before_after": "Before: the failure was reported as 'git pull failed'. After: if branch and HEAD are unchanged and there is a single merge ref, git pull --ff-only -- remote ref runs; a failure carries a fixed diagnosis.",
+      "visible_effect": "The pull succeeds past an unrelated branch's lock, or an error message is returned.",
+      "failure_mode": "index.lock failures also match and get a reference-lock message.",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the whole wait for a pull and for a status refresh",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:1314",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1314-1321",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2670",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2681-2685",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1054-1066"
+      ],
+      "before_after": "The status wait is capped at 5 s. Each pull attempt is capped at 30 s, so 60 s with the retry. The wait on a pending fetch before the pull is bounded only by the fetch's queue position plus its 5-minute timeout.",
+      "visible_effect": "Pull can stay pending for many minutes.",
+      "failure_mode": "No single deadline covers the pull action.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The background fetch and the scoped pull retry hold up in the paths I read, but the new unbounded wait in `pullCurrentBranch` can hold a Pull for minutes, even on a fetch that never started. A smaller issue is that `index.lock` failures get a reference-lock message. I did not run any code or tests.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 686,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 18,
+      "costUsd": 0.37234619999999996
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "48745ffba50d8c00e430fc3d06244b4317690227"
+  },
+  "execution": {
+    "costUsdEstimate": 0.37234619999999996,
+    "usage": {
+      "input": 10,
+      "output": 12112,
+      "cacheRead": 269837,
+      "cacheWrite": 89689
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 18,
+    "durationMs": 77028,
+    "stop": "complete",
+    "notices": []
+  }
+}

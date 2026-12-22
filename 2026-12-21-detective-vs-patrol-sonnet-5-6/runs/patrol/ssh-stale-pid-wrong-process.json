@@ -1,0 +1,196 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 36f91c4 of wachiman-bench-t3code against its parent (7371925)",
+    "repository": {
+      "name": "wachiman-bench-t3code"
+    },
+    "base": {
+      "sha": "737192594f47d87f28b5f5a3fda3ef792a0d7972",
+      "ref": "7371925"
+    },
+    "head": {
+      "sha": "36f91c45687f97fc8e12ff89eaa8cff6f23abe8b",
+      "ref": "36f91c4"
+    },
+    "title": "fix(ssh): reconnecting keeps the remote server and its agents running (#19432)",
+    "description": "fix(ssh): reconnecting keeps the remote server and its agents running (#19432)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "packages/ssh/src/tunnel.test.ts",
+      "packages/ssh/src/tunnel.ts"
+    ],
+    "reviewed": [
+      "packages/ssh/src/tunnel.ts",
+      "packages/ssh/src/tunnel.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/ssh/src/tunnel.ts",
+      "line": 720,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A recycled PID now makes every reconnect fail",
+      "body": "`server_running` only checks that some live process has the recorded PID. It does not check that the process is the T3 server. Take a remote reboot or crash after which `$REMOTE_PID` belongs to another process of the same user. With the runner unchanged, `wait_ready` on the recorded port fails and the script exits 1, leaving the pid, port and managed files as they were. Every retry repeats this until that unrelated process exits, while the message says the T3 server is still running. The old code replaced the record and launched a new server, although it also killed the unrelated process.\n\nBefore taking the keep-and-wait branch, confirm the process is the launched server, for example that `ps -o args= -p` contains `serve --host 127.0.0.1 --port $REMOTE_PORT`. If it does not, discard the record without killing the process and launch a new server. Keep trusting `kill -0` where `ps` is unavailable.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/ssh/src/tunnel.ts",
+      "line": 721,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "On automatic reconnect the 60s wait outlasts the client's 15s budget",
+      "body": "The connection supervisor gives each route 15s to reach synchronizing (`packages/client-runtime/src/connection/supervisor.ts:48`, `:727-734`). SSH `prepare` runs inside that budget (`resolver.ts:226`). The client therefore gives up before this 60s wait can fail, so the user likely sees a generic establishment timeout and not \"the server was left running\". The desktop IPC call cannot be cancelled by the client (`apps/web/src/connection/platform.ts:296-302`), so it keeps holding the target lock and later retries queue behind it. A server that recovers is still picked up by a later attempt. Consider whether the failure needs to reach the UI some other way.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/ssh/src/tunnel.ts",
+      "line": 706,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A busy external server still gets a second server launched beside it",
+      "body": "This predates the PR. An external default-home server that misses both 2s probes (the adoption probe at line 676, then this one) has its record cleared. A managed server is then launched on the same `--base-dir` while the first one, and its agents, may still be running. Only a server adopted in this run, or one recorded as managed, is now protected from a momentary stall. The same applies to a first-time adoption, where no record exists yet. Consider failing with a retry message, as line 721 does, when the runtime file's PID is still running. I did not check whether the server itself refuses a second instance on one home.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/ssh/src/tunnel.ts",
+      "line": 1677,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Interrupting between the delete and the close leaks the stale forward",
+      "body": "Once `tunnels.delete(key)` has run, the manager finalizer no longer knows about this entry. If the fiber is interrupted before `closeTunnelEntry` closes its scope, the `ssh -N` process is never cleaned up. `disconnectEnvironment` wraps the same two steps in `Effect.uninterruptible` (lines 1782-1785). Do the same here.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Replace a stale SSH forward without running the remote stop",
+      "location": "packages/ssh/src/tunnel.ts:1676",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:1584-1599",
+        "packages/ssh/src/tunnel.ts:1656-1692",
+        "packages/ssh/src/tunnel.ts:1780-1791"
+      ],
+      "equivalent_path": "disconnectEnvironment deletes the map entry, closes the scope inside Effect.uninterruptible, then stops the remote server explicitly.",
+      "before_after": "Before, closing the stale entry ran the finalizer with stopRemote true and stopped the managed server. After, the entry is deleted first, so the finalizer only kills the local ssh process and a new entry is created.",
+      "visible_effect": "Reconnect gets a new local port while the remote server keeps running.",
+      "failure_mode": "If the new launch fails, the old entry is already gone and the error propagates; a later disconnect still runs the remote stop. Unlike disconnect, the delete and close are not uninterruptible.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Recognise the runtime file as describing this launcher's own managed server",
+      "location": "packages/ssh/src/tunnel.ts:671",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:671-694",
+        "packages/ssh/src/tunnel.ts:711-723"
+      ],
+      "equivalent_path": "The adoption branch for a different default-home server probes it, stops the managed server and records it as external.",
+      "before_after": "Before, a self-written runtime file was treated as an external candidate. After, a matching PID with the managed marker only refreshes the port file and continues down the managed path.",
+      "visible_effect": "Reconnect reports the same port and serverKind managed.",
+      "failure_mode": "A recycled PID that matches a stale runtime file is taken for our own server, and the launch then fails on every retry.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Wait for a live but unresponsive managed server instead of killing it",
+      "location": "packages/ssh/src/tunnel.ts:720",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:54-66",
+        "packages/ssh/src/tunnel.ts:341-349",
+        "packages/ssh/src/tunnel.ts:714-723",
+        "packages/ssh/src/tunnel.ts:773-794",
+        "packages/ssh/src/tunnel.ts:917-919",
+        "packages/client-runtime/src/connection/supervisor.ts:48-49",
+        "packages/client-runtime/src/connection/resolver.ts:226-230"
+      ],
+      "equivalent_path": "The fresh-launch path waits REMOTE_READY_TIMEOUT_MS, then kills the server and removes its files.",
+      "before_after": "Before, a 2s probe failure killed and replaced the server. After, the script waits 60s, then exits 1 and keeps the server and its files.",
+      "visible_effect": "The SSH command fails with the stderr message. On supervisor-driven reconnect the client's 15s establishment budget likely expires first.",
+      "failure_mode": "Bound: at most one 2s adoption probe plus the 60s wait, with about 1s probe overshoot each, within the 90s node-script and 900s archive SSH timeouts. A permanently wedged server is not replaced until the runner changes or the user disconnects.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Skip the second probe for a server adopted in this run",
+      "location": "packages/ssh/src/tunnel.ts:704",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:676-710",
+        "packages/ssh/src/tunnel.ts:729-743"
+      ],
+      "equivalent_path": "A previously recorded external server is re-probed for 2s and its record cleared on failure.",
+      "before_after": "Before, an adopted server was probed twice. After, it is probed once, and again only if its process has exited.",
+      "visible_effect": "The launch result reports serverKind external on the adopted port.",
+      "failure_mode": "A server that was not adopted in this run and misses both 2s probes still gets a second server launched on the same home, as before this PR.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Treat zombie processes as not running using ps",
+      "location": "packages/ssh/src/tunnel.ts:625",
+      "status": "closed",
+      "evidence": [
+        "packages/ssh/src/tunnel.ts:615-630",
+        "packages/ssh/src/tunnel.ts:780-790"
+      ],
+      "equivalent_path": "wait_for_pid_exit and the stop script use kill -0 alone.",
+      "before_after": "Before, a zombie counted as running. After, a ps state containing Z counts as exited; if ps fails, kill -0 is trusted.",
+      "visible_effect": "A crashed, unreaped server is replaced on reconnect.",
+      "failure_mode": "ps without -p support yields empty output and falls back to the previous kill -0 behaviour. The function does not verify which program owns the PID.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The core change holds up on reading: a stale forward is now replaced without stopping the remote server, and a managed server is no longer mistaken for an external one or killed after a 2s stall. One regression needs fixing: the launcher trusts any live process at the recorded PID, so a recycled PID makes every reconnect fail where it used to recover. Three smaller points: the client's 15s budget likely hides the new 60s failure message, a busy external server can still get a second server beside it (predates this PR), and the stale-forward close is not protected against interruption. Nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 534,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 15,
+      "costUsd": 0.3886345
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "737192594f47d87f28b5f5a3fda3ef792a0d7972"
+  },
+  "execution": {
+    "costUsdEstimate": 0.3886345,
+    "usage": {
+      "input": 14,
+      "output": 15369,
+      "cacheRead": 392290,
+      "cacheWrite": 78275
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 15,
+    "durationMs": 103673,
+    "stop": "complete",
+    "notices": []
+  }
+}

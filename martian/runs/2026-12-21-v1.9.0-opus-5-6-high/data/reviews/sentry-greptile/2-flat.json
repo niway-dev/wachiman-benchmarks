@@ -1,0 +1,297 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-2-flat` of sentry-greptile-2-flat against 28e3db2520d4ea28c57b08da57b83917ba7b2e15 (merge-base 28e3db2)",
+    "repository": {
+      "name": "sentry-greptile-2-flat"
+    },
+    "base": {
+      "sha": "28e3db2520d4ea28c57b08da57b83917ba7b2e15",
+      "ref": "28e3db2520d4ea28c57b08da57b83917ba7b2e15"
+    },
+    "head": {
+      "sha": "0a146e79fd12e970407a831353ad3b24f7c6ed71",
+      "ref": "pr-2-flat"
+    },
+    "title": "pr-2-flat",
+    "description": "Optimize spans buffer insertion with eviction during insert",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "src/sentry/api/endpoints/organization_auditlogs.py",
+      "src/sentry/api/paginator.py",
+      "src/sentry/scripts/spans/add-buffer.lua",
+      "src/sentry/spans/buffer.py",
+      "src/sentry/spans/consumers/process/factory.py",
+      "src/sentry/utils/cursors.py",
+      "tests/sentry/spans/consumers/process/test_consumer.py",
+      "tests/sentry/spans/consumers/process/test_flusher.py",
+      "tests/sentry/spans/test_buffer.py"
+    ],
+    "reviewed": [
+      "src/sentry/api/endpoints/organization_auditlogs.py",
+      "src/sentry/api/paginator.py",
+      "src/sentry/scripts/spans/add-buffer.lua",
+      "src/sentry/spans/buffer.py",
+      "src/sentry/spans/consumers/process/factory.py",
+      "src/sentry/utils/cursors.py",
+      "tests/sentry/spans/consumers/process/test_consumer.py",
+      "tests/sentry/spans/consumers/process/test_flusher.py",
+      "tests/sentry/spans/test_buffer.py"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/sentry/api/endpoints/organization_auditlogs.py",
+      "line": 71,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Audit log requests without an org member now return 500",
+      "body": "`organization_context.member` is `None` whenever the caller is not an organization member (`organizations/services/organization/model.py:344-346`; `impl.py:123-125` leaves it `None` when `user_id` is `None`). This line dereferences it on every request, even when `optimized_pagination` is not sent.\n\nAn org API key authenticates with an anonymous user and still passes the permission check: `auth/access.py:942-943` calls `from_rpc_auth`, which grants all `SENTRY_SCOPES`. `is_superuser` is then false, `member` is `None`, and `.has_global_access` raises `AttributeError`, returned as a 500 by `api/base.py:316-328`. Sentry app tokens with `org:write` take the similar path at `access.py:917-918`. These callers got their audit logs before this change.\n\nGuard for `member is None`, and evaluate the check only when `use_optimized` is true.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/paginator.py",
+      "line": 840,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "OptimizedCursorPaginator crashes on the datetime key it is used with",
+      "body": "`get_item_key` runs `math.floor`/`math.ceil` on `getattr(item, self.key)`. The only caller orders by `-datetime` (`organization_auditlogs.py:79-80`), and `AuditLogEntry.datetime` is a `DateTimeField` (`models/auditlogentry.py:69`), so this raises `TypeError`. `build_cursor` calls the key function on the first row of any non-empty page (`utils/cursors.py:121-122`), so `?optimized_pagination=true` returns 500 as soon as the organization has one audit log entry.\n\n`value_from_cursor` (line 843) has the same problem: it passes the raw number into a comparison against a timestamp column, where `DateTimePaginator` converts it (lines 233-241). Subclass `DateTimePaginator`, or drop this class and keep using the existing one.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/paginator.py",
+      "line": 882,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Negative offsets always raise: Django querysets reject negative slices",
+      "body": "The comment on line 876 says the Django ORM handles negative slicing automatically. It does not: `QuerySet.__getitem__` raises `ValueError: Negative indexing is not supported.` (Django is pinned to 5.2.1 in `requirements-frozen.txt:36`). A cursor such as `0:-5:0` parses fine (`utils/cursors.py:59`) and reaches this slice. `paginate` only converts `BadPaginationError` to a 400 (`api/base.py:540-541`), so the caller gets a 500.\n\nThe advertised feature therefore cannot work. Remove the branch and raise `BadPaginationError` for negative offsets, as `OffsetPaginator` does at lines 286-287.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/paginator.py",
+      "line": 182,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Shared BasePaginator change does not do what its comment says",
+      "body": "The comment claims negative offsets are allowed and safe because the queryset handles boundaries. In practice, a negative offset on a forward cursor is now silently clamped to 0, so an invalid cursor returns the first page. On a previous-page cursor it is still passed to the slice, which raises. No negative offset is ever honoured.\n\nThis affects every `BasePaginator` subclass, including `Paginator` and `DateTimePaginator`. Restore the original two lines, or reject negative offsets with `BadPaginationError` in both directions.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/utils/cursors.py",
+      "line": 26,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Comment describes a feature the code does not have",
+      "body": "The line below is unchanged: `int(offset)` always accepted negative numbers. The comment presents that as a new performance optimization for reverse pagination, but nothing downstream supports it, since `BasePaginator` clamps or raises and `OffsetPaginator` rejects negative offsets (`api/paginator.py:182`, `286-287`). Remove the comment.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/endpoints/organization_auditlogs.py",
+      "line": 69,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "has_global_access is not an administrator check",
+      "body": "The comments here and on line 82 say the feature is limited to authorized administrators, but `OrganizationMember.has_global_access` defaults to `True` for every member (`models/organizationmember.py:216`). The effective restriction is the endpoint's existing `org:write` permission. If an admin gate is wanted, check a scope or role; otherwise remove the condition and the comments.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/buffer.py",
+      "line": 197,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Deploying over existing buffers fails with WRONGTYPE",
+      "body": "Segment keys keep the `span-buf:s:` prefix but change from Redis sets to sorted sets. Any segment buffered by the previous version is still a set when this code starts, and its key can live for up to `redis_ttl` = 3600s (line 151).\n\n- `ZADD` here, or `ZCARD`/`ZUNIONSTORE` in `add-buffer.lua`, fails with `WRONGTYPE` when a new span lands on such a key, so `process_batch` raises.\n- `flush_segments` reads the old keys from the unchanged `span-buf:q:` queue and calls `ZSCAN` on them (line 434). The flusher re-raises and dies (`flusher.py:157-159`), and it hits the same keys after each restart until they expire.\n- During a rolling deploy, old consumers hit the reverse error on new keys.\n\nUse a new prefix for the segment keys. The queue needs one too, or the new flusher will still pick up old set keys from it. Decide how the old buffers are drained.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/scripts/spans/add-buffer.lua",
+      "line": 63,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Spans are evicted with no metric or log",
+      "body": "When a segment exceeds 1000 spans, `ZPOPMIN` discards the excess and nothing records it: the script's return value (line 72) does not include the count, and the PR removes the `segment_span_count_exceeded` metric and the error log from `_load_segment_data`. Truncated segments are then flushed as if they were complete.\n\nThe evicted spans are those that ended first, which can include the segment span when more than 1000 children finish after it (async work, clock skew). In that case the segments consumer returns early and skips release/environment creation and performance issue detection (`process_segments/message.py:44-57`).\n\nReturn the number of evicted spans from the script and emit a metric in `process_spans`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/scripts/spans/add-buffer.lua",
+      "line": 47,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "ZUNIONSTORE sums the timestamps of duplicate payloads",
+      "body": "`ZUNIONSTORE` defaults to `AGGREGATE SUM`. If the same payload is in both sets, its score becomes twice the end timestamp. This happens when Kafka redelivers a batch, because spans are written to Redis before offsets are committed (`factory.py:25-26`): the replayed span is added to its parent's key and then merged into the segment that already holds it.\n\nScores decide which spans `ZPOPMIN` evicts, so replayed spans look like the newest and the wrong spans are dropped. Add `\"AGGREGATE\", \"MAX\"` here and on line 53.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/scripts/spans/add-buffer.lua",
+      "line": 30,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Redirect limit cut tenfold and its explanation removed",
+      "body": "The loop limit drops from 10000 to 1000, and the comment explaining the consequence was deleted. The consequence still applies: if a redirect chain is longer than the limit, the loop ends on an intermediate span ID and the spans are stored under the wrong segment key, splitting the segment. Keep the comment with the new number and say why 1000 is enough.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/buffer.py",
+      "line": 158,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "max_segment_spans no longer has any effect",
+      "body": "The check that used `self.max_segment_spans` was removed, so the constructor argument (default 1001, line 150) is stored and never read. The real limit is the literal 1000 in `add-buffer.lua:62-63`. Pass the value to the script as an argument, or delete the parameter.",
+      "anchor": "outside"
+    },
+    {
+      "path": "src/sentry/spans/buffer.py",
+      "line": 39,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Module docstring does not mention sorted sets or eviction",
+      "body": "The docstring still says payloads are added to \"the set\" (here and on line 58). It should say that segments are sorted sets scored by `end_timestamp_precise`, and that a segment keeps only the 1000 spans with the latest end timestamps. That behaviour is now visible only in the Lua script.",
+      "anchor": "outside"
+    },
+    {
+      "path": "tests/sentry/spans/test_buffer.py",
+      "line": 491,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "No test covers the eviction this PR adds",
+      "body": "The test changes only add `end_timestamp_precise=1700000000.0` to existing spans. No test exceeds 1000 spans or uses different timestamps, so the eviction, its order and the scores after a merge are all untested. Add a test that inserts more than 1000 spans with distinct end timestamps across several batches and checks which ones survive, plus one that replays a batch.\n\nThe new audit log pagination path has no test either; a single request with `optimized_pagination=true` would have exposed the `TypeError`.",
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "GET organization audit logs with optimized_pagination=true",
+      "location": "src/sentry/api/endpoints/organization_auditlogs.py:73",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/api/endpoints/organization_auditlogs.py:73-83",
+        "src/sentry/api/paginator.py:838-843",
+        "src/sentry/api/paginator.py:233-241",
+        "src/sentry/utils/cursors.py:121-122",
+        "src/sentry/models/auditlogentry.py:69",
+        "src/sentry/api/base.py:316-328",
+        "src/sentry/api/base.py:540-541"
+      ],
+      "equivalent_path": "The default DateTimePaginator branch of the same endpoint",
+      "before_after": "The default path converts datetimes to integer cursors and back. The new path floors the datetime directly and raises TypeError on any non-empty page.",
+      "visible_effect": "The caller receives a 500 Internal Error instead of audit log rows.",
+      "failure_mode": "TypeError is not a BadPaginationError, so it is captured and returned as a 500. A negative cursor offset also fails, at the queryset slice.",
+      "evidence_checked": true
+    },
+    {
+      "action": "GET organization audit logs without the new parameter",
+      "location": "src/sentry/api/endpoints/organization_auditlogs.py:71",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/api/endpoints/organization_auditlogs.py:71",
+        "src/sentry/organizations/services/organization/model.py:344-346",
+        "src/sentry/organizations/services/organization/impl.py:123-125",
+        "src/sentry/auth/access.py:942-943",
+        "src/sentry/auth/access.py:1178-1193",
+        "src/sentry/api/base.py:316-328"
+      ],
+      "equivalent_path": "The same endpoint before the change, which never read organization_context.member",
+      "before_after": "Before, any caller that passed the permission check got rows. Now a caller with no member record fails before pagination.",
+      "visible_effect": "Org API keys and other callers without a member record receive a 500.",
+      "failure_mode": "AttributeError on None, captured and returned as a 500.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Store span payloads in sorted sets and evict above 1000 during insert",
+      "location": "src/sentry/spans/buffer.py:197",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/spans/buffer.py:194-201",
+        "src/sentry/spans/buffer.py:430-453",
+        "src/sentry/spans/buffer.py:151",
+        "src/sentry/scripts/spans/add-buffer.lua:43-64",
+        "src/sentry/spans/consumers/process/flusher.py:121-123",
+        "src/sentry/spans/consumers/process/flusher.py:157-159",
+        "src/sentry/spans/consumers/process_segments/message.py:44-57"
+      ],
+      "equivalent_path": "The previous SADD/SUNIONSTORE storage with a span count check when loading segments",
+      "before_after": "Before, an oversized segment was dropped whole with a metric and an error log. Now it is truncated to the 1000 latest-ending spans with no signal. Key names are unchanged although the Redis type changed.",
+      "visible_effect": "Large segments reach the segments topic incomplete, possibly without the segment span.",
+      "failure_mode": "Existing set keys cause WRONGTYPE errors in both process_spans and the flusher until those keys expire. The flusher captures the exception and dies.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Read end_timestamp_precise from every incoming span message",
+      "location": "src/sentry/spans/consumers/process/factory.py:141",
+      "status": "open",
+      "evidence": [
+        "src/sentry/spans/consumers/process/factory.py:134-143",
+        "src/sentry/spans/consumers/process_segments/message.py:121"
+      ],
+      "equivalent_path": "The segments consumer already reads the same field with direct indexing",
+      "before_after": "Before, this consumer did not need the field. Now a message without it raises KeyError in process_batch.",
+      "failure_mode": "KeyError propagates out of process_batch and fails the whole batch. cast() does no runtime validation.",
+      "open_question": "Does the ingest-spans v1 schema in sentry-kafka-schemas 1.3.6 mark end_timestamp_precise as required? The package is not in the checkout.",
+      "candidates": [
+        "requirements-frozen.txt"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR body describes only the span buffer change, but the diff also adds an audit log pagination mode and edits the shared `BasePaginator`. Neither is mentioned.\\n\\nThree problems should be fixed before merging:\\n\\n- **Audit logs without a member record:** org API keys and similar callers now get a 500 on every audit log request, even without the new parameter.\\n- **`optimized_pagination=true`:** it returns a 500 whenever there is an entry to show, because the new paginator cannot handle datetime keys.\\n- **Span buffer deploy:** segment keys change Redis type under the same name, so buffers left by the previous version cause WRONGTYPE errors in the consumer and the flusher until they expire.\\n\\nThe eviction logic also drops spans with no metric or log, can pick the wrong spans after a Kafka replay, and has no test. The pagination changes would be better removed from this PR: negative offsets cannot work on Django querysets, and nothing in the repository uses the new mode.\\n\\nOne point could not be checked: whether the Kafka schema guarantees `end_timestamp_precise`, which the consumer now requires.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 9,
+      "lines": 212,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 38,
+      "costUsd": 1.4027762
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "28e3db2520d4ea28c57b08da57b83917ba7b2e15"
+  },
+  "execution": {
+    "costUsdEstimate": 1.4027762,
+    "usage": {
+      "input": 10,
+      "output": 15612,
+      "cacheRead": 326921,
+      "cacheWrite": 128139
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 38,
+    "durationMs": 165010,
+    "stop": "complete",
+    "notices": []
+  }
+}
