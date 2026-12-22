@@ -174,7 +174,11 @@ export async function runWachimanBenchmark(opts: {
 
   const perPrBudget = opts.perPrBudgetUsd ?? 3.0;
   const maxSpend = opts.maxSpendUsd ?? 25.0;
-  const profile = opts.profile ?? "isolated:personal";
+  const provider = process.env.WACHIMAN_PROVIDER?.trim().toLowerCase() ?? "claude-code";
+  const profile =
+    opts.profile === "none" || (provider && provider !== "claude-code")
+      ? undefined
+      : (opts.profile ?? "isolated:personal");
 
   const summaries: WachimanRunSummary[] = [];
   let totalSpentUsd = 0;
@@ -205,8 +209,7 @@ export async function runWachimanBenchmark(opts: {
       "<fixture>",
       "--base",
       "<base-sha>",
-      "--profile",
-      profile,
+      ...(profile ? ["--profile", profile] : []),
       "--format",
       "json",
       "--result-version",
