@@ -1,0 +1,1649 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-90045-flat` of grafana-90045-flat against 66c4dff17e9147b11fb9b14c6ed63089a599da65 (merge-base 66c4dff)",
+    "repository": {
+      "name": "grafana-90045-flat"
+    },
+    "base": {
+      "sha": "66c4dff17e9147b11fb9b14c6ed63089a599da65",
+      "ref": "66c4dff17e9147b11fb9b14c6ed63089a599da65"
+    },
+    "head": {
+      "sha": "45effeba853a3a4aeb82a8f0ec0c4cfb3477f885",
+      "ref": "pr-90045-flat"
+    },
+    "title": "pr-90045-flat",
+    "description": "Dual Storage Architecture",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "go.work.sum",
+      "pkg/apiserver/rest/dualwriter_mode1_test.go",
+      "pkg/apiserver/rest/dualwriter_mode3.go",
+      "pkg/apiserver/rest/dualwriter_mode3_test.go",
+      "pkg/tests/apis/playlist/playlist_test.go"
+    ],
+    "reviewed": [
+      "go.work.sum",
+      "pkg/apiserver/rest/dualwriter_mode1_test.go",
+      "pkg/apiserver/rest/dualwriter_mode3.go",
+      "pkg/apiserver/rest/dualwriter_mode3_test.go",
+      "pkg/tests/apis/playlist/playlist_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 51,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Background legacy writes are cancelled when the request ends",
+      "body": "The legacy goroutines in Create (line 51), Delete (110), Update (135) and DeleteCollection (163) derive their context from the request `ctx`. They start just before the method returns. The request context is cancelled once the handler finishes (net/http and the apiserver handlers' deferred cancel), so the 10s timeout does not keep the write alive.\n\nPlaylist legacy storage binds its queries to that context (`sess.Session.Context(...)`, `pkg/services/sqlstore/session.go:64`). A mode 3 create, update or delete can therefore succeed to the client while the SQL write fails with `context canceled`. The legacy table then silently drifts from unified storage. If the instance goes back to legacy reads (mode 0), users see missing, stale or undeleted playlists.\n\nDetach from request cancellation while keeping its values (namespace and user), for example `context.WithTimeoutCause(context.WithoutCancel(ctx), 10*time.Second, ...)`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "All four goroutines derive their context from the request ctx and the method returns at once, so request cancellation propagates to them. Playlist SQL sessions are bound to that context, and the base ran these writes synchronously.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 51
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 135
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/sqlstore/session.go",
+            "line": 64
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 42
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 50,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Unordered goroutines can apply legacy writes out of order",
+      "body": "Each mutation starts its own goroutine, and nothing orders writes to the same object.\n\n- A client creates playlist `x` and deletes it right away. The legacy Delete can run first, its `Get` returns NotFound (`legacy_storage.go:171-173`), and the legacy Create then inserts `x`. Legacy keeps a playlist that unified storage has deleted.\n- Two quick updates can likewise leave legacy with the older one.\n\nThis matters more once the cancellation problem is fixed and these writes actually complete. Either write legacy synchronously (log the error and still return the unified result) or serialize the writes per object.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "Each mutation starts an unsynchronised goroutine. A legacy Delete that runs before the matching Create gets NotFound from Get, and the later Create leaves the row behind.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 50
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 108
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/registry/apis/playlist/legacy_storage.go",
+            "line": 171
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 139,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Legacy Update recomputes the object instead of writing what storage saved",
+      "body": "`objInfo` is now passed straight to `Legacy.Update`, which calls `objInfo.UpdatedObject(ctx, old)` against the legacy object (`pkg/registry/apis/playlist/legacy_storage.go:142-147`). For a patch, this applies the patch to legacy state rather than copying the stored result.\n\nExample: unified has `{title: A, items: [x]}` and legacy has `{title: A, items: []}` after an earlier failed legacy write. A merge patch of `title: B` gives unified `{B, [x]}` and legacy `{B, []}`. The previous code wrapped the storage result in `updateWrapper`, so legacy received `{B, [x]}`. It also re-runs the request's transformers in the background.\n\nPass `&updateWrapper{upstream: objInfo, updated: res.DeepCopyObject()}`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "The original objInfo is passed to Legacy.Update, which applies it to the legacy object, so a patch can produce a result different from what unified storage saved. The base wrapped the stored result in updateWrapper.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 139
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/registry/apis/playlist/legacy_storage.go",
+            "line": 147
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 101
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 104,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Delete no longer cleans up legacy when storage returns NotFound",
+      "body": "Any storage error now returns before `Legacy.Delete`. Previously, NotFound from unified storage still deleted from legacy.\n\nTake an object that exists only in legacy, because it predates unified storage or because an earlier background delete failed. A delete (or a retried delete) returns NotFound at this line and never removes the legacy row. The object reappears if reads go back to legacy (mode 0).\n\nLet `apierrors.IsNotFound(err)` fall through to the legacy delete, and still return the storage result to the caller.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c4",
+        "status": "supported",
+        "reason": "Any storage error, including NotFound, now returns before Legacy.Delete. The base let NotFound fall through to the legacy delete.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 101
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 59
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 56,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Legacy write failures are no longer logged",
+      "body": "All four goroutines (Create, Delete, Update, DeleteCollection) only feed the legacy error into a histogram `is_error` label. The error and object name are never logged, although the previous code logged them.\n\nWhen the legacy SQL write fails, for example with a duplicate UID, a timeout or a cancelled context, the client gets success. An operator then cannot tell which object diverged or why. Log the error with the request logger inside each goroutine.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c5",
+        "status": "supported",
+        "reason": "The goroutines only turn the legacy error into a metric label and never log it. The base logged each legacy failure.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 56
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 113
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 43
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 106,
+      "severity": "fix",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Object name used as the `kind` metric label on delete",
+      "body": "`recordStorageDuration(false, mode3Str, name, ...)` passes the object name where `recordStorageDuration` expects the label that every other call fills with `options.Kind` (`metrics.go:59-61`, label `kind`).\n\nEach successfully deleted object creates a new histogram series that is never removed, so metric cardinality grows without bound. Pass `options.Kind`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c6",
+        "status": "supported",
+        "reason": "Line 106 passes the object name into the argument that becomes the `kind` histogram label, creating a series per deleted name.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 106
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/metrics.go",
+            "line": 61
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 45,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Durations are recorded in the wrong legacy/storage histogram",
+      "body": "- Storage failures in Create (this line) and Update (line 129) call `recordLegacyDuration`.\n- The legacy DeleteCollection goroutine (line 166) calls `recordStorageDuration`.\n\nDashboards and alerts would blame unified-storage errors on legacy and the other way round. Swap these three calls to the matching recorder.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c7",
+        "status": "supported",
+        "reason": "Storage failures in Create and Update are recorded in the legacy histogram, and the legacy DeleteCollection call is recorded in the storage histogram.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 45
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 129
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 166
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 97,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Delete puts the base logger in the context",
+      "body": "`klog.NewContext(ctx, d.Log)` drops the `name`, `kind` and `method` fields built into `log` on line 96. Downstream logs for deletes lose them. The other methods pass `log`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c8",
+        "status": "supported",
+        "reason": "Delete puts d.Log rather than the enriched log into the context, so downstream delete logs lose name, kind and method. The base passed the enriched logger.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 97
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 55
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/tests/apis/playlist/playlist_test.go",
+      "line": 141,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "\"mode 3\" integration tests actually run in mode 1",
+      "body": "`SetDualWritingMode` defaults an unset stored mode to Mode1 and only transitions between 1 and 2 (`pkg/apiserver/rest/dualwriter.go:188-222`). `InstallAPIs` builds the writer from that returned mode (`pkg/services/apiserver/builder/helper.go:173-184`).\n\nWith a fresh database, `DualWriterDesiredModes: Mode3` therefore yields a Mode1 writer. The new file (this line), unified (line 201) and etcd (line 299, also skipped) cases never exercise `DualWriterMode3`.\n\nSeed the KV store with `\"3\"` in the test, or add the transition to mode 3 if configuring it is meant to work.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c9",
+        "status": "supported",
+        "reason": "With no stored mode, SetDualWritingMode sets Mode1 and has no transition to Mode3, so a desired Mode3 builds a Mode1 writer. The new mode 3 subtests seed nothing.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter.go",
+            "line": 190
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter.go",
+            "line": 222
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/apiserver/builder/helper.go",
+            "line": 184
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/tests/apis/playlist/playlist_test.go",
+            "line": 141
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/tests/testinfra/testinfra.go",
+            "line": 393
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+      "line": 31,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Unit tests never verify the legacy write",
+      "body": "The legacy and storage mocks share one `mock.Mock`, so their identically named expectations are interchangeable. No test waits for the goroutine or asserts that legacy was called, or with what context or object.\n\nRemoving the legacy write, or having it cancelled as happens now, would leave these tests passing. Use separate mocks, and have the legacy expectation signal a channel that the test waits on and that checks `ctx.Err()`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c10",
+        "status": "supported",
+        "reason": "Both mocks share one mock.Mock, and no test asserts expectations or waits for the goroutine, so the legacy write is never verified.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+            "line": 51
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+            "line": 54
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/storage_mocks_test.go",
+            "line": 15
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 55,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Legacy write failures are no longer logged",
+      "body": "The errors from `Legacy.Create` (line 55), `Delete` (112), `Update` (139) and `DeleteCollection` (165) only set the `is_error` metric label. The previous code logged each of them with `log.Error`.\n\nWhen a legacy write fails, the request still succeeds, and nothing records which object diverged or why. For playlists, `DeleteCollection` always returns \"not implemented\" (`legacy_storage.go:192`), and that is now silent too.\n\nFix: log the error inside each goroutine, with the request's `log` (name, kind, method).",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c11",
+        "status": "supported",
+        "reason": "None of the four legacy goroutines logs its error, whereas the base did. The playlist DeleteCollection error is therefore silent too.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 55
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 165
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/registry/apis/playlist/legacy_storage.go",
+            "line": 192
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 122
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 106,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Delete uses the object name as the metric `kind` label",
+      "body": "The successful-delete path calls `recordStorageDuration(false, mode3Str, name, method, ...)`. The third argument is the `kind` label of the histogram (`metrics.go:23`, `metrics.go:61`).\n\nEvery deleted object name creates a new Prometheus series, so cardinality grows without bound and per-kind delete latency is wrong. Fix: pass `options.Kind`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c12",
+        "status": "supported",
+        "reason": "The successful delete path passes `name` as the `kind` label, which gives unbounded cardinality and wrong per-kind latency.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 106
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/metrics.go",
+            "line": 23
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/metrics.go",
+            "line": 61
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 129,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Update: a Storage failure is recorded as a legacy failure",
+      "body": "When `Storage.Update` fails, the code calls `recordLegacyDuration(true, ...)` with `startStorage`, although legacy was never called. Use `recordStorageDuration`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c13",
+        "status": "supported",
+        "reason": "When Storage.Update fails, recordLegacyDuration is called with the storage start time although legacy was never called.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 129
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+      "line": 166,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "DeleteCollection records the legacy call in the storage metric",
+      "body": "The goroutine times `Legacy.DeleteCollection` but calls `recordStorageDuration`. Legacy failures (always, for playlists) show up as unified storage errors. Use `recordLegacyDuration`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c14",
+        "status": "supported",
+        "reason": "The goroutine times Legacy.DeleteCollection but records it with recordStorageDuration.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 165
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 166
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/tests/apis/playlist/playlist_test.go",
+      "line": 132,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "The \"mode 3\" integration tests actually run mode 1",
+      "body": "A fresh test instance has no stored mode, so `SetDualWritingMode` defaults to `Mode1` (`dualwriter.go:188-196`). It only handles the 1↔2 transitions (`dualwriter.go:198-218`). With a desired mode of `Mode3` it returns `Mode1`, and `builder/helper.go:184` builds a mode 1 writer.\n\nThe \"file, mode 3\" and \"unified storage, mode 3\" subtests (and the skipped etcd one) therefore never run `DualWriterMode3`, and they pass whatever it does. Either add the transition to mode 3, if it is intended, or seed the stored mode to `3` in the test.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c15",
+        "status": "supported",
+        "reason": "A fresh instance defaults to Mode1 and only transitions between 1 and 2, so the mode 3 subtests never run DualWriterMode3.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter.go",
+            "line": 190
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter.go",
+            "line": 209
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/apiserver/builder/helper.go",
+            "line": 184
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/tests/apis/playlist/playlist_test.go",
+            "line": 132
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+      "line": 53,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Mode 3 unit tests cannot tell whether legacy is written",
+      "body": "`legacyStoreMock` and `storageMock` share one `mock.Mock`, so an expectation such as `On(\"Delete\", ...)` set for Storage also matches the legacy call. No test calls `AssertExpectations` or `AssertCalled`, or waits for the goroutine.\n\nRemoving every legacy write from `DualWriterMode3` would leave these tests green. Consider separate mocks, a wait for the legacy call, and a request context that is cancelled after the method returns.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c16",
+        "status": "supported",
+        "reason": "The shared mock.Mock and the absence of any call assertion or wait mean that removing the legacy writes would leave the mode 3 tests passing.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+            "line": 51
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+            "line": 63
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/storage_mocks_test.go",
+            "line": 20
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Mode 3 create, update, delete and delete-collection write legacy storage in a background goroutine",
+      "location": "pkg/apiserver/rest/dualwriter_mode3.go:50",
+      "status": "closed",
+      "evidence": [
+        "pkg/apiserver/rest/dualwriter_mode3.go:50-57",
+        "pkg/apiserver/rest/dualwriter_mode3.go:134-141",
+        "pkg/services/sqlstore/session.go:41-67",
+        "pkg/registry/apis/playlist/legacy_storage.go:97-188",
+        "pkg/apiserver/rest/dualwriter_mode2.go:39-72"
+      ],
+      "equivalent_path": "Mode 2 writes both stores synchronously on the request context",
+      "before_after": "Previously mode 3 wrote legacy synchronously and logged failures; now it is fire-and-forget on a context derived from the request",
+      "visible_effect": "The client sees the unified result; the legacy row may be missing, stale or undeleted",
+      "failure_mode": "Request-context cancellation aborts the SQL write; the error goes only to a metric; writes to one object are unordered",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the whole wait for the new timed legacy writes",
+      "location": "pkg/apiserver/rest/dualwriter_mode3.go:51",
+      "status": "closed",
+      "evidence": [
+        "pkg/apiserver/rest/dualwriter_mode3.go:50-59",
+        "pkg/apiserver/rest/dualwriter_mode3.go:108-116",
+        "pkg/apiserver/rest/dualwriter_mode3.go:161-169",
+        "pkg/services/sqlstore/session.go:64"
+      ],
+      "equivalent_path": "Mode 2 synchronous legacy calls bounded by the request context",
+      "before_after": "The user action no longer waits on legacy; each goroutine has one 10s context around one legacy call",
+      "visible_effect": "No added latency for the user",
+      "failure_mode": "The 10s is only an upper bound: request cancellation ends the context earlier. There is no retry after a timeout or cancellation",
+      "evidence_checked": true
+    },
+    {
+      "action": "Selecting mode 3 by configuration",
+      "location": "pkg/tests/apis/playlist/playlist_test.go:140",
+      "status": "closed",
+      "evidence": [
+        "pkg/apiserver/rest/dualwriter.go:175-222",
+        "pkg/services/apiserver/builder/helper.go:169-184"
+      ],
+      "equivalent_path": "Configured mode 2 transitions from the stored mode 1",
+      "before_after": "Desired mode 3 with no stored mode returns mode 1; mode 3 is reached only if the KV store already holds \"3\"",
+      "visible_effect": "Configuring mode 3 behaves as mode 1",
+      "evidence_checked": true
+    },
+    {
+      "action": "Mode 3 Create/Delete/Update/DeleteCollection start the legacy write in a goroutine after Storage succeeds",
+      "location": "pkg/apiserver/rest/dualwriter_mode3.go:50",
+      "status": "closed",
+      "evidence": [
+        "pkg/apiserver/rest/dualwriter_mode3.go:50-59",
+        "pkg/apiserver/rest/dualwriter_mode3.go:108-167",
+        "pkg/apiserver/rest/dualwriter_mode2.go:39-72",
+        "pkg/registry/apis/playlist/legacy_storage.go:97-193"
+      ],
+      "equivalent_path": "Mode 2 writes legacy synchronously, on the request context, and returns its error",
+      "before_after": "Before, mode 3 called legacy synchronously and logged failures. Now it is fire-and-forget on a child of the request context, with no logging or ordering.",
+      "visible_effect": "The client gets success while legacy may lack the change.",
+      "failure_mode": "Cancellation when the request ends, reordering between goroutines, and unlogged errors.",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the whole wait on the legacy goroutines",
+      "location": "pkg/apiserver/rest/dualwriter_mode3.go:51",
+      "status": "closed",
+      "evidence": [
+        "pkg/apiserver/rest/dualwriter_mode3.go:50-57",
+        "pkg/apiserver/rest/dualwriter_mode3.go:134-141"
+      ],
+      "before_after": "Each goroutine has one 10s context timeout, also cut short by request cancellation. No user action waits on it.",
+      "failure_mode": "The bound holds only if the legacy implementation honors the context. Nothing limits the number of goroutines in flight beyond the request rate.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Mode 3 List now reads from Storage, and Get forwards the caller's options",
+      "location": "pkg/apiserver/rest/dualwriter_mode3.go:79",
+      "status": "closed",
+      "evidence": [
+        "pkg/apiserver/rest/dualwriter_mode3.go:63-92"
+      ],
+      "equivalent_path": "Mode 3 Get reading from Storage",
+      "before_after": "List returned nil, nil before; it now returns Storage's result and error. Get passed empty options before.",
+      "visible_effect": "List returns data in mode 3.",
+      "failure_mode": "Storage errors are returned to the caller.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Integration tests request desired mode 3",
+      "location": "pkg/tests/apis/playlist/playlist_test.go:141",
+      "status": "closed",
+      "evidence": [
+        "pkg/apiserver/rest/dualwriter.go:175-222",
+        "pkg/services/apiserver/builder/helper.go:169-184"
+      ],
+      "equivalent_path": "Existing mode 2 subtests",
+      "before_after": "The new subtests resolve to mode 1 on a fresh instance.",
+      "visible_effect": "Passing tests give no coverage of mode 3.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "**Batch 1 of 1.** The main problem is that mode 3 now writes legacy storage in goroutines tied to the request context. Those writes can be cancelled as soon as the response is sent, while the client is told the operation succeeded.\n\nOther defects in the new writer:\n- Legacy writes are unordered and their failures are not logged.\n- Update re-applies the change to the legacy object instead of copying the stored result.\n- Delete skips legacy cleanup when storage returns NotFound.\n- Several metrics are recorded wrongly.\n\nThe new \"mode 3\" integration tests actually run in mode 1, so none of this is exercised end to end. The same mode-selection code means configuration alone does not currently put an instance into mode 3.\n\n**Batch 1 of 1, retry.** Mode 3 now writes to legacy in background goroutines tied to the request context. Those writes can be cancelled or reordered, and their failures are not logged, so legacy can silently diverge. Legacy Update also no longer receives the object that Storage saved. Several duration metrics are recorded in the wrong histogram or with the object name as a label. The new \"mode 3\" integration tests actually run mode 1, because nothing moves a fresh instance to mode 3, and the unit tests cannot detect a missing legacy write.",
+  "riskMap": {
+    "level": "medium",
+    "floor": false,
+    "facts": [
+      {
+        "kind": "concurrency",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 50,
+        "why": "Legacy database writes now run in unordered goroutines that outlive the request and use its context."
+      }
+    ],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 50,
+        "why": "Asynchronous legacy writes save request latency but give up ordering and failure reporting for the store used on rollback, so someone needs to decide whether that is acceptable."
+      },
+      {
+        "kind": "tradeoff",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 50,
+        "why": "Someone must decide whether mode 3 may trade legacy consistency for latency by writing to legacy asynchronously."
+      }
+    ],
+    "pathReasons": [],
+    "readFirst": [
+      "pkg/apiserver/rest/dualwriter_mode3.go",
+      "go.work.sum",
+      "pkg/apiserver/rest/dualwriter_mode3_test.go",
+      "pkg/tests/apis/playlist/playlist_test.go",
+      "pkg/apiserver/rest/dualwriter_mode1_test.go"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 655,
+      "maxRisk": 4,
+      "status": "reviewed after a retry",
+      "turns": 41,
+      "costUsd": 0.8294124
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "66c4dff17e9147b11fb9b14c6ed63089a599da65"
+  },
+  "execution": {
+    "costUsdEstimate": 1.166867,
+    "usage": {
+      "input": 36,
+      "output": 44709,
+      "cacheRead": 906425,
+      "cacheWrite": 251625
+    },
+    "calls": 4,
+    "callsWithOutput": 2,
+    "turns": 43,
+    "durationMs": 294060,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-6",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.2777441,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 51,
+        "title": "Background legacy writes are cancelled when the request ends",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "All four goroutines derive their context from the request ctx and the method returns at once, so request cancellation propagates to them. Playlist SQL sessions are bound to that context, and the base ran these writes synchronously.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 51
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 135
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/sqlstore/session.go",
+            "line": 64
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 42
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 50,
+        "title": "Unordered goroutines can apply legacy writes out of order",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Each mutation starts an unsynchronised goroutine. A legacy Delete that runs before the matching Create gets NotFound from Get, and the later Create leaves the row behind.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 50
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 108
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/registry/apis/playlist/legacy_storage.go",
+            "line": 171
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 139,
+        "title": "Legacy Update recomputes the object instead of writing what storage saved",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The original objInfo is passed to Legacy.Update, which applies it to the legacy object, so a patch can produce a result different from what unified storage saved. The base wrapped the stored result in updateWrapper.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 139
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/registry/apis/playlist/legacy_storage.go",
+            "line": 147
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 101
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c4",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 104,
+        "title": "Delete no longer cleans up legacy when storage returns NotFound",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Any storage error, including NotFound, now returns before Legacy.Delete. The base let NotFound fall through to the legacy delete.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 101
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 59
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c5",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 56,
+        "title": "Legacy write failures are no longer logged",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The goroutines only turn the legacy error into a metric label and never log it. The base logged each legacy failure.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 56
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 113
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 43
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c6",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 106,
+        "title": "Object name used as the `kind` metric label on delete",
+        "topic": "perf",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Line 106 passes the object name into the argument that becomes the `kind` histogram label, creating a series per deleted name.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 106
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/metrics.go",
+            "line": 61
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c7",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 45,
+        "title": "Durations are recorded in the wrong legacy/storage histogram",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Storage failures in Create and Update are recorded in the legacy histogram, and the legacy DeleteCollection call is recorded in the storage histogram.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 45
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 129
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 166
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c8",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 97,
+        "title": "Delete puts the base logger in the context",
+        "topic": "cleanup",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Delete puts d.Log rather than the enriched log into the context, so downstream delete logs lose name, kind and method. The base passed the enriched logger.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 97
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 55
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c9",
+        "path": "pkg/tests/apis/playlist/playlist_test.go",
+        "line": 141,
+        "title": "\"mode 3\" integration tests actually run in mode 1",
+        "topic": "tests",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "With no stored mode, SetDualWritingMode sets Mode1 and has no transition to Mode3, so a desired Mode3 builds a Mode1 writer. The new mode 3 subtests seed nothing.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter.go",
+            "line": 190
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter.go",
+            "line": 222
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/apiserver/builder/helper.go",
+            "line": 184
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/tests/apis/playlist/playlist_test.go",
+            "line": 141
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/tests/testinfra/testinfra.go",
+            "line": 393
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c10",
+        "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+        "line": 31,
+        "title": "Unit tests never verify the legacy write",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Both mocks share one mock.Mock, and no test asserts expectations or waits for the goroutine, so the legacy write is never verified.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+            "line": 51
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+            "line": 54
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/storage_mocks_test.go",
+            "line": 15
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c11",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 55,
+        "title": "Legacy write failures are no longer logged",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "None of the four legacy goroutines logs its error, whereas the base did. The playlist DeleteCollection error is therefore silent too.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 55
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 165
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/registry/apis/playlist/legacy_storage.go",
+            "line": 192
+          },
+          {
+            "snapshot": "base",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 122
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c12",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 106,
+        "title": "Delete uses the object name as the metric `kind` label",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The successful delete path passes `name` as the `kind` label, which gives unbounded cardinality and wrong per-kind latency.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 106
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/metrics.go",
+            "line": 23
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/metrics.go",
+            "line": 61
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c13",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 129,
+        "title": "Update: a Storage failure is recorded as a legacy failure",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "When Storage.Update fails, recordLegacyDuration is called with the storage start time although legacy was never called.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 129
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c14",
+        "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+        "line": 166,
+        "title": "DeleteCollection records the legacy call in the storage metric",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The goroutine times Legacy.DeleteCollection but records it with recordStorageDuration.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 165
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3.go",
+            "line": 166
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c15",
+        "path": "pkg/tests/apis/playlist/playlist_test.go",
+        "line": 132,
+        "title": "The \"mode 3\" integration tests actually run mode 1",
+        "topic": "tests",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "A fresh instance defaults to Mode1 and only transitions between 1 and 2, so the mode 3 subtests never run DualWriterMode3.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter.go",
+            "line": 190
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter.go",
+            "line": 209
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/services/apiserver/builder/helper.go",
+            "line": 184
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/tests/apis/playlist/playlist_test.go",
+            "line": 132
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c16",
+        "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+        "line": 53,
+        "title": "Mode 3 unit tests cannot tell whether legacy is written",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The shared mock.Mock and the absence of any call assertion or wait mean that removing the legacy writes would leave the mode 3 tests passing.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+            "line": 51
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/dualwriter_mode3_test.go",
+            "line": 63
+          },
+          {
+            "snapshot": "head",
+            "path": "pkg/apiserver/rest/storage_mocks_test.go",
+            "line": 20
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 10,
+    "coveredHunks": 10,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "Added go.work.sum checksum lines",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Generated module checksums with no code change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "Added go.work.sum checksum lines",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Generated module checksums with no code change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "Added go.work.sum checksum line",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Generated module checksum with no code change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "Import changes (errors, time added; apierrors removed) are mechanical.",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Only the import block changes.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "Legacy goroutines are cancelled with the request context.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:50-59"
+            ],
+            "why": "The child context inherits the parent's cancellation.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Legacy writes can be applied out of order.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:134-141"
+            ],
+            "why": "Nothing orders the goroutines.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Legacy errors are not logged.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:112-113"
+            ],
+            "why": "The error only feeds a metric label.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Legacy Update re-applies objInfo to the legacy base.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:139",
+              "pkg/registry/apis/playlist/legacy_storage.go:142-147"
+            ],
+            "why": "The object saved by Storage is not passed on.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Delete records the object name as the kind label.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:106"
+            ],
+            "why": "Wrong argument, unbounded cardinality.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Create records a storage failure as legacy.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:45"
+            ],
+            "why": "Wrong recorder.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Update records a storage failure as legacy.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:129"
+            ],
+            "why": "Wrong recorder.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "DeleteCollection records the legacy call as storage.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:166"
+            ],
+            "why": "Wrong recorder.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Delete stores the base logger in the context.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:97"
+            ],
+            "why": "d.Log is passed instead of log.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "A Storage failure could still reach legacy.",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3.go:43-47",
+              "pkg/apiserver/rest/dualwriter_mode3.go:154-158"
+            ],
+            "why": "The error branches return before any goroutine starts.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "Removing the local registry breaks TestMode1_Get",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode1_test.go:27",
+              "pkg/apiserver/rest/metrics.go:46-51"
+            ],
+            "why": "A package-level p exists, and a repeated registration only logs rather than panicking.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "Unit tests do not verify the legacy writes.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3_test.go:47-76",
+              "pkg/apiserver/rest/storage_mocks_test.go:14-22"
+            ],
+            "why": "The mock is shared and nothing is asserted on the legacy call.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The assertion flagged at line 68 changed an expected value.",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter_mode3_test.go:67-70"
+            ],
+            "why": "It is a plain assert.Error in a newly written test; the old file was entirely commented out, so no live expectation moved.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "The file-storage mode 3 subtest runs mode 1.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter.go:188-222"
+            ],
+            "why": "No transition to mode 3 exists.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "The unified-storage mode 3 subtest runs mode 1.",
+            "disposition": "finding",
+            "evidence": [
+              "pkg/apiserver/rest/dualwriter.go:188-222",
+              "pkg/services/apiserver/builder/helper.go:173-184"
+            ],
+            "why": "Same missing transition; covered by the finding at line 132.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "The etcd mode 3 subtest affects the test run.",
+            "disposition": "safe",
+            "evidence": [
+              "pkg/tests/apis/playlist/playlist_test.go:289"
+            ],
+            "why": "t.Skip is the first statement, so nothing in the subtest runs.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "standard",
+    "reason": "2 structural signals",
+    "signals": [
+      "data-path question fired: bounded-wait",
+      "outside callers of a destructive change: DeleteCollection is called from pkg/apiserver/rest/dualwriter_mode1.go:183, pkg/apiserver/rest/dualwriter_mode1.go:195, pkg/apiserver/rest/dualwriter_mode2.go:197"
+    ],
+    "maxSpecialists": 2,
+    "escalated": false,
+    "specialists": 0,
+    "breaks": 0,
+    "safe": 0,
+    "cannotTell": 0,
+    "playbooks": [],
+    "costUsd": 0.05971049999999999,
+    "status": "the lead asked for no specialist"
+  }
+}

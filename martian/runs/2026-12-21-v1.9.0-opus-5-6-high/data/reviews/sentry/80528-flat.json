@@ -1,0 +1,207 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-80528-flat` of sentry-80528-flat against 0cfc28e76ddc986d2d89dd9b9f63ee916a18a5f9 (merge-base 0cfc28e)",
+    "repository": {
+      "name": "sentry-80528-flat"
+    },
+    "base": {
+      "sha": "0cfc28e76ddc986d2d89dd9b9f63ee916a18a5f9",
+      "ref": "0cfc28e76ddc986d2d89dd9b9f63ee916a18a5f9"
+    },
+    "head": {
+      "sha": "77af2dab6d8ab5f25bce20ac704337014cce8635",
+      "ref": "pr-80528-flat"
+    },
+    "title": "pr-80528-flat",
+    "description": "ref(crons): Reorganize incident creation / issue occurrence logic",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "src/sentry/monitors/logic/incident_occurrence.py",
+      "src/sentry/monitors/logic/incidents.py",
+      "src/sentry/monitors/logic/mark_failed.py",
+      "src/sentry/monitors/types.py"
+    ],
+    "reviewed": [
+      "src/sentry/monitors/logic/incident_occurrence.py",
+      "src/sentry/monitors/logic/incidents.py",
+      "src/sentry/monitors/logic/mark_failed.py",
+      "src/sentry/monitors/types.py"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/sentry/monitors/logic/incidents.py",
+      "line": 52,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Threshold is met with fewer than `failure_issue_threshold` failures",
+      "body": "This behaviour was moved unchanged from `mark_failed_threshold`, so this PR did not introduce it.\n\nThe only guard before opening an incident is \"no OK in the fetched rows\". Two cases pass it without enough failures:\n\n- **Short history:** the slice on line 48 can return fewer rows than the threshold, and the length is never checked. If a new monitor environment has `failure_issue_threshold = 8` and its first check-in is an error, the list has one row and no OK. The environment goes to ERROR and an issue is sent saying \"Your monitor has reached its failure threshold.\"\n- **Overlapping runs:** an older `IN_PROGRESS` row is not OK, so it counts towards the threshold. Lines 93-95 also send an occurrence for that still-running check-in.\n\nThe option is documented as \"How many consecutive missed or failed check-ins in a row before creating a new issue\" (`src/sentry/monitors/validators.py:146`). The existing threshold tests don't catch this because they create an OK check-in first (`tests/sentry/monitors/logic/test_mark_failed.py:245-250`).\n\nConsider a follow-up that also returns False when `len(previous_checkins) < failure_issue_threshold`, and that decides explicitly how `IN_PROGRESS` rows count. `UNKNOWN` needs care: `test_mark_failed_issue_threshold_disabled` relies on it counting as a failure.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/monitors/logic/incidents.py",
+      "line": 57,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "ERROR status is saved before the incident exists, with no transaction on the clock-task path",
+      "body": "This ordering was moved unchanged, so this PR did not introduce it.\n\nThe status is saved as ERROR on line 57 and the incident is created on line 62. The check-in consumer wraps both in `transaction.atomic` (`src/sentry/monitors/consumers/monitor_consumer.py:730`). The missed and timeout tasks do not: `process_clock_task` only has a try/except that logs (`src/sentry/monitors/consumers/clock_tasks_consumer.py:47-65`).\n\nIf the `get_or_create` fails on that path, the environment stays in ERROR with no incident. Every later failure then takes the `elif` branch, where `active_incident` is None (line 84), and the `and incident` check on line 92 skips the occurrence. The monitor sends no issue until an OK check-in resets its status.\n\nWrapping the status save and the incident creation in one `transaction.atomic` block would close the gap.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/monitors/logic/incidents.py",
+      "line": 93,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "medium",
+      "title": "Crossing the threshold runs several queries per check-in",
+      "body": "This loop was moved unchanged, so this PR did not introduce it.\n\n`checkins` is fetched without `select_related`, so each `create_incident_occurrence` call loads `failed_checkin.monitor_environment` and its `monitor` again. Each call also runs `get_last_successful_checkin()` (`src/sentry/monitors/logic/incident_occurrence.py:37-53`). All rows belong to the same environment, so the results are the same every time.\n\nThe threshold can be as high as 720 (`src/sentry/monitors/constants.py:13`, `src/sentry/monitors/validators.py:142-149`), which means roughly 3 x 720 queries in one go. For user-reported errors this runs inside the check-in transaction (`src/sentry/monitors/consumers/monitor_consumer.py:730-880`).\n\nAdding `select_related(\"monitor_environment__monitor\")` here and looking up the last successful check-in once would make the query count constant.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/monitors/logic/incident_occurrence.py",
+      "line": 168,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "The converted `config` is built and then ignored",
+      "body": "Lines 160-162 copy the config and replace `schedule_type` with its display name, but line 168 returns the original `monitor_environment.monitor.config`. The event context therefore carries `schedule_type: 2` instead of `\"interval\"`. The monitor serializer does the same conversion and does return the converted copy (`src/sentry/monitors/serializers.py:240-251`).\n\nThis was moved unchanged, and `tests/sentry/monitors/logic/test_mark_failed.py:118-119` expects the raw `2`. Either return `config` and update that test, or delete the unused lines 160-162.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/monitors/logic/incident_occurrence.py",
+      "line": 132,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Docstring examples don't match what `get_failure_reason` returns",
+      "body": "Two of the three examples can't be produced by this function:\n\n- Mixed statuses return \"3 timeout, 3 missed and 2 error check-ins detected\" (`tests/sentry/monitors/logic/test_mark_failed.py:310`), not \"2 missed check-ins, 1 timeout check-in and 1 error check-in were detected\".\n- A single failure returns one of the strings in `SINGULAR_HUMAN_FAILURE_MAP`, such as \"An error check-in was detected\". It never returns \"A failed check-in was detected\".\n\n\"humam readible\" on this line is also a typo. The move is a good time to fix these.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "mark_failed now calls try_incident_threshold in the new incidents module instead of the local mark_failed_threshold",
+      "location": "src/sentry/monitors/logic/mark_failed.py:79",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/monitors/logic/mark_failed.py:79",
+        "src/sentry/monitors/logic/incidents.py:14-104",
+        "src/sentry/monitors/consumers/monitor_consumer.py:730",
+        "src/sentry/monitors/consumers/monitor_consumer.py:876-882",
+        "src/sentry/monitors/consumers/monitor_consumer.py:904-913",
+        "src/sentry/monitors/clock_tasks/check_missed.py:170",
+        "src/sentry/monitors/clock_tasks/check_timeout.py:124",
+        "src/sentry/monitors/consumers/clock_tasks_consumer.py:47-65"
+      ],
+      "equivalent_path": "The removed mark_failed_threshold in the same file. The new body matches it line for line except for the renamed occurrence function.",
+      "before_after": "Before and after: the same arguments, status branches, get_or_create of the incident, mute check, signal and return values. The callers (check-in consumer, missed task, timeout task) still import mark_failed from the same module.",
+      "visible_effect": "The monitor environment status changes to ERROR, an incident row is created, and an issue occurrence is produced for each check-in unless the monitor or environment is muted. No difference from before the PR.",
+      "failure_mode": "In the check-in consumer, an exception rolls back the surrounding transaction and is logged. In the clock-task consumer it is only logged, so a failure between the status save and the incident creation leaves the environment in ERROR with no incident, and later failures send nothing until recovery. This was already the case before the PR and is reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "create_incident_occurrence (renamed from create_issue_platform_occurrence) builds the occurrence and sends it to Kafka",
+      "location": "src/sentry/monitors/logic/incident_occurrence.py:28",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/monitors/logic/incident_occurrence.py:28-113",
+        "src/sentry/monitors/logic/incident_occurrence.py:159-171",
+        "src/sentry/issues/producer.py:79-90",
+        "src/sentry/uptime/issue_platform.py:16",
+        "tests/sentry/monitors/logic/test_mark_failed.py:26",
+        "tests/sentry/monitors/logic/test_mark_failed.py:118-119"
+      ],
+      "equivalent_path": "The removed create_issue_platform_occurrence in mark_failed.py. The uptime function with the same old name is separate and unaffected.",
+      "before_after": "The payload, evidence and tags are the same as before. The producer is still imported inside the function, so tests that patch sentry.issues.producer.produce_occurrence_to_kafka still take effect.",
+      "visible_effect": "The issue shows the title, failure reason, environment and last successful check-in. The event's monitor context carries the raw numeric schedule_type, as it did before.",
+      "failure_mode": "A KafkaException raised by the produce call is caught and logged in the producer, so the occurrence is lost while the incident and ERROR status remain. This is unchanged by the PR.",
+      "evidence_checked": true
+    },
+    {
+      "action": "SimpleCheckIn moves to sentry.monitors.types and is imported by both new modules",
+      "location": "src/sentry/monitors/types.py:105",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/monitors/types.py:105-112",
+        "src/sentry/monitors/types.py:1-12",
+        "src/sentry/monitors/logic/incidents.py:7-9",
+        "src/sentry/monitors/logic/incident_occurrence.py:13-20",
+        "src/sentry/monitors/logic/mark_failed.py:8-9"
+      ],
+      "equivalent_path": "The removed SimpleCheckIn TypedDict in mark_failed.py, which had the same three fields.",
+      "before_after": "The fields are identical. No other module in the repository imported it from mark_failed. No import cycle: types.py does not import the models or logic modules, incidents imports incident_occurrence, and mark_failed imports incidents.",
+      "visible_effect": "None; it is only a type.",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the loop that sends one occurrence per check-in",
+      "location": "src/sentry/monitors/logic/incidents.py:94",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/monitors/logic/incidents.py:48",
+        "src/sentry/monitors/logic/incidents.py:75-100",
+        "src/sentry/monitors/constants.py:13",
+        "src/sentry/monitors/validators.py:142-149",
+        "src/sentry/monitors/models.py:707-712",
+        "src/sentry/monitors/consumers/monitor_consumer.py:730",
+        "src/sentry/monitors/consumers/monitor_consumer.py:880"
+      ],
+      "equivalent_path": "The same loop in the removed mark_failed_threshold.",
+      "before_after": "Unchanged. There is no retry or polling. The iteration count is limited by failure_issue_threshold, which the validator caps at MAX_THRESHOLD (720). Once the environment is in ERROR it is one iteration per failure.",
+      "visible_effect": "No user action waits on this; it runs in the Kafka consumers. In the worst case, crossing the threshold delays later messages for the same monitor group.",
+      "failure_mode": "There is no time limit on the whole loop, only the iteration cap. Each iteration makes its own database queries, reported as a perf finding. For user-reported errors the loop runs inside the open check-in transaction.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR does what it claims. It moves the incident and occurrence logic out of `mark_failed.py` into `incidents.py` and `incident_occurrence.py`, and moves `SimpleCheckIn` to `types.py`. Comparing the removed and added code shows only two function renames and no behaviour change. Nothing in the repository still uses the old names from `mark_failed.py`, there is no import cycle, and the existing tests' patch targets still apply. I did not run the tests.\n\nNothing blocks the merge. The five findings are all optional and describe problems that existed before this PR and were moved with the code. The most useful follow-up is the threshold check: a new monitor whose first check-in fails opens an incident immediately, whatever its configured threshold.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 4,
+      "lines": 553,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 31,
+      "costUsd": 0.8880840000000001
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "0cfc28e76ddc986d2d89dd9b9f63ee916a18a5f9"
+  },
+  "execution": {
+    "costUsdEstimate": 0.8880840000000001,
+    "usage": {
+      "input": 12,
+      "output": 11608,
+      "cacheRead": 262180,
+      "cacheWrite": 75430
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 31,
+    "durationMs": 126570,
+    "stop": "complete",
+    "notices": []
+  }
+}

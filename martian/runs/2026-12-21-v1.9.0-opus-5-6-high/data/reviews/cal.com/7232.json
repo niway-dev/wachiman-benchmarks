@@ -1,0 +1,274 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-7232` of cal.com-7232 against d1440bb5d2f2190ad7ae1d26c165f970055b5370 (merge-base d1440bb)",
+    "repository": {
+      "name": "cal.com-7232"
+    },
+    "base": {
+      "sha": "d1440bb5d2f2190ad7ae1d26c165f970055b5370",
+      "ref": "d1440bb5d2f2190ad7ae1d26c165f970055b5370"
+    },
+    "head": {
+      "sha": "6048e2a86b50e81e1e3b1b467dfea5a895add3dc",
+      "ref": "pr-7232"
+    },
+    "title": "pr-7232",
+    "description": "refactor: use dynamic import in booking page (#7101)\nLayout Story (#7116)\nBooking page now displays localized dates, times, and timezones (#7130)\nfix deleting webhook (#7159)\nfix(schedule): close on click #7143 (#7148)\nsmall UI fix\nfix cancelling scheduled emails\nimprove comments\ndelete reminders for rescheduled bookings\nadd migration file\ncancel rescheduled bookings immediately\nMerge branch 'main' into fix/cancelled-rescheduled-workflow-emails\nremove immediate delete for request reschedule",
+    "author": "CarinaWolli"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "packages/features/bookings/lib/handleCancelBooking.ts",
+      "packages/features/bookings/lib/handleNewBooking.ts",
+      "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "packages/features/ee/workflows/components/WorkflowStepContainer.tsx",
+      "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+      "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts",
+      "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql",
+      "packages/prisma/schema.prisma",
+      "packages/trpc/server/routers/viewer/bookings.tsx",
+      "packages/trpc/server/routers/viewer/workflows.tsx"
+    ],
+    "reviewed": [
+      "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql",
+      "packages/prisma/schema.prisma",
+      "packages/features/bookings/lib/handleCancelBooking.ts",
+      "packages/features/bookings/lib/handleNewBooking.ts",
+      "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "packages/features/ee/workflows/components/WorkflowStepContainer.tsx",
+      "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+      "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts",
+      "packages/trpc/server/routers/viewer/bookings.tsx",
+      "packages/trpc/server/routers/viewer/workflows.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "line": 57,
+      "severity": "blocker",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Is the default SendGrid client authenticated in this cron route?",
+      "body": "This handler only calls `sgMail.setApiKey` (line 19). It never calls `client.setApiKey` on the `@sendgrid/client` default export used here. `emailReminderManager.ts:25-26` sets the key on both objects, which suggests they do not share it, and nothing this route imports sets it either.\n\nAs I recall `@sendgrid/mail` 7.7, `MailService` builds its own `new Client()`, but the package is not in the checkout so I could not confirm that. If so, this request gets a 401 in any process that has not loaded `emailReminderManager`. The catch at line 75 only logs it, and every deferred cancellation is skipped, so attendees still get emails for cancelled bookings.\n\nThe existing `/v3/mail/batch` call at line 188 has the same dependency. Can you confirm it authenticates in production? Otherwise add `client.setApiKey(sendgridAPIKey)` next to line 19.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "line": 74,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "One SendGrid error stops all remaining cancellations and drops the pending deletes",
+      "body": "The `try` wraps the whole loop, so a single rejected `client.request` (429, 5xx, timeout) skips every later reminder in `remindersToCancel`.\n\nThe rows already cancelled in that run are not deleted either. `prisma.workflowReminder.delete(...)` at line 66 returns a lazy PrismaPromise that only runs when awaited, and the `Promise.all` at line 74 is never reached.\n\nOn the next run those rows are selected again and posted again. SendGrid documents a 400 when you POST a status for a batch that is already cancelled, so the loop can then fail on its first item every 15 minutes until that row's `scheduledDate` passes. Meanwhile the other cancelled bookings' emails go out, with only a `console.log`.\n\nMove the try/catch inside the loop and `await` the delete right after each successful cancel.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+      "line": 225,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Reminders due before the next cron run are never cancelled",
+      "body": "Without `immediateDelete`, this only sets `cancelled: true` and leaves the SendGrid call to the cron, which runs every 15 minutes (`.github/workflows/cron-scheduleEmailReminders.yml:8`).\n\nExample: a reminder is due at 09:10 and the booking is cancelled at 09:01. The next run is at 09:15, after SendGrid has already sent the email. That run's first step then deletes the row because `scheduledDate <= now` (`scheduleEmailReminders.ts:34-41`), so nothing records the miss.\n\nThis affects every caller that omits the flag: `handleCancelBooking.ts:488`, `bookings.tsx:490`, `workflows.tsx:378` and `workflows.tsx:576`.\n\nPass the reminder's `scheduledDate` in and cancel at SendGrid immediately when it falls inside the cron's one-hour window. Defer only the later ones.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/bookings/lib/handleCancelBooking.ts",
+      "line": 485,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Cancelling a paid booking never reaches the reminder cancellation",
+      "body": "The paid branch (`if (bookingToDelete && bookingToDelete.paid)`, line 363) refunds, sets the status to REJECTED and returns at line 464. This loop is therefore skipped for every paid booking.\n\nIts reminders stay scheduled at SendGrid or Twilio. Rows not yet scheduled are still picked up by the email cron, which does not check booking status (`scheduleEmailReminders.ts:80-98`). The attendee gets a reminder for a booking that was cancelled and refunded.\n\nThe early return predates this PR, but the PR sets out to cancel all reminders for cancelled bookings. Moving this loop above the paid branch, right after `updatedBookings` is filled (line 281), covers both paths.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/bookings/lib/handleNewBooking.ts",
+      "line": 973,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "This catch can never see a cancellation error",
+      "body": "`deleteScheduledEmailReminder` and `deleteScheduledSMSReminder` are async, are not awaited inside the `forEach`, and swallow their own errors (`emailReminderManager.ts:233`, `smsReminderManager.ts:187`). The `log.error` here is effectively unreachable.\n\nIt matters on this path because `eventManager.reschedule` then deletes the old booking (`packages/core/EventManager.ts:290-297`), and the reminder rows cascade with it. If the SendGrid cancel fails, no row is left to retry from.\n\nConsider awaiting the calls with `Promise.all` and letting the helpers rethrow or return a result, so a failed cancellation is reported through `log`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/trpc/server/routers/viewer/workflows.tsx",
+      "line": 9,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Unused `Prisma` import and stripped indentation in the commented-out block",
+      "body": "`Prisma` is no longer referenced in this file now that the `Prisma.BatchPayload` arrays are gone; only `PrismaPromise` is used (line 342). `PrismaPromise` is a type, and the previous `import type` made that explicit.\n\nThe diff also removes the indentation from the commented-out `testAction` code (lines 904-960), which adds about 60 changed lines unrelated to this fix. Reverting that hunk would make the PR easier to review.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Cancelling a booking marks its scheduled email reminders as cancelled instead of cancelling them at SendGrid",
+      "location": "packages/features/bookings/lib/handleCancelBooking.ts:488",
+      "status": "closed",
+      "evidence": [
+        "packages/features/bookings/lib/handleCancelBooking.ts:363",
+        "packages/features/bookings/lib/handleCancelBooking.ts:464",
+        "packages/features/bookings/lib/handleCancelBooking.ts:485-493",
+        "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:197-236",
+        "packages/features/ee/workflows/api/scheduleEmailReminders.ts:34-51",
+        ".github/workflows/cron-scheduleEmailReminders.yml:8"
+      ],
+      "equivalent_path": "The reschedule path in handleNewBooking, which passes immediateDelete and calls SendGrid straight away",
+      "before_after": "Rows without a referenceId are deleted. Rows with one get cancelled=true and wait for the cron. The calls are not awaited. Paid bookings return before reaching this loop.",
+      "visible_effect": "The attendee or host should no longer receive the reminder. They still do if it is due before the next 15-minute cron run, or if the booking was paid.",
+      "failure_mode": "Database errors are caught and logged with console.log only, and the email is then sent.",
+      "evidence_checked": true
+    },
+    {
+      "action": "The cron cancels at SendGrid every reminder marked cancelled that is due within the next hour, then deletes its row",
+      "location": "packages/features/ee/workflows/api/scheduleEmailReminders.ts:57",
+      "status": "open",
+      "evidence": [
+        "packages/features/ee/workflows/api/scheduleEmailReminders.ts:19",
+        "packages/features/ee/workflows/api/scheduleEmailReminders.ts:34-77",
+        "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:25-26"
+      ],
+      "equivalent_path": "The immediateDelete branch of deleteScheduledEmailReminder",
+      "before_after": "The equivalent module sets the API key on both sgMail and client before use; this route sets it only on sgMail. Past-due rows are deleted before the cancel query runs.",
+      "visible_effect": "The scheduled email is not delivered.",
+      "failure_mode": "One rejected request aborts the loop, leaves the collected lazy deletes unexecuted, and logs with console.log only.",
+      "open_question": "Does the @sendgrid/client default export share its API key with @sendgrid/mail 7.7.0? The package is not in the checkout.",
+      "candidates": [
+        "node_modules/@sendgrid/mail/src/classes/mail-service.js",
+        "node_modules/@sendgrid/client/index.js"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Rescheduling a booking cancels the original booking's reminders immediately",
+      "location": "packages/features/bookings/lib/handleNewBooking.ts:968",
+      "status": "closed",
+      "evidence": [
+        "packages/features/bookings/lib/handleNewBooking.ts:963-983",
+        "packages/features/bookings/lib/handleNewBooking.ts:1268-1279",
+        "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:213-223",
+        "packages/core/EventManager.ts:290-297",
+        "packages/prisma/schema.prisma:637"
+      ],
+      "equivalent_path": "Booking cancellation in handleCancelBooking, which defers to the cron",
+      "before_after": "The immediate branch does not delete the reminder row. The row goes away by cascade when eventManager.reschedule deletes the old booking. New reminders are scheduled afterwards for the new booking.",
+      "visible_effect": "Reminders for the old time are not sent and reminders for the new time are scheduled.",
+      "failure_mode": "The calls are not awaited and swallow their errors. If SendGrid rejects, the row is removed by the cascade and nothing can retry.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Requesting a reschedule marks the previous booking's email reminders as cancelled",
+      "location": "packages/trpc/server/routers/viewer/bookings.tsx:490",
+      "status": "closed",
+      "evidence": [
+        "packages/trpc/server/routers/viewer/bookings.tsx:472-494",
+        "packages/features/bookings/lib/handleNewBooking.ts:745-780",
+        "packages/features/bookings/lib/handleNewBooking.ts:963-972",
+        "packages/core/EventManager.ts:290-297"
+      ],
+      "equivalent_path": "Booking cancellation in handleCancelBooking",
+      "before_after": "The booking is set to CANCELLED first, then reminders are marked. If the attendee later rebooks, handleNewBooking loads the cancelled booking, cancels its reminders immediately, and its rows cascade with the deleted booking.",
+      "visible_effect": "The old reminder is not sent, provided a cron run happens before its scheduled time.",
+      "failure_mode": "The calls are not awaited and errors are only logged with console.log. Reminders due before the next cron run are still sent.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Deleting a workflow or one of its steps cancels its email reminders immediately; editing a step or disabling an event type defers the cancellation",
+      "location": "packages/trpc/server/routers/viewer/workflows.tsx:214",
+      "status": "closed",
+      "evidence": [
+        "packages/trpc/server/routers/viewer/workflows.tsx:199-225",
+        "packages/trpc/server/routers/viewer/workflows.tsx:376-382",
+        "packages/trpc/server/routers/viewer/workflows.tsx:516-531",
+        "packages/trpc/server/routers/viewer/workflows.tsx:574-580",
+        "packages/prisma/schema.prisma:587",
+        "packages/prisma/schema.prisma:643"
+      ],
+      "equivalent_path": "The step edit and event type removal branches of the update mutation",
+      "before_after": "Deleting the workflow or step cascades to the reminder rows, so an immediate cancel is needed there. Edits and removals keep the row, so the cron can find it.",
+      "visible_effect": "Reminders from deleted or edited steps are not sent. Deferred ones due before the next cron run are still sent.",
+      "failure_mode": "The calls are not awaited and errors are only logged with console.log. After a cascade delete no row is left to retry from.",
+      "evidence_checked": true
+    },
+    {
+      "action": "SMS cancellation now cancels at Twilio and deletes the reminder row in one helper",
+      "location": "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts:177",
+      "status": "closed",
+      "evidence": [
+        "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts:177-190",
+        "packages/features/ee/workflows/lib/reminders/smsProviders/twilioProvider.ts:48-51",
+        "packages/features/ee/workflows/api/scheduleSMSReminders.ts:22-40"
+      ],
+      "equivalent_path": "deleteScheduledEmailReminder",
+      "before_after": "SMS always cancels immediately. The row is deleted only if the Twilio call succeeds; rows without a referenceId are deleted directly.",
+      "visible_effect": "The scheduled SMS is not delivered.",
+      "failure_mode": "A Twilio error is logged with console.log and the row stays with scheduled=true until the SMS cron removes it once past due. It is not retried.",
+      "evidence_checked": true
+    },
+    {
+      "action": "The phone number panel in a workflow step renders only when a custom phone number is needed",
+      "location": "packages/features/ee/workflows/components/WorkflowStepContainer.tsx:390",
+      "status": "closed",
+      "evidence": [
+        "packages/features/ee/workflows/components/WorkflowStepContainer.tsx:68-76",
+        "packages/features/ee/workflows/components/WorkflowStepContainer.tsx:390-462",
+        "packages/features/ee/workflows/components/WorkflowStepContainer.tsx:463-492"
+      ],
+      "equivalent_path": "The sender ID panel rendered right after it",
+      "before_after": "Previously the wrapper also rendered for SMS_ATTENDEE, where it was empty. The sender ID input has its own panel, so nothing is lost.",
+      "visible_effect": "The empty grey box no longer appears for the SMS to attendee action. The verification controls are unchanged.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR moves email reminder cancellation from an immediate SendGrid call to a `cancelled` flag that the 15-minute cron processes. Reschedules, workflow deletions and step deletions still cancel immediately.\\n\\nThree cases still send reminders for cancelled bookings:\\n- **Cron loop:** one SendGrid error stops all remaining cancellations and leaves already-cancelled rows in place to be retried.\\n- **Short notice:** reminders due before the next cron run are sent, and their rows are then deleted.\\n- **Paid bookings:** cancellation returns before reaching the reminder code. This early return predates the PR.\\n\\nPlease also confirm that the default SendGrid client is authenticated in the cron route, since only `sgMail` gets the API key there. If it is not, no deferred cancellation works.\\n\\nThe migration, the schema change and the `WorkflowStepContainer` change look correct. I found no tests under `packages/features/ee/workflows`, so the new cancellation logic is untested there. This was a read-only review; nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 10,
+      "lines": 444,
+      "maxRisk": 6,
+      "status": "reviewed",
+      "turns": 28,
+      "costUsd": 1.4354076
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "d1440bb5d2f2190ad7ae1d26c165f970055b5370"
+  },
+  "execution": {
+    "costUsdEstimate": 1.4354076,
+    "usage": {
+      "input": 8,
+      "output": 16525,
+      "cacheRead": 234858,
+      "cacheWrite": 132238
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 28,
+    "durationMs": 135188,
+    "stop": "complete",
+    "notices": []
+  }
+}

@@ -1,0 +1,247 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-67876-flat` of sentry-67876-flat against f3b740199ef0b8057c2c68a377fd3b4d42346deb (merge-base f3b7401)",
+    "repository": {
+      "name": "sentry-67876-flat"
+    },
+    "base": {
+      "sha": "f3b740199ef0b8057c2c68a377fd3b4d42346deb",
+      "ref": "f3b740199ef0b8057c2c68a377fd3b4d42346deb"
+    },
+    "head": {
+      "sha": "b807cdbdfdb7d0fa3ff3f0402fe8744ff4700adf",
+      "ref": "pr-67876-flat"
+    },
+    "title": "pr-67876-flat",
+    "description": "GitHub OAuth Security Enhancement",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "src/sentry/integrations/github/integration.py",
+      "src/sentry/web/frontend/pipeline_advancer.py",
+      "tests/sentry/integrations/github/test_integration.py"
+    ],
+    "reviewed": [
+      "src/sentry/integrations/github/integration.py",
+      "src/sentry/web/frontend/pipeline_advancer.py",
+      "tests/sentry/integrations/github/test_integration.py"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 503,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Reinstalling after a normal install raises KeyError on `metadata[\"sender\"]`",
+      "body": "`integration.metadata[\"sender\"][\"login\"]` assumes every Integration has a `sender`, but completing this pipeline removes it.\n\n- `sender` is only written when `state[\"sender\"]` is set (integration.py:376-377), and only the `installation` webhook sets it (webhook.py:202-210).\n- When the user finishes the pipeline, `finish_pipeline` calls `build_integration(self.state.data)` without a sender. `ensure_integration` then overwrites the whole `metadata` of the existing row (integrations/pipeline.py:33-42).\n- `test_basic_flow` asserts the resulting metadata, and it has no `sender`.\n\nFailing case: install GitHub, then remove the integration in Sentry. That deletes the OrganizationIntegration only (organization_integrations/details.py:86-95), so the Integration row stays ACTIVE. Adding the same installation again reaches this line and returns a 500. Integrations that already exist without a `sender` fail the same way. Before this change the same path went straight to `pipeline.next_step()`.\n\nPreserve `sender` when the pipeline updates an existing Integration, and handle a missing one explicitly. `installation.py:44` already guards with `\"sender\" not in integration.metadata`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 482,
+      "severity": "blocker",
+      "topic": "security",
+      "confidence": "high",
+      "title": "The installer check is skipped when the Integration lookup misses, and the caller can force a miss",
+      "body": "The new GitHub user check only runs when `Integration.objects.get(external_id=installation_id)` finds a row. On `DoesNotExist` the pipeline proceeds with no ownership check, and `installation_id` is an unvalidated query parameter.\n\nBypass: pass `installation_id=123%23x` (decoded `123#x`) for a victim's installation 123.\n1. The lookup for `\"123#x\"` misses, so line 482 calls `next_step()`.\n2. `build_integration` requests `/app/installations/123#x` (integration.py:348, URL joined unescaped in shared_integrations/client/base.py:88-94). The fragment is never sent, so GitHub returns installation 123.\n3. `external_id` is taken from the response (integration.py:362). `ensure_integration` matches the real row and `add_organization` links it to the attacker's org (integrations/pipeline.py:132, 225).\n\nThis skips both the user check and the \"installed on another organization\" check. The same branch also lets any authenticated GitHub user claim a plain numeric id whose webhook has not been processed yet.\n\nReject non-numeric ids (the tests use `install_1`, so they need updating). Also verify ownership when no row exists, for example by checking with the user's OAuth token that they can access this installation, instead of continuing.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 402,
+      "severity": "blocker",
+      "topic": "security",
+      "confidence": "high",
+      "title": "OAuth `state` is a public constant, so it gives no CSRF protection",
+      "body": "`pipeline.signature` is the md5 of the pipeline view class names (pipeline/base.py:132-133). It is identical for every user, session and org. The tests hardcode it as `9cae5e88803f35ed7970fc131e6e65d3`, so the comparison on line 412 passes for anyone who knows that value.\n\nAttack on a logged-in org admin:\n1. Load `/organizations/<victim-org>/integrations/github/setup/?installation_id=<attacker installation>`. This starts the pipeline on a GET with `csrf_protect = False` (organization_integration_setup.py:21, 51-53), and `SESSION_COOKIE_SAMESITE` is `None` (conf/server.py:596).\n2. Load `/extensions/github/setup/?code=<attacker's unused code>&state=9cae5e88803f35ed7970fc131e6e65d3`.\n\nThe callback accepts the attacker's code and binds the attacker's login as `github_authenticated_user`. The installer check then matches, and the attacker's GitHub installation is linked to the victim's Sentry org.\n\nGenerate a random value per attempt and compare it with the stored one, as `OAuth2LoginView` does with `secrets.token_hex()` and `pipeline.bind_state(\"state\", state)` (identity/oauth2.py:245-252, 325).",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 434,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "GitHub request failures return a 500 instead of the new error page",
+      "body": "The two outbound calls in this view can raise outside any handler:\n\n- `safe_urlopen` on line 423 sits before the `try`, so a connection error or the 30s timeout propagates. `OAuth2CallbackView.exchange_token` keeps the call inside its `try` (identity/oauth2.py:286-308).\n- `get_user_info` calls `resp.raise_for_status()` (identity/github/provider.py:16), so any 4xx/5xx from `api.github.com/user` raises `HTTPError`. The `\"login\" not in authenticated_user_info` check never sees that case.\n\nThe install popup then shows a generic 500 and never posts `{\"success\": false}` to its opener. Move `safe_urlopen` into the `try`, and catch request errors around `get_user_info`, returning `error(request, self.active_organization)` in both cases.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 405,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Do existing GitHub Apps allow this `redirect_uri`, and are client id and secret always set?",
+      "body": "Until now, starting an install only needed `github-app.name` to build the redirect. Every install now also needs two things:\n\n- `github-app.client-id` and `github-app.client-secret`, which are registered without a default (options/defaults.py:443-444).\n- A GitHub App whose registered callback URL covers `/extensions/github/setup/`, because GitHub rejects a `redirect_uri` that does not match a registered callback.\n\nOn a self-hosted instance whose app was only set up for the previous flow, would every new GitHub install now stop on GitHub's authorize page? If so, should this ship with a setup or upgrade note, or a clear error when the client id is empty?",
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/integrations/github/test_integration.py",
+      "line": 396,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "`test_installation_not_found` no longer tests a missing installation",
+      "body": "The test stubs a 404 for `/app/installations/{id}`, but it now sends `state=ddd023d87a913d5226e2a882c4c4cc05`. That is not the pipeline signature the other tests use (`9cae5e88...`), so the request is rejected at the state check (integration.py:412-413) and the 404 stub is never called.\n\nThe `IntegrationError(\"The GitHub installation could not be found.\")` branch (integration.py:355-356) has lost its only test; no other Python file in the repository mentions that message. Send a valid state here and restore the original assertion, then move the wrong-state case into its own test.",
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/integrations/github/test_integration.py",
+      "line": 399,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "No test covers the installer check succeeding, or an Integration without `sender`",
+      "body": "`test_github_user_mismatch` is the only test that reaches the new comparison, and it covers rejection only. The retry in `test_github_installed_on_another_org` deletes the Integration row first (line 365), so it takes the `DoesNotExist` branch and skips the check.\n\nTwo cases are worth adding:\n- The webhook creates the Integration with sender `octocat`, and the same user completes the pipeline successfully.\n- Install, delete only the OrganizationIntegration, then install again. This one currently raises `KeyError` at integration.py:503.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/integrations/github/integration.py",
+      "line": 141,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "`_(error_short)` hides the short error messages from translation extraction",
+      "body": "The previous code wrapped literals, such as `_(\"GitHub installation pending deletion.\")`. The helper now calls `_()` on a variable, and `makemessages` only collects string literals, so the three short messages will drop out of the catalogs. Wrap the literals at the call sites and in the default argument, as already done for `error_long`, and pass `error_short` through unchanged.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Start a GitHub install: redirect the user to GitHub's OAuth authorize page",
+      "location": "src/sentry/integrations/github/integration.py:401",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/integrations/github/integration.py:401-413",
+        "src/sentry/identity/oauth2.py:240-256",
+        "src/sentry/pipeline/base.py:129-133",
+        "src/sentry/web/frontend/organization_integration_setup.py:21-53"
+      ],
+      "equivalent_path": "OAuth2LoginView.dispatch in src/sentry/identity/oauth2.py",
+      "before_after": "The sibling generates a random state, stores it in the pipeline, stores the subdomain and urlencodes the parameters. The new view sends the constant pipeline signature as state, stores neither value and does not encode the parameters.",
+      "visible_effect": "The install popup goes to github.com/login/oauth/authorize before the GitHub App page.",
+      "failure_mode": "The state is predictable, so a forged callback passes the check. Reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "OAuth callback: exchange the code for a token and fetch the GitHub user",
+      "location": "src/sentry/integrations/github/integration.py:423",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/integrations/github/integration.py:415-439",
+        "src/sentry/identity/oauth2.py:282-314",
+        "src/sentry/identity/github/provider.py:7-17",
+        "src/sentry/http.py:65-116"
+      ],
+      "equivalent_path": "OAuth2CallbackView.exchange_token and dispatch in src/sentry/identity/oauth2.py",
+      "before_after": "The sibling runs the request inside a try and turns SSL, connection and JSON errors into a pipeline error. The new view calls safe_urlopen before its try and calls get_user_info with no handler.",
+      "visible_effect": "On success the login is stored in pipeline state and the next step runs in the same request. A missing token or login renders github-integration-failed.html.",
+      "failure_mode": "A connection error, timeout or non-2xx from GitHub raises and gives a 500. The popup never notifies its opener. Reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Verify that the authenticated GitHub user is the one who installed the app",
+      "location": "src/sentry/integrations/github/integration.py:500",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/integrations/github/integration.py:475-507",
+        "src/sentry/integrations/github/integration.py:346-379",
+        "src/sentry/integrations/github/installation.py:44-57",
+        "src/sentry/integrations/github/webhook.py:201-210",
+        "src/sentry/integrations/pipeline.py:32-44",
+        "src/sentry/shared_integrations/client/base.py:88-95"
+      ],
+      "equivalent_path": "GitHubIntegrationsInstallationEndpoint.get in src/sentry/integrations/github/installation.py, which reads the same sender metadata",
+      "before_after": "The endpoint checks that sender is in metadata before reading it. The new check reads it directly. It is also skipped when no Integration row matches the raw installation_id.",
+      "visible_effect": "On a mismatch the popup shows the invalid installation request page and posts success false to its opener.",
+      "failure_mode": "KeyError when sender is absent, which is the normal state after a completed pipeline. The check is bypassed when the lookup misses. Both reported as findings.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Install started directly from GitHub with no pipeline in the session",
+      "location": "src/sentry/web/frontend/pipeline_advancer.py:40",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/web/frontend/pipeline_advancer.py:37-52",
+        "src/sentry/integrations/github/integration.py:397-409",
+        "src/sentry/integrations/github/integration.py:447-454"
+      ],
+      "equivalent_path": "The previous FORWARD_INSTALL_FOR check in the same view",
+      "before_after": "Same condition with the one-item list inlined. It still redirects to the org picker with the installation id. The picker then starts the pipeline with that id, and OAuthLoginView stores it before redirecting to GitHub.",
+      "visible_effect": "The user sees the org picker, then GitHub's authorize page, then the install result.",
+      "failure_mode": "If the pipeline has expired and setup_action is not install, the view shows Invalid request and redirects to the home page, as before.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Require OAuth client credentials and a registered callback URL for every GitHub install",
+      "location": "src/sentry/integrations/github/integration.py:393",
+      "status": "open",
+      "evidence": [
+        "src/sentry/integrations/github/integration.py:393-409",
+        "src/sentry/integrations/github/integration.py:443-445",
+        "src/sentry/options/defaults.py:439-444"
+      ],
+      "equivalent_path": "GitHubInstallation.get_app_url, which only needs github-app.name",
+      "before_after": "Starting an install previously read only the app name. It now also reads the client id and secret and relies on the GitHub App accepting the redirect_uri.",
+      "visible_effect": "With a misconfigured app the user would stop on a GitHub error page.",
+      "failure_mode": "The failure happens on GitHub's side, so Sentry shows no error of its own.",
+      "open_question": "Do existing self-hosted GitHub Apps register a callback URL that covers /extensions/github/setup/, and is the new requirement documented?",
+      "candidates": [
+        "src/sentry/runner/initializer.py",
+        "src/sentry/options/defaults.py"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR adds a GitHub OAuth step before installation and checks that the authenticated user is the one who installed the app. As written, the protection does not hold, and a common reinstall path breaks.\n\n**Three blockers, all in `integration.py`:**\n- **Reinstall returns a 500:** completing the pipeline drops `sender` from the Integration metadata, so adding the same installation again after removing it in Sentry raises `KeyError`.\n- **Installer check can be bypassed:** it is skipped when the Integration lookup misses, and a crafted `installation_id` such as `123%23x` forces a miss while still resolving to the real installation.\n- **OAuth `state` is a public constant:** it is the same for every user and session, so it does not stop a forged callback.\n\n**Also worth fixing here:** GitHub request failures return a 500 instead of the new error page, and `test_installation_not_found` no longer reaches the 404 branch it is named for. There is also an open question about whether existing self-hosted GitHub Apps will accept the new `redirect_uri`.\n\nThe `pipeline_advancer.py` change does not alter behaviour. This was a read-only review; no tests were run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 297,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 39,
+      "costUsd": 1.0496804
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "f3b740199ef0b8057c2c68a377fd3b4d42346deb"
+  },
+  "execution": {
+    "costUsdEstimate": 1.0496804,
+    "usage": {
+      "input": 10,
+      "output": 15165,
+      "cacheRead": 236942,
+      "cacheWrite": 87369
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 39,
+    "durationMs": 141599,
+    "stop": "complete",
+    "notices": []
+  }
+}

@@ -1,0 +1,264 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-93824-flat` of sentry-93824-flat against de11fb0166a7244115bb066edd65ec0d6b7e365c (merge-base de11fb0)",
+    "repository": {
+      "name": "sentry-93824-flat"
+    },
+    "base": {
+      "sha": "de11fb0166a7244115bb066edd65ec0d6b7e365c",
+      "ref": "de11fb0166a7244115bb066edd65ec0d6b7e365c"
+    },
+    "head": {
+      "sha": "887e493ec6fdf48cfbed712ba4a427bf757ed737",
+      "ref": "pr-93824-flat"
+    },
+    "title": "pr-93824-flat",
+    "description": "Span Buffer Multiprocess Enhancement with Health Monitoring",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "CLAUDE.md",
+      "src/sentry/consumers/__init__.py",
+      "src/sentry/spans/consumers/process/factory.py",
+      "src/sentry/spans/consumers/process/flusher.py",
+      "tests/sentry/spans/consumers/process/test_consumer.py",
+      "tests/sentry/spans/consumers/process/test_flusher.py"
+    ],
+    "reviewed": [
+      "src/sentry/consumers/__init__.py",
+      "src/sentry/spans/consumers/process/factory.py",
+      "src/sentry/spans/consumers/process/flusher.py",
+      "tests/sentry/spans/consumers/process/test_consumer.py",
+      "tests/sentry/spans/consumers/process/test_flusher.py",
+      "CLAUDE.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/sentry/spans/consumers/process/flusher.py",
+      "line": 254,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Hung flusher processes are no longer killed, so a second flusher runs on the same shards",
+      "body": "The processes come from `multiprocessing.get_context(\"spawn\")` (lines 53 and 105), so they are `SpawnProcess` instances. In CPython, `SpawnProcess` and `multiprocessing.Process` are sibling subclasses of `BaseProcess`, so `isinstance(process, multiprocessing.Process)` is always False here and `kill()` never runs. The code before this change called `self.process.kill()` unconditionally.\n\nFailing case: a flusher is alive but has not updated `healthy_since` for more than `max-unhealthy-seconds`, for example because it is blocked in `future.result()` (line 201). The cause is \"hang\", the kill is skipped, and line 259 starts a replacement for the same shards. The old process is dropped from `self.processes` but stays alive.\n\nIf it was only slow, both processes read the same `span-buf:q:{shard}` queue. `flush_segments` takes no lock (`buffer.py:386-393`), so both produce the same segments to Kafka. The old process also keeps writing to the shared `healthy_since` value, which can hide a hang in the new one. Each further hang can leak another process, until the restart limit is reached.\n\nCheck against `multiprocessing.process.BaseProcess` (already used in `src/sentry/taskworker/worker.py:11`) or `multiprocessing.context.SpawnProcess`. Please add a test for the hang path: the current tests only use threads (`produce_to_pipe`), so they cannot catch this.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/consumers/process/flusher.py",
+      "line": 341,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "join() never terminates flushers that outlive the timeout",
+      "body": "Two things stop `terminate()` from running when the deadline passes:\n\n1. The `isinstance(process, multiprocessing.Process)` check on line 346 is always False for the `SpawnProcess` objects created on line 105. The old code had the same inert check.\n2. The new `break` leaves the loop once the deadline has passed. Even with the type check corrected, every process after the first slow one is skipped. If `next_step.join(timeout)` uses up the whole budget, no process is terminated at all.\n\nWith `--join-timeout` set, a flusher still in its loop body survives the join. It can keep flushing its shards after a rebalance has given them to another consumer, which produces duplicate segments.\n\nCorrect the type check, and replace the `break` so that waiting stops at the deadline but `terminate()` still runs for every process. The inner `while` already respects the deadline, so the `remaining_time` block can simply be removed.",
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/spans/consumers/process/test_consumer.py",
+      "line": 62,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "The added time.sleep(0.1) is a no-op in this test",
+      "body": "Line 15 replaces `time.sleep` with `lambda _: None`, and this line looks up `time.sleep` on the same module. It returns immediately, so the flusher thread gets no extra time after the drift change and the race the comment describes is still there.\n\n`test_flusher.py` avoids this with `from time import sleep`, which binds the real function before the patch. Do the same here, or better, poll until `messages` is non-empty with a deadline.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/consumers/process/flusher.py",
+      "line": 93,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Flush limit and backpressure threshold now change with --flusher-processes",
+      "body": "Each process gets its own `SpansBuffer(shards)`, and `flush_segments` derives its limit from that buffer's shard count: `ceil(max_flush_segments / len(assigned_shards))` (`buffer.py:382-384`). This has two effects when `--flusher-processes` is raised:\n\n- `spans.buffer.max-flush-segments` becomes a per-process limit. With N processes, up to N times as many segments are loaded per cycle across the consumer.\n- `any_shard_at_limit` compares against the same number (`buffer.py:411`), so backpressure triggers later. With 16 shards and the default of 500, the threshold is 32 with one process and 500 with 16.\n\nThe default of 1 process is unaffected. Consider dividing the option by `num_processes`, or documenting that it is per process so operators retune it when they raise the flag.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/consumers/process/flusher.py",
+      "line": 300,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Redis INFO is queried once per flusher process for the same cluster",
+      "body": "`get_memory_info()` does not depend on shards. It runs `INFO` on the whole cluster (`buffer.py:375-376`, `memory.py:86-95`), and every buffer uses the same `SENTRY_SPAN_BUFFER_CLUSTER` client. With N processes, each `submit()` makes N identical cluster-wide calls. `used` and `available` are both multiplied by N, so the ratio does not change.\n\nQuerying one buffer is enough, for example by keeping the original `buffer` passed to `__init__` for this check.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/consumers/process/flusher.py",
+      "line": 199,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "wait_produce uses the tag \"shards\" while the other flusher metrics use \"shard\"",
+      "body": "`spans.buffer.flusher.produce` (line 185) and `spans.buffer.segment_size_bytes` (line 195) send the same `shard_tag` value under `shard`, but this timer sends it under `shards`. A dashboard that groups or filters these metrics by one tag will miss the other.\n\n`flusher_unhealthy` (line 244) also uses `shard`, but with a single shard ID instead of the comma-joined list, so its values will not match either. Use one key for the joined list, such as `shards`, and keep `shard` for single IDs.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/consumers/__init__.py",
+      "line": 435,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "--flusher-processes accepts 0 and negative values with surprising results",
+      "body": "- `0` is falsy, so `max_processes or len(buffer.assigned_shards)` (`flusher.py:51`) turns it into one process per shard, the maximum instead of the minimum.\n- `-1` makes `num_processes` -1 and leaves `process_to_shards_map` empty. `i % -1` is 0, so `flusher.py:66` raises `KeyError: 0` when partitions are assigned.\n\n`type=click.IntRange(min=1)` would reject both at startup with a clear message. If 0 is meant to select one process per shard, say so in the help text.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/consumers/process/flusher.py",
+      "line": 127,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "_create_process_for_shard is never called",
+      "body": "A search of the repository finds only this definition. Restarts go through `_create_process_for_shards` directly (line 259). The `if not process: continue` guard on lines 222-223 is also dead, because `self.processes` only ever holds started processes or threads. Both can be removed.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/consumers/process/flusher.py",
+      "line": 32,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Docstring says one process per shard, but the CLI default is one process in total",
+      "body": "`--flusher-processes` defaults to 1 (`consumers/__init__.py:434`), so by default a single process handles all shards. One process per shard only happens when `max_processes` is None or 0, or at least the shard count. Describe `max_processes` in the docstring and say that shards are distributed round-robin across that many processes.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Start the span flusher as several processes, each owning a subset of shards",
+      "location": "src/sentry/spans/consumers/process/flusher.py:81",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/spans/consumers/process/flusher.py:59-79",
+        "src/sentry/spans/consumers/process/flusher.py:86-125",
+        "src/sentry/spans/consumers/process/flusher.py:211-213",
+        "src/sentry/spans/buffer.py:243-246",
+        "src/sentry/spans/buffer.py:295-296",
+        "src/sentry/spans/buffer.py:382-384",
+        "src/sentry/spans/consumers/process/factory.py:67-76",
+        "src/sentry/consumers/__init__.py:432-437"
+      ],
+      "equivalent_path": "The previous single flusher process that received the consumer's whole SpansBuffer",
+      "before_after": "Before, one process flushed all assigned shards. Now shards are split round-robin over min(max_processes, shard count) processes, each with a new SpansBuffer for its shards. The queue key depends only on the shard ID, so the writer (which keeps the full buffer) and the flushers use the same keys. The flush limit is computed per buffer, so it grows with the number of processes.",
+      "visible_effect": "With the CLI default of 1 the same shards are flushed by one process. Higher values flush shards in parallel to the buffered-segments topic.",
+      "failure_mode": "An exception in a flusher is captured and re-raised, the process dies, and the next submit() notices and restarts it. After the per-process restart limit, submit() raises and the consumer restarts.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Detect an unhealthy flusher and restart it",
+      "location": "src/sentry/spans/consumers/process/flusher.py:218",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/spans/consumers/process/flusher.py:53",
+        "src/sentry/spans/consumers/process/flusher.py:105",
+        "src/sentry/spans/consumers/process/flusher.py:227-259",
+        "src/sentry/spans/consumers/process/flusher.py:179",
+        "src/sentry/spans/buffer.py:386-393",
+        "src/sentry/taskworker/worker.py:11"
+      ],
+      "equivalent_path": "The previous _ensure_process_alive, which called kill() unconditionally before creating a new process",
+      "before_after": "Before, a hung process was killed and then replaced. Now the kill is guarded by an isinstance check that is always False for spawn-context processes, so the hung process stays alive next to its replacement. flusher_unhealthy is now emitted once per shard instead of once per incident.",
+      "visible_effect": "Both processes read the same Redis queue without a lock, so segments can be produced twice.",
+      "failure_mode": "The flusher_unhealthy metric fires, but nothing reports that the old process is still running. It keeps updating the shared healthy_since value and is no longer tracked in self.processes.",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the whole wait: join() over all flusher processes",
+      "location": "src/sentry/spans/consumers/process/flusher.py:328",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/spans/consumers/process/flusher.py:328-347",
+        "src/sentry/runner/commands/run.py:537"
+      ],
+      "equivalent_path": "The previous join(), which waited on one process against the same deadline",
+      "before_after": "One deadline is computed before next_step.join(timeout) and shared by all processes, so the wait does not multiply by the number of processes. It overshoots by at most one 0.1 s sleep, plus any overrun in next_step.join. Without a timeout there is no bound, as before.",
+      "visible_effect": "--join-timeout defaults to None, so by default shutdown or a rebalance waits until every tracked flusher exits.",
+      "failure_mode": "With no timeout, a hung flusher blocks shutdown indefinitely. With a timeout, processes still running at the deadline are neither waited for nor terminated.",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the whole wait: a flusher cycle waiting on Kafka produce futures",
+      "location": "src/sentry/spans/consumers/process/flusher.py:199",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/spans/consumers/process/flusher.py:199-205",
+        "src/sentry/spans/consumers/process/flusher.py:218-259",
+        "src/sentry/spans/consumers/process/flusher.py:261-267",
+        "src/sentry/options/defaults.py:2738-2739"
+      ],
+      "equivalent_path": "The same loop in the previous single process",
+      "before_after": "future.result() has no timeout of its own, before or after. The outer bound was the health check, which killed the process after max-unhealthy-seconds (default 60). That bound no longer ends the wait, because the kill is skipped.",
+      "visible_effect": "Flushing for the affected shards stalls until the replacement process starts. The stalled one can resume later and produce duplicates.",
+      "failure_mode": "The health check runs only from submit(), so a hang is noticed only while messages keep arriving.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Apply backpressure and record queue metrics across all flusher buffers in submit()",
+      "location": "src/sentry/spans/consumers/process/flusher.py:269",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/spans/consumers/process/flusher.py:269-284",
+        "src/sentry/spans/consumers/process/flusher.py:297-313",
+        "src/sentry/spans/buffer.py:357-376",
+        "src/sentry/processing/backpressure/memory.py:82-105"
+      ],
+      "equivalent_path": "The previous submit(), which used one buffer and one backpressure_since value",
+      "before_after": "Before, one ZCARD pipeline and one INFO call per submit. Now there is one of each per flusher process. Any single saturated process pauses the whole consumer. The memory ratio is unchanged because used and available are multiplied equally.",
+      "visible_effect": "The consumer raises MessageRejected and pauses when any process has been saturated for longer than backpressure-seconds.",
+      "failure_mode": "Redis errors propagate out of submit() and stop the consumer, as before.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change splits the span flusher into several processes, each owning a round-robin share of the shards, controlled by a new `--flusher-processes` option (default 1). Shard assignment and Redis queue keys stay consistent between the writer and the flushers.\n\nOne problem should block the merge. The new `isinstance(process, multiprocessing.Process)` guard is never true for spawn-context processes, so a hung flusher is no longer killed before its replacement starts. Two flushers can then work the same shards and produce duplicate segments. This also affects the default single-process setup.\n\nTwo smaller fixes: `join()` never terminates flushers that outlive the timeout, and the sleep added to `test_basic` does nothing because `time.sleep` is patched in that test. The remaining comments cover limits that change with the process count, repeated Redis INFO calls, inconsistent metric tags, option validation, dead code and a docstring. I read the code only and ran no tests.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 249,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 19,
+      "costUsd": 0.8031646
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [
+      "CLAUDE.md"
+    ],
+    "baseSha": "de11fb0166a7244115bb066edd65ec0d6b7e365c"
+  },
+  "execution": {
+    "costUsdEstimate": 0.8031646,
+    "usage": {
+      "input": 6,
+      "output": 11763,
+      "cacheRead": 92123,
+      "cacheWrite": 68682
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 19,
+    "durationMs": 126100,
+    "stop": "complete",
+    "notices": []
+  }
+}

@@ -1,0 +1,192 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-80329-flat` of grafana-80329-flat against a886bd3c79a417a70b51509384d1f1ec3e87e96b (merge-base a886bd3)",
+    "repository": {
+      "name": "grafana-80329-flat"
+    },
+    "base": {
+      "sha": "a886bd3c79a417a70b51509384d1f1ec3e87e96b",
+      "ref": "a886bd3c79a417a70b51509384d1f1ec3e87e96b"
+    },
+    "head": {
+      "sha": "a17a7dcf9418c2c415ded93407dc77a43ebad1a3",
+      "ref": "pr-80329-flat"
+    },
+    "title": "pr-80329-flat",
+    "description": "Database Performance Optimizations",
+    "author": "Cristian Sotomayor"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "pkg/services/annotations/annotationsimpl/cleanup_test.go",
+      "pkg/services/annotations/annotationsimpl/xorm_store.go",
+      "pkg/services/cleanup/cleanup.go"
+    ],
+    "reviewed": [
+      "pkg/services/annotations/annotationsimpl/cleanup_test.go",
+      "pkg/services/annotations/annotationsimpl/xorm_store.go",
+      "pkg/services/cleanup/cleanup.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "pkg/services/annotations/annotationsimpl/xorm_store.go",
+      "line": 534,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Successful cleanup batches are logged at Error level with every ID",
+      "body": "These six `r.log.Error` calls (lines 534, 537, 554, 557, 576, 579) run on every batch, whether or not anything failed. At 534, 554 and 576 `err` is always nil, because the non-nil case has already returned.\n\nOnce any retention setting is configured, each cycle writes at least two Error lines per configured limit and annotation type, even when there is nothing to delete, because the loop only stops after a batch with zero affected rows. The \"to clean\" lines also dump the full `ids` slice, so a batch size of 32767 puts 32767 IDs on one log line. The default log level is `info` (conf/defaults.ini:966), so all of this reaches production logs and trips any alerting on error-level lines.\n\nThe caller already reports the outcome: `cleanUpOldAnnotations` logs a real failure at Error and the totals at Debug (pkg/services/cleanup/cleanup.go:126-130). Remove these calls and return `r.deleteByIDs(...)` directly, which also removes the `x, y` temporaries. If per-batch visibility is wanted, log only the count at Debug.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/cleanup/cleanup.go",
+      "line": 77,
+      "severity": "fix",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Ticker change runs all eight cleanup jobs ten times more often",
+      "body": "This ticker drives the whole `clean` function, not just annotation cleanup. Going from 10 minutes to 1 also runs snapshots, dashboard versions, images, user invites, short URLs, query history and temp files every minute (lines 96-105). `clean` takes no server lock, so every Grafana instance sharing the database does this independently.\n\nSome of these jobs are not cheap when idle: dashboard version expiry aggregates the whole `dashboard_version` table with a GROUP BY (pkg/services/dashboardversion/dashverimpl/xorm_store.go:42-50), and query history counts two full tables inside transactions (pkg/services/queryhistory/database.go:315-321).\n\nThe 9-minute `timeout` on line 89 was sized to finish inside a 10-minute interval. With a 1-minute ticker, a run longer than a minute is followed immediately by the next one, so a large backlog means continuous cleanup load.\n\nNothing in the batching change needs a shorter interval, and the PR description does not mention it. Restore `time.Minute * 10`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/annotations/annotationsimpl/xorm_store.go",
+      "line": 615,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "medium",
+      "title": "Does cleanup fail on Postgres/MySQL when the batch size exceeds 65535?",
+      "body": "On Postgres and MySQL this branch binds one parameter per ID, up to `AnnotationCleanupJobBatchSize`. As far as I know, both protocols cap a statement at 65535 bound parameters. I could not read the driver source here to confirm it for lib/pq v1.10.9 and go-sql-driver v1.7.1.\n\nThe old single-statement DELETE bound no parameters, so any batch size worked. `cleanupjob_batchsize` is read with no upper bound (pkg/setting/setting.go:710), and the docs mention no limit (docs/sources/setup-grafana/configure-grafana/_index.md:1725-1727).\n\nIf the cap applies, an instance configured with, say, 100000 and a backlog larger than 65535 rows would fail on its first batch every cycle. It would never clean anything, and the backlog would keep growing.\n\nCan you confirm? If so, splitting `ids` into chunks inside `deleteByIDs` would handle it for every database, and could replace the SQLite special case too.",
+      "anchor": "diff"
+    },
+    {
+      "path": "pkg/services/annotations/annotationsimpl/xorm_store.go",
+      "line": 611,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "SQLite ID list is built with quadratic string copying",
+      "body": "Each iteration calls `fmt.Sprintf(\"%s, %d\", values, v)`, which copies the whole accumulated string again. For the 32767-ID batch used in the new test, the final string is roughly 200 KB, so building it copies several GB in total per batch. This branch only runs for batch sizes above 999, which is where the cost matters.\n\nUse a `strings.Builder`, or `strconv.AppendInt` into a byte slice as `getAccessControlFilter` does in this file (lines 387-395).",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Delete annotations by age or count: load a batch of IDs, then DELETE by ID in a separate statement",
+      "location": "pkg/services/annotations/annotationsimpl/xorm_store.go:528",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/annotations/annotationsimpl/xorm_store.go:528-564",
+        "pkg/services/annotations/annotationsimpl/xorm_store.go:182",
+        "pkg/services/annotations/annotationsimpl/xorm_store.go:597-630",
+        "pkg/services/annotations/annotationsimpl/cleanup.go:35-58",
+        "pkg/services/dashboardversion/dashverimpl/xorm_store.go:39-72",
+        "pkg/services/dashboardversion/dashverimpl/dashver.go:71-91",
+        "pkg/services/cleanup/cleanup.go:123-131"
+      ],
+      "equivalent_path": "Dashboard version expiry: GetBatch loads IDs, DeleteBatch deletes them with one placeholder per ID, and the loop is capped by maxVersionDeletionBatches.",
+      "before_after": "Both load IDs and then delete by ID in separate sessions. Version expiry wraps each step in a transaction and uses a fixed batch size. The new path uses plain sessions and a user-configured batch size. The target is not re-checked between SELECT and DELETE, but the deletion criteria cannot change in between: update() writes only epoch, text, epoch_end, updated, tags and data, never created, alert_id or dashboard_id. The delete is restricted to the fetched primary keys, and an empty ID list returns early without issuing a DELETE.",
+      "visible_effect": "Old annotations disappear from dashboards. Totals are logged at Debug by the cleanup service, but the new per-batch lines are logged at Error.",
+      "failure_mode": "A fetch or delete error stops the loop and is returned with the count so far, then logged by cleanUpOldAnnotations. The next tick retries from a fresh SELECT, so no retry record is lost. On an error Run returns before orphaned tags are cleaned; they are picked up by a later run that deletes at least one annotation.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Delete by ID with one bound parameter per ID on Postgres and MySQL",
+      "location": "pkg/services/annotations/annotationsimpl/xorm_store.go:615",
+      "status": "open",
+      "evidence": [
+        "pkg/services/annotations/annotationsimpl/xorm_store.go:614-618",
+        "pkg/setting/setting.go:710",
+        "pkg/services/dashboardversion/dashverimpl/xorm_store.go:58-72",
+        "pkg/services/cleanup/cleanup.go:126-127"
+      ],
+      "equivalent_path": "DeleteBatch for dashboard versions builds the same placeholder list.",
+      "before_after": "DeleteBatch receives a batch limited by a constant in its service. The new path's batch size comes from cleanupjob_batchsize, which has no upper bound. The previous implementation bound no parameters.",
+      "visible_effect": "If the driver rejects the statement, annotations are never cleaned and an error is logged each cycle.",
+      "failure_mode": "The error is returned from deleteByIDs, stops the loop, and is logged by the cleanup service. The same oversized batch is tried again on the next tick.",
+      "open_question": "Do lib/pq v1.10.9 and go-sql-driver/mysql v1.7.1 reject statements with more than 65535 bound parameters as Grafana configures them?",
+      "candidates": [
+        "go.mod"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Delete orphaned annotation_tag rows by fetched ID",
+      "location": "pkg/services/annotations/annotationsimpl/xorm_store.go:570",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/annotations/annotationsimpl/xorm_store.go:569-582",
+        "pkg/services/annotations/annotationsimpl/xorm_store.go:69-74",
+        "pkg/services/annotations/annotationsimpl/cleanup.go:54-57",
+        "pkg/services/sqlstore/migrations/annotation_mig.go:92-102"
+      ],
+      "equivalent_path": "The previous single-statement DELETE with the same NOT EXISTS condition.",
+      "before_after": "The selection condition is the same, but it is now evaluated in a separate SELECT before the DELETE. Add inserts the annotation row before its tags, so a tag row seen as orphaned refers to an annotation that was already deleted. The delete targets annotation_tag primary keys only.",
+      "visible_effect": "None directly; it removes rows that no longer join to an annotation.",
+      "failure_mode": "An error is returned through Run and logged by the cleanup service. The rows stay and are selected again on a later run that deletes at least one annotation.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Run the background cleanup every minute instead of every ten",
+      "location": "pkg/services/cleanup/cleanup.go:77",
+      "status": "closed",
+      "evidence": [
+        "pkg/services/cleanup/cleanup.go:74-121",
+        "pkg/services/queryhistory/database.go:312-328",
+        "pkg/services/dashboardversion/dashverimpl/xorm_store.go:42-50"
+      ],
+      "equivalent_path": "The same ticker at a 10-minute interval, paired with a 9-minute timeout.",
+      "before_after": "Before, the timeout guaranteed a run ended before the next tick. Now a run can last up to nine intervals, and the next run starts as soon as it returns. Runs do not overlap within one instance because clean is called synchronously, but no server lock coordinates separate instances.",
+      "visible_effect": "All eight cleanup jobs, not only annotations, run ten times more often on each instance, adding database load and an Info log line per run.",
+      "failure_mode": "Each job logs its own error and the loop continues on the next tick.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change replaces single-statement annotation cleanup with a fetch-IDs-then-delete loop to avoid MySQL deadlocks. The new logic is sound: the delete is limited to fetched primary keys, and the fields that select a row for deletion are not changed by annotation updates.\\n\\nTwo changes look like leftover debugging and should be reverted: Error-level logging of every batch including all IDs, and the cleanup ticker cut from 10 minutes to 1, which speeds up all eight cleanup jobs. There is also an open question about batch sizes above 65535 on Postgres and MySQL, and a small performance suggestion for the SQLite branch.\\n\\nThis was a read-only review; no tests were run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 261,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 29,
+      "costUsd": 0.8507368
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "a886bd3c79a417a70b51509384d1f1ec3e87e96b"
+  },
+  "execution": {
+    "costUsdEstimate": 0.8507368,
+    "usage": {
+      "input": 10,
+      "output": 11494,
+      "cacheRead": 212764,
+      "cacheWrite": 72283
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 29,
+    "durationMs": 98451,
+    "stop": "complete",
+    "notices": []
+  }
+}

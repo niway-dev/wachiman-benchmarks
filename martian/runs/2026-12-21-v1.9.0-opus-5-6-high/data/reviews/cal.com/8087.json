@@ -1,0 +1,250 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-8087` of cal.com-8087 against ba9688a04a8398c9a8332ee7061bfae2f2efd524 (merge-base ba9688a)",
+    "repository": {
+      "name": "cal.com-8087"
+    },
+    "base": {
+      "sha": "ba9688a04a8398c9a8332ee7061bfae2f2efd524",
+      "ref": "ba9688a04a8398c9a8332ee7061bfae2f2efd524"
+    },
+    "head": {
+      "sha": "820d7fa87e0c824c5dee8082a33efadb1a2566f7",
+      "ref": "pr-8087"
+    },
+    "title": "pr-8087",
+    "description": "fix: remove validateSlug Query (#8015)\nchore: update robots.txt to allow api/app-store (#8023)\nSet GCal & Outlook `iCalUID` in .ics file (#8010)\nfix: flickering of tips card rendering while changing routes (#8065)\nv2.7.7\nAsync import of the appStore packages\nMerge branch 'main' into techdebt/async-app-store-load",
+    "author": "Alex van Andel"
+  },
+  "engine": {
+    "version": "1.9.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.6 via Claude Code 2.1.336",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "profile": "isolated"
+  },
+  "coverage": {
+    "expected": [
+      "packages/app-store/_utils/getCalendar.ts",
+      "packages/app-store/index.ts",
+      "packages/app-store/vital/lib/reschedule.ts",
+      "packages/app-store/wipemycalother/lib/reschedule.ts",
+      "packages/core/CalendarManager.ts",
+      "packages/core/EventManager.ts",
+      "packages/core/videoClient.ts",
+      "packages/features/bookings/lib/handleCancelBooking.ts",
+      "packages/features/bookings/lib/handleNewBooking.ts",
+      "packages/lib/payment/deletePayment.ts",
+      "packages/lib/payment/handlePayment.ts",
+      "packages/trpc/server/routers/viewer/bookings.tsx"
+    ],
+    "reviewed": [
+      "packages/app-store/_utils/getCalendar.ts",
+      "packages/app-store/index.ts",
+      "packages/app-store/vital/lib/reschedule.ts",
+      "packages/app-store/wipemycalother/lib/reschedule.ts",
+      "packages/core/CalendarManager.ts",
+      "packages/core/EventManager.ts",
+      "packages/core/videoClient.ts",
+      "packages/features/bookings/lib/handleCancelBooking.ts",
+      "packages/features/bookings/lib/handleNewBooking.ts",
+      "packages/lib/payment/deletePayment.ts",
+      "packages/lib/payment/handlePayment.ts",
+      "packages/trpc/server/routers/viewer/bookings.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/app-store/vital/lib/reschedule.ts",
+      "line": 125,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Async forEach callback escapes the surrounding try/catch",
+      "body": "`getCalendar` used to run synchronously here, so an exception from a calendar constructor was caught and logged at line 135. CalDAV and Apple do throw in the constructor: `JSON.parse(symmetricDecrypt(...))` in `packages/lib/CalendarService.ts:95`. With an `async` callback, `forEach` discards the promise, so the `catch` can no longer see any failure from this block. The error becomes an unhandled rejection.\n\nThe function also moves on to the email and returns `true` without waiting for the deletions. The webhook then answers 200 (`vital/api/webhook.ts:149`) while the old event may still be on the calendar, with nothing logged here.\n\nUse `await Promise.allSettled(bookingRefsFiltered.map(async ...))` and log each rejection. One failing reference then neither stops the others nor blocks the email.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/app-store/wipemycalother/lib/reschedule.ts",
+      "line": 125,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Async forEach callback escapes the surrounding try/catch",
+      "body": "Same defect as `vital/lib/reschedule.ts:125`. The `catch` at line 135 used to log errors thrown synchronously by `getCalendar`, such as the decrypt/parse in `packages/lib/CalendarService.ts:95`. The callback is now `async` and `forEach` drops its promise, so those errors become unhandled rejections.\n\n`Reschedule` returns `true` before the deletions finish, and `wipe.ts:63` reports `{ success: true }` even when events were not removed from the calendar.\n\nAwait the deletions with `Promise.allSettled(bookingRefsFiltered.map(...))` and log the rejections.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/trpc/server/routers/viewer/bookings.tsx",
+      "line": 553,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "requestReschedule no longer sees getCalendar failures and never awaits the deletions",
+      "body": "Before this change, an exception from `getCalendar` (for example the CalDAV constructor's decrypt/parse, `packages/lib/CalendarService.ts:95`) propagated out of this mutation and the user got an error. Now the `async` callback's promise is dropped by `forEach`. The same failure is an unhandled rejection, and the mutation succeeds while the original event stays on the organizer's calendar.\n\nThe calendar and video deletions are also not awaited before the mutation returns, so a serverless runtime can freeze them midway.\n\nCollect them with `map` and `await Promise.allSettled(...)`, then log rejections so the reschedule email and webhook still go out.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/bookings/lib/handleCancelBooking.ts",
+      "line": 460,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Recurring-series calendar deletions are still not awaited",
+      "body": "This PR converts the legacy loop below (line 480) to `for...of`, but leaves this one as `forEach(async ...)`. Each `apiDeletes.push` at line 467 runs only after an `await`. On the unpaid path there is no `await` between this block and `Promise.all(prismaPromises.concat(apiDeletes))` at line 652, so `apiDeletes` contains none of these deletions when it is copied.\n\nWhen a user cancels all remaining bookings, the handler can respond \"successfully cancelled\" while calendar events are still being deleted one at a time. A failing `deleteEvent` rejects the dropped promise, which skips the rest of the series for that credential and never reaches the caller. The missing await predates this PR, but the changed line adds another un-awaited step to it.\n\nUse the same `for...of` form as line 480 and push the `deleteEvent` promises into `apiDeletes` directly.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/core/CalendarManager.ts",
+      "line": 28,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Discarded getCalendar promise can reject unhandled for CRM apps",
+      "body": "`getCalendar(credential)` is called before the `app.variant === \"calendar\"` check on the next line. For apps whose type ends in `_calendar` but whose variant differs, the resulting promise is thrown away. Close.com is one: type `closecom_other_calendar`, variant `other` (`closecom/config.json:6-10`).\n\nIts constructor throws when the key is malformed or cannot be decrypted (`closecom/lib/CalendarService.ts:63-74`). That used to be a synchronous error inside the request. It is now a rejection nobody handles, which by default terminates a Node 18 process unless the host installs a handler. I could not check whether Next does.\n\nIt is reachable from `apps/web/pages/api/availability/calendar.ts:83` and `packages/trpc/server/routers/viewer.tsx:415`, which both pass all of the user's credentials.\n\nCheck the variant first and call `getCalendar` only for real calendars. That also avoids building CRM clients that are never used.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/app-store/index.ts",
+      "line": 3,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "All app packages are still loaded eagerly",
+      "body": "`import()` starts loading as soon as the expression is evaluated, so building this object loads all 28 app packages whenever anything imports `@calcom/app-store`. The importing module no longer blocks on them, but the load and evaluation work on a cold start is the same as with the static imports. A request that needs only `googlecalendar` still pays for Stripe, Salesforce, Exchange and the rest.\n\nIt also adds a failure mode: if one package fails to evaluate and no request awaits that entry, its promise rejects unhandled.\n\nStoring thunks fixes both: `applecalendar: () => import(\"./applecalendar\")`, with the lookups in `getCalendar`, `videoClient`, `handlePayment`, `deletePayment`, `handleCancelBooking` and `bookings.tsx` changed to `await appStore[key]?.()`. The module cache keeps repeat calls cheap.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Look up an app package through the now-async appStore map",
+      "location": "packages/app-store/index.ts:1",
+      "status": "closed",
+      "evidence": [
+        "packages/app-store/index.ts:1-33",
+        "packages/app-store/_utils/getCalendar.ts:15-19",
+        "packages/core/videoClient.ts:26-32",
+        "packages/lib/payment/handlePayment.ts:26-30",
+        "packages/lib/payment/deletePayment.ts:16-20",
+        "packages/features/bookings/lib/handleCancelBooking.ts:589-593",
+        "packages/trpc/server/routers/viewer/bookings.tsx:967-971"
+      ],
+      "equivalent_path": "The static `import * as` map at the merge base; every consumer now awaits the entry",
+      "before_after": "All direct lookups (getCalendar, videoClient, handlePayment, deletePayment, handleCancelBooking, bookings.tsx) await the entry before testing for `lib`. Unknown keys resolve to undefined and take the same not-implemented branch as before.",
+      "visible_effect": "No visible change on success. All packages still load when the module is evaluated.",
+      "failure_mode": "A package that fails to evaluate rejects its own promise. It is unhandled if nothing awaits that entry.",
+      "evidence_checked": true
+    },
+    {
+      "action": "List connected calendars with a promised calendar client",
+      "location": "packages/core/CalendarManager.ts:28",
+      "status": "open",
+      "evidence": [
+        "packages/core/CalendarManager.ts:23-56",
+        "packages/core/CalendarManager.ts:94-111",
+        "apps/web/pages/api/availability/calendar.ts:83-85",
+        "packages/trpc/server/routers/viewer.tsx:340-347",
+        "packages/trpc/server/routers/viewer.tsx:415-416",
+        "packages/app-store/closecom/config.json:6-10",
+        "packages/app-store/closecom/lib/CalendarService.ts:59-75"
+      ],
+      "equivalent_path": "The same function with a synchronous getCalendar; callers are availability/calendar.ts and viewer.tsx",
+      "before_after": "Callers pass the array straight to getConnectedCalendars, which awaits item.calendar inside its try block. For non-calendar variants the promise is created and discarded.",
+      "visible_effect": "A constructor failure for a real calendar now appears as that calendar's error entry instead of failing the whole request.",
+      "failure_mode": "For Close.com (variant `other`) a constructor failure is an unhandled rejection. Reported as a finding.",
+      "open_question": "Does the deployed Next server install an unhandledRejection handler, or does the process exit?",
+      "candidates": [
+        "apps/web/package.json"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Delete calendar and video references when a reschedule is requested",
+      "location": "packages/trpc/server/routers/viewer/bookings.tsx:553",
+      "status": "closed",
+      "evidence": [
+        "packages/trpc/server/routers/viewer/bookings.tsx:553-572",
+        "packages/app-store/vital/lib/reschedule.ts:124-151",
+        "packages/app-store/wipemycalother/lib/reschedule.ts:124-151",
+        "packages/app-store/wipemycalother/api/wipe.ts:50-63",
+        "packages/features/bookings/lib/handleNewBooking.ts:873-908",
+        "packages/lib/CalendarService.ts:88-103"
+      ],
+      "equivalent_path": "handleNewBooking lastAttendeeDeleteBooking, which collects the promises and awaits Promise.all; vital and wipemycalother Reschedule use the same forEach pattern",
+      "before_after": "The equivalent path awaits all deletions before updating the booking. The three forEach paths drop the callback promises and continue to the email.",
+      "visible_effect": "The user sees success whether or not the event was removed from the calendar.",
+      "failure_mode": "getCalendar failures were synchronous and visible (mutation error, or logged by the catch). They are now unhandled rejections. Reported as findings.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Delete calendar events when cancelling a booking or a recurring series",
+      "location": "packages/features/bookings/lib/handleCancelBooking.ts:452",
+      "status": "closed",
+      "evidence": [
+        "packages/features/bookings/lib/handleCancelBooking.ts:443-485",
+        "packages/features/bookings/lib/handleCancelBooking.ts:622-657"
+      ],
+      "equivalent_path": "The legacy per-credential loop at line 480, which pushes deleteEvent promises that are awaited at line 652",
+      "before_after": "The single-booking and legacy branches push promises before the final Promise.all. The recurring branch pushes only after awaiting inside a dropped async callback.",
+      "visible_effect": "The handler returns \"Booking successfully cancelled.\" in every branch. For a series, the calendar may still hold events at that point.",
+      "failure_mode": "A failed deletion in the recurring branch stops that credential's remaining deletions and is not reported to the caller. Reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Create, update or delete a video meeting through the async adapter factory",
+      "location": "packages/core/videoClient.ts:21",
+      "status": "closed",
+      "evidence": [
+        "packages/core/videoClient.ts:21-41",
+        "packages/core/videoClient.ts:52-100",
+        "packages/core/videoClient.ts:111-120",
+        "packages/core/videoClient.ts:142-217"
+      ],
+      "equivalent_path": "The synchronous reduce-based getVideoAdapters at the merge base",
+      "before_after": "Every caller in the file awaits the factory before using the first adapter. In createMeeting the lookup sits outside the try block, as it did before.",
+      "visible_effect": "Unchanged on success. Apps without an adapter still yield undefined and take the optional-chaining path.",
+      "failure_mode": "A factory error in deleteMeeting is now a rejected promise. Callers that push it into an awaited array still observe it; the forEach callers covered by the findings do not.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR turns the app-store map into promises and makes `getCalendar` and the video adapter factory async. All direct `appStore` lookups are awaited, and `getConnectedCalendars` awaits the calendar promises it receives. The problems are in how async work is dropped:\\n\\n- **Reschedule paths:** three `forEach` callbacks became `async`, so `getCalendar` failures that used to be logged or returned to the user are now unhandled rejections.\\n- **Recurring cancellation:** the series deletion loop is still not awaited, although the sibling loop was fixed.\\n- **`getCalendarCredentials`:** it creates and discards a promise for CRM apps, which can reject with no handler.\\n- **Eager loading:** the new `import()` calls all run when the module loads, so every app package is still loaded on a cold start.\\n\\nI read the code only; nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 12,
+      "lines": 189,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 36,
+      "costUsd": 1.2381774
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "ba9688a04a8398c9a8332ee7061bfae2f2efd524"
+  },
+  "execution": {
+    "costUsdEstimate": 1.2381774,
+    "usage": {
+      "input": 10,
+      "output": 13121,
+      "cacheRead": 302187,
+      "cacheWrite": 114410
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 36,
+    "durationMs": 106965,
+    "stop": "complete",
+    "notices": []
+  }
+}

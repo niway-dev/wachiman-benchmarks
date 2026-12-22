@@ -1,0 +1,1038 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-7232` of cal.com-7232 against d1440bb5d2f2190ad7ae1d26c165f970055b5370 (merge-base d1440bb)",
+    "repository": {
+      "name": "cal.com-7232"
+    },
+    "base": {
+      "sha": "d1440bb5d2f2190ad7ae1d26c165f970055b5370",
+      "ref": "d1440bb5d2f2190ad7ae1d26c165f970055b5370"
+    },
+    "head": {
+      "sha": "6048e2a86b50e81e1e3b1b467dfea5a895add3dc",
+      "ref": "pr-7232"
+    },
+    "title": "pr-7232",
+    "description": "refactor: use dynamic import in booking page (#7101)\nLayout Story (#7116)\nBooking page now displays localized dates, times, and timezones (#7130)\nfix deleting webhook (#7159)\nfix(schedule): close on click #7143 (#7148)\nsmall UI fix\nfix cancelling scheduled emails\nimprove comments\ndelete reminders for rescheduled bookings\nadd migration file\ncancel rescheduled bookings immediately\nMerge branch 'main' into fix/cancelled-rescheduled-workflow-emails\nremove immediate delete for request reschedule",
+    "author": "CarinaWolli"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "packages/features/bookings/lib/handleCancelBooking.ts",
+      "packages/features/bookings/lib/handleNewBooking.ts",
+      "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "packages/features/ee/workflows/components/WorkflowStepContainer.tsx",
+      "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+      "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts",
+      "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql",
+      "packages/prisma/schema.prisma",
+      "packages/trpc/server/routers/viewer/bookings.tsx",
+      "packages/trpc/server/routers/viewer/workflows.tsx"
+    ],
+    "reviewed": [
+      "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql",
+      "packages/prisma/schema.prisma",
+      "packages/features/bookings/lib/handleCancelBooking.ts",
+      "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+      "packages/trpc/server/routers/viewer/workflows.tsx",
+      "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts",
+      "packages/features/bookings/lib/handleNewBooking.ts",
+      "packages/trpc/server/routers/viewer/bookings.tsx",
+      "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "packages/features/ee/workflows/components/WorkflowStepContainer.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "line": 57,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "One failed SendGrid cancel stops every later cancellation",
+      "body": "A single `try` (lines 53-77) wraps the whole loop. Suppose reminders A and B are both `cancelled: true` and due within the hour, and `client.request` for A rejects. The loop exits and B is never cancelled, so its email still goes out for a cancelled or rescheduled booking. If A keeps failing, it blocks the rows after it on every run until line 34 deletes it as past due.\n\nRows that were already cancelled are not removed either. `prisma.workflowReminder.delete(...)` is lazy and only runs when awaited, and the throw skips `Promise.all` on line 74. The next run sends those cancellations again.\n\nPut the `try/catch` inside the loop, and await each delete right after its cancel succeeds.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The diff added this cancellation loop; the base cron has none.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+          "line": 53
+        }
+      ],
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "One try (lines 53-77) wraps the whole loop, so a rejected cancel skips every later reminder. It also skips Promise.all, so the lazy Prisma deletes for reminders already cancelled never run.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 53
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 74
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 75
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+      "line": 222,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Immediate cancel leaves the row, so the cron can cancel the same batch again",
+      "body": "With `immediateDelete`, the function cancels the batch in SendGrid and returns without deleting or updating the `WorkflowReminder` row. Two paths lead to a second cancel:\n\n1. The host requests a reschedule, which sets `cancelled: true` (bookings.tsx:490). The attendee then reschedules. `getOriginalRescheduledBooking` includes CANCELLED bookings, so handleNewBooking.ts:968 cancels the batch and the row stays `cancelled: true`.\n2. After an ordinary reschedule the old row stays with `cancelled` null. A later edit of that workflow step selects it (workflows.tsx:507-576, no booking status filter) and marks it `cancelled: true`.\n\nThe cron then POSTs the same `batch_id` again. As far as I know, SendGrid rejects a POST for a batch that already has a status (not verified here). In that case the throw also aborts the cancellations after it (scheduleEmailReminders.ts:53-77).\n\nDelete the row after the immediate cancel succeeds. If the cancel fails, mark it `cancelled: true` so the cron retries. At present a failed immediate cancel is only logged and never retried.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The diff added the immediateDelete branch and the cron retry of cancelled rows.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+          "line": 213
+        }
+      ],
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "The immediateDelete path returns without deleting or updating the row, and a failure is only logged. A row already marked cancelled by request-reschedule, or one later selected by a step edit, is sent to SendGrid for cancellation again by the cron. Whether SendGrid rejects the repeat cannot be checked from this code.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 222
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/bookings/lib/handleNewBooking.ts",
+            "line": 750
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/bookings/lib/handleNewBooking.ts",
+            "line": 968
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/trpc/server/routers/viewer/bookings.tsx",
+            "line": 490
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/trpc/server/routers/viewer/workflows.tsx",
+            "line": 576
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 46
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+      "line": 225,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Deferred cancellation can miss reminders that are due soon",
+      "body": "Booking cancel, request-reschedule, step edit and event type deactivation now only set `cancelled: true`. SendGrid is called later, by a cron that runs at :00, :15, :30 and :45 (.github/workflows/cron-scheduleEmailReminders.yml:8). SendGrid documents that a scheduled send cancelled less than 10 minutes before its send time is not guaranteed to be cancelled.\n\nExample: a booking is cancelled at 09:50:30 and its reminder is due at 10:03. The first cron run afterwards is at 10:00, 3 minutes before the send, so the attendee can still get the reminder. A delayed run can miss it completely, and line 34 of the cron then deletes the row as past due. The previous code called SendGrid as soon as the booking was cancelled.\n\nCancel immediately when the reminder is due soon (for example within the hour the cron looks ahead), or on every path as the reschedule path already does. In both cases keep the row for retry if the call fails.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The base cancelled in SendGrid at once; the diff defers this to the cron.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+          "line": 225
+        },
+        {
+          "snapshot": "base",
+          "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+          "line": 199
+        }
+      ],
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "Without immediateDelete the function only sets cancelled=true, and SendGrid is called by a cron that runs every 15 minutes. A booking cancelled shortly before the send time can be cancelled too late or not at all, whereas the base called SendGrid immediately. SendGrid's 10-minute limit is external documentation that the repository cannot confirm.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 225
+          },
+          {
+            "snapshot": "head",
+            "path": ".github/workflows/cron-scheduleEmailReminders.yml",
+            "line": 8
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 34
+          },
+          {
+            "snapshot": "base",
+            "path": "packages/features/bookings/lib/handleCancelBooking.ts",
+            "line": 492
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "line": 19,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Cron never sets the API key on @sendgrid/client, so deferred email cancellations fail in a cold process and the emails are still sent",
+      "body": "No. In a cold process the default @sendgrid/client has no API key, so the deferred cancellation at line 57 fails.\n\n**Why:**\n- The route keys only `sgMail` (line 19).\n- I traced its imports (the templates, `@calcom/lib/server`, `locations`, prisma). None reaches `emailReminderManager.ts`, the only reminder code that calls `client.setApiKey`.\n- The importers of that file are the booking handlers, the tRPC bookings and workflows routers and `reminderScheduler`. The cron route imports none of them.\n\n**Where it works by accident:** in a long-running server, the call succeeds only if another route has already loaded `emailReminderManager.ts` into the same process. `packages/lib/Sendgrid.ts:57` can also overwrite the key on that shared client with a different one.\n\n**Limit of the evidence:** `node_modules` is not in the snapshot. That `@sendgrid/mail` builds its own `new Client()` comes from my knowledge of the library, not from a file I read. The separate `sgMail` and `client` `setApiKey` calls at `emailReminderManager.ts:25-26` are consistent with it.\n\n**Fix:** call `client.setApiKey(sendgridAPIKey)` next to line 19. Handling errors per reminder would also stop one failure from blocking the rest.\n\nThe `/v3/mail/batch` call at line 188 already had the same missing key before this change. The change makes cancellation depend on it too.\n\nHow it breaks:\n1. A booking has an EMAIL reminder already scheduled in SendGrid: referenceId = batch X, scheduledDate = T. The booking is cancelled and the handler calls deleteScheduledEmailReminder(reminder.id, 'X') without immediateDelete (packages/features/bookings/lib/handleCancelBooking.ts:488).\n2. Because immediateDelete is not set, the function makes no SendGrid call and only sets cancelled = true (packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:225-232).\n3. Within the hour before T, the 15-minute cron (.github/workflows/cron-scheduleEmailReminders.yml:8,19) reaches a serverless instance or fresh process that has loaded only this route. The route file is a bare re-export (apps/web/pages/api/cron/workflows/scheduleEmailReminders.ts:1), and nothing it imports leads to emailReminderManager.ts (packages/features/ee/workflows/api/scheduleEmailReminders.ts:2-14).\n4. The route calls only sgMail.setApiKey (packages/features/ee/workflows/api/scheduleEmailReminders.ts:19). @sendgrid/mail holds its own Client instance, so the default export of @sendgrid/client imported at line 3 has no key. The only reminder code that keys it is emailReminderManager.ts:26, which is not loaded here.\n5. The row is selected (cancelled = true, scheduledDate <= now + 1h), and POST /v3/user/scheduled_sends for batch X goes out without authorization and is rejected (packages/features/ee/workflows/api/scheduleEmailReminders.ts:44-64).\n6. The catch only logs the error. The loop stops, so no other cancelled reminder is attempted and none is deleted (packages/features/ee/workflows/api/scheduleEmailReminders.ts:56-77). Later cold runs fail the same way.\n7. At T SendGrid sends batch X, a reminder for a cancelled booking. A later run then deletes the row because scheduledDate <= now (packages/features/ee/workflows/api/scheduleEmailReminders.ts:34-41), which removes the record of the failed cancellation.\n\nQuestion asked: When /api/cron/workflows/scheduleEmailReminders runs in a process or serverless bundle that never loaded emailReminderManager.ts, does the default @sendgrid/client used at line 57 have the API key, so that the deferred cancellation succeeds?",
+      "sources": [
+        {
+          "call": "squad:specialist",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The diff made cancellation depend on this unkeyed client in the cron. The older batch-id call had the same gap, but cancellation did not go through it.",
+      "originEvidence": [
+        {
+          "snapshot": "head",
+          "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+          "line": 57
+        }
+      ],
+      "verification": {
+        "candidateId": "c4",
+        "status": "supported",
+        "reason": "The cron route keys only sgMail, and neither it nor its template imports load a module that calls client.setApiKey. The deferred cancel therefore works only if other code in the same process has already keyed the shared client. That @sendgrid/mail uses its own Client instance is library behaviour; node_modules is not in the snapshot.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 19
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 57
+          },
+          {
+            "snapshot": "head",
+            "path": "apps/web/pages/api/cron/workflows/scheduleEmailReminders.ts",
+            "line": 1
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 26
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/lib/Sendgrid.ts",
+            "line": 57
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "outside"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Cron cancels SendGrid batches for reminders marked cancelled",
+      "location": "packages/features/ee/workflows/api/scheduleEmailReminders.ts:56-74",
+      "status": "open",
+      "evidence": [
+        "packages/features/ee/workflows/api/scheduleEmailReminders.ts:53-77",
+        "packages/features/ee/workflows/api/scheduleEmailReminders.ts:19",
+        "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:26",
+        ".github/workflows/cron-scheduleEmailReminders.yml:8"
+      ],
+      "equivalent_path": "deleteScheduledEmailReminder with immediateDelete (packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:213-222)",
+      "before_after": "Cancellation moves from the user's request to a cron that runs every 15 minutes.",
+      "visible_effect": "A reminder email for a cancelled booking is sent if the cron call fails or comes too late.",
+      "failure_mode": "A rejection is logged, the loop aborts, and the handler carries on with scheduling.",
+      "open_question": "The cron module calls sgMail.setApiKey but not client.setApiKey. Is the default @sendgrid/client authenticated when this route runs in its own process?",
+      "candidates": [
+        "node_modules/@sendgrid/mail/src/classes/mail-service.js",
+        "node_modules/@sendgrid/client/index.js"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Rescheduling a booking cancels the previous booking's workflow reminders",
+      "location": "packages/features/bookings/lib/handleNewBooking.ts:963-975",
+      "status": "closed",
+      "evidence": [
+        "packages/features/bookings/lib/handleNewBooking.ts:745-775",
+        "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:213-235",
+        "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts:177-189"
+      ],
+      "equivalent_path": "Cancel booking (packages/features/bookings/lib/handleCancelBooking.ts:485-493)",
+      "before_after": "The old booking's reminders were not cancelled here. Email is now cancelled immediately and SMS is cancelled and its row deleted.",
+      "visible_effect": "Old-time reminders are no longer sent when the cancel call succeeds.",
+      "failure_mode": "Errors are caught and logged inside the helpers. A failed email cancel is not retried, and a successful one leaves the row behind.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change records email cancellations in a new `cancelled` column for a cron to carry out, and cancels immediately on reschedule and on workflow or step deletion. I found three problems, all of which can let a reminder be sent for a cancelled or rescheduled booking. One failed cancel in the cron stops all the later ones. Immediate cancellation leaves rows that the cron may cancel a second time. Deferred cancellation can be too late for reminders that are due soon. I did not run any code, and the SendGrid behaviour these rely on is not verified from the repository.",
+  "riskMap": {
+    "level": "high",
+    "floor": false,
+    "facts": [
+      {
+        "kind": "data-migration",
+        "path": "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql",
+        "line": 2,
+        "why": "Adds a nullable `cancelled` column to the existing WorkflowReminder table."
+      },
+      {
+        "kind": "irreversible",
+        "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+        "line": 57,
+        "why": "The cron cancels scheduled SendGrid batches for every reminder marked cancelled and due within the hour."
+      }
+    ],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+        "line": 225,
+        "why": "Deferring SendGrid cancellation to the cron allows retries but depends on the cron running well before the send time, and the code does not say why the deferral is preferred to an immediate cancel."
+      }
+    ],
+    "pathReasons": [
+      {
+        "path": "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql",
+        "why": "stored data"
+      }
+    ],
+    "readFirst": [
+      "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql",
+      "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "packages/trpc/server/routers/viewer/workflows.tsx",
+      "packages/features/ee/workflows/components/WorkflowStepContainer.tsx",
+      "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 10,
+      "lines": 444,
+      "maxRisk": 6,
+      "status": "reviewed",
+      "turns": 20,
+      "costUsd": 0.382016
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "d1440bb5d2f2190ad7ae1d26c165f970055b5370"
+  },
+  "execution": {
+    "costUsdEstimate": 1.0779796,
+    "usage": {
+      "input": 50,
+      "output": 44719,
+      "cacheRead": 791546,
+      "cacheWrite": 220614
+    },
+    "calls": 5,
+    "callsWithOutput": 1,
+    "turns": 65,
+    "durationMs": 281473,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-6",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.1899069,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+        "line": 57,
+        "title": "One failed SendGrid cancel stops every later cancellation",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The diff added this cancellation loop; the base cron has none.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 53
+          }
+        ],
+        "reason": "One try (lines 53-77) wraps the whole loop, so a rejected cancel skips every later reminder. It also skips Promise.all, so the lazy Prisma deletes for reminders already cancelled never run.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 53
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 74
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 75
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+        "line": 222,
+        "title": "Immediate cancel leaves the row, so the cron can cancel the same batch again",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The diff added the immediateDelete branch and the cron retry of cancelled rows.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 213
+          }
+        ],
+        "reason": "The immediateDelete path returns without deleting or updating the row, and a failure is only logged. A row already marked cancelled by request-reschedule, or one later selected by a step edit, is sent to SendGrid for cancellation again by the cron. Whether SendGrid rejects the repeat cannot be checked from this code.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 222
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/bookings/lib/handleNewBooking.ts",
+            "line": 750
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/bookings/lib/handleNewBooking.ts",
+            "line": 968
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/trpc/server/routers/viewer/bookings.tsx",
+            "line": 490
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/trpc/server/routers/viewer/workflows.tsx",
+            "line": 576
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 46
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+        "line": 225,
+        "title": "Deferred cancellation can miss reminders that are due soon",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The base cancelled in SendGrid at once; the diff defers this to the cron.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 225
+          },
+          {
+            "snapshot": "base",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 199
+          }
+        ],
+        "reason": "Without immediateDelete the function only sets cancelled=true, and SendGrid is called by a cron that runs every 15 minutes. A booking cancelled shortly before the send time can be cancelled too late or not at all, whereas the base called SendGrid immediately. SendGrid's 10-minute limit is external documentation that the repository cannot confirm.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 225
+          },
+          {
+            "snapshot": "head",
+            "path": ".github/workflows/cron-scheduleEmailReminders.yml",
+            "line": 8
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 34
+          },
+          {
+            "snapshot": "base",
+            "path": "packages/features/bookings/lib/handleCancelBooking.ts",
+            "line": 492
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c4",
+        "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+        "line": 19,
+        "title": "Cron never sets the API key on @sendgrid/client, so deferred email cancellations fail in a cold process and the emails are still sent",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The diff made cancellation depend on this unkeyed client in the cron. The older batch-id call had the same gap, but cancellation did not go through it.",
+        "originEvidence": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 57
+          }
+        ],
+        "reason": "The cron route keys only sgMail, and neither it nor its template imports load a module that calls client.setApiKey. The deferred cancel therefore works only if other code in the same process has already keyed the shared client. That @sendgrid/mail uses its own Client instance is library behaviour; node_modules is not in the snapshot.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 19
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+            "line": 57
+          },
+          {
+            "snapshot": "head",
+            "path": "apps/web/pages/api/cron/workflows/scheduleEmailReminders.ts",
+            "line": 1
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts",
+            "line": 26
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/lib/Sendgrid.ts",
+            "line": 57
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 22,
+    "coveredHunks": 22,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "The migration could fail or rewrite data on existing rows",
+            "disposition": "safe",
+            "evidence": [
+              "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql:2"
+            ],
+            "why": "The column is added without NOT NULL or a default, so existing rows stay valid.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "The schema could disagree with the migration",
+            "disposition": "safe",
+            "evidence": [
+              "packages/prisma/schema.prisma:644",
+              "packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql:2"
+            ],
+            "why": "`Boolean?` matches the nullable BOOLEAN column.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "Removed Prisma imports",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "These are the imports for the removed deleteMany batch.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "Deferred email cancellation can be too late for reminders due soon",
+            "disposition": "finding",
+            "evidence": [
+              "packages/features/bookings/lib/handleCancelBooking.ts:488",
+              ".github/workflows/cron-scheduleEmailReminders.yml:8"
+            ],
+            "why": "Cancel now only marks the row, and the cron acts later.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Unawaited helpers could reject or be dropped before the response",
+            "disposition": "safe",
+            "evidence": [
+              "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:233-235",
+              "packages/features/bookings/lib/handleCancelBooking.ts:497-499"
+            ],
+            "why": "The helpers catch their own errors, and the handler still awaits other work and email sending before returning.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "Immediate cancel leaves the row, so the same batch can be cancelled again",
+            "disposition": "finding",
+            "evidence": [
+              "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:213-223"
+            ],
+            "why": "It returns without deleting or updating the row.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Deferred cancel depends on the cron running in time",
+            "disposition": "finding",
+            "evidence": [
+              "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:225-232"
+            ],
+            "why": "SendGrid is not called here.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "A row with a null referenceId could reach the cron as cancelled",
+            "disposition": "safe",
+            "evidence": [
+              "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:203-210"
+            ],
+            "why": "Such rows are deleted and the function returns before `cancelled` can be set.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "Import changes",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "This only changes how Prisma types are imported.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "Removed commented-out import",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Comment only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "Reminders without a referenceId could be left behind after workflow deletion",
+            "disposition": "safe",
+            "evidence": [
+              "packages/prisma/schema.prisma:643"
+            ],
+            "why": "Deleting the workflow's steps cascades to their reminder rows.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The cascade could remove rows before the cron cancels them",
+            "disposition": "safe",
+            "evidence": [
+              "packages/trpc/server/routers/viewer/workflows.tsx:214"
+            ],
+            "why": "This path passes immediateDelete=true, so SendGrid is called directly.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "Deactivated event type reminders are only marked and can be cancelled too late",
+            "disposition": "finding",
+            "evidence": [
+              "packages/trpc/server/routers/viewer/workflows.tsx:378"
+            ],
+            "why": "This is the non-immediate path covered by the timing finding.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Dropping the userId-scoped delete could touch another user's rows",
+            "disposition": "safe",
+            "evidence": [
+              "packages/trpc/server/routers/viewer/workflows.tsx:351-361"
+            ],
+            "why": "The rows passed to the helpers were already selected by the current user's booking.userId.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "Step deletion could cascade away rows before SendGrid is cancelled",
+            "disposition": "safe",
+            "evidence": [
+              "packages/trpc/server/routers/viewer/workflows.tsx:521"
+            ],
+            "why": "It cancels immediately with the referenceId already held in memory.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "A step edit marks already-cancelled rows from rescheduled bookings, so the cron cancels them twice",
+            "disposition": "finding",
+            "evidence": [
+              "packages/trpc/server/routers/viewer/workflows.tsx:507-576"
+            ],
+            "why": "The query does not filter by booking status, and immediate cancel leaves rows behind.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Old reminders from an edited step are cancelled only by the cron",
+            "disposition": "finding",
+            "evidence": [
+              "packages/trpc/server/routers/viewer/workflows.tsx:576"
+            ],
+            "why": "Covered by the timing finding.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H12",
+        "claims": [
+          {
+            "claim": "Indentation-only change inside commented-out code",
+            "disposition": "trivial",
+            "evidence": [
+              "packages/trpc/server/routers/viewer/workflows.tsx:901-968"
+            ],
+            "why": "The lines sit inside a block comment and no tokens change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H13",
+        "claims": [
+          {
+            "claim": "A failed Twilio cancel could still delete the row",
+            "disposition": "safe",
+            "evidence": [
+              "packages/features/ee/workflows/lib/reminders/smsReminderManager.ts:179-188"
+            ],
+            "why": "The delete follows the awaited cancel in the same try, so a throw skips it.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H14",
+        "claims": [
+          {
+            "claim": "Import changes",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "This reformats the import and adds WorkflowMethods.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H15",
+        "claims": [
+          {
+            "claim": "New imports of the delete helpers",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Imports only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H16",
+        "claims": [
+          {
+            "claim": "workflowReminders could be missing on the original booking",
+            "disposition": "safe",
+            "evidence": [
+              "packages/features/bookings/lib/handleNewBooking.ts:772"
+            ],
+            "why": "The relation is now included in the query that feeds the loop.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H17",
+        "claims": [
+          {
+            "claim": "Reschedule cancels email immediately but leaves the row",
+            "disposition": "finding",
+            "evidence": [
+              "packages/features/bookings/lib/handleNewBooking.ts:968",
+              "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:222"
+            ],
+            "why": "The row can be cancelled again by the cron.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H18",
+        "claims": [
+          {
+            "claim": "Removed PrismaPromise import",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "It was used only by the removed batch.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H19",
+        "claims": [
+          {
+            "claim": "Request-reschedule only marks email reminders, which can be too late and can be cancelled again after the attendee reschedules",
+            "disposition": "finding",
+            "evidence": [
+              "packages/trpc/server/routers/viewer/bookings.tsx:488-494"
+            ],
+            "why": "Covered by the timing and leftover-row findings.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H20",
+        "claims": [
+          {
+            "claim": "New Prisma type imports",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Used only to type the delete array.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H21",
+        "claims": [
+          {
+            "claim": "One failing cancel aborts the loop and skips all the lazy deletes",
+            "disposition": "finding",
+            "evidence": [
+              "packages/features/ee/workflows/api/scheduleEmailReminders.ts:53-77"
+            ],
+            "why": "One try wraps the loop and Promise.all.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The default SendGrid client used for cancellation may have no API key in this route",
+            "disposition": "unproven",
+            "evidence": [
+              "packages/features/ee/workflows/api/scheduleEmailReminders.ts:19",
+              "packages/features/ee/workflows/lib/reminders/emailReminderManager.ts:26"
+            ],
+            "why": "If the cron route runs without emailReminderManager loaded, client.request is unauthenticated, so no deferred cancellation succeeds and reminders for cancelled bookings are sent. The existing /v3/mail/batch call at line 188 uses the same client.",
+            "if_true_severity": "fix",
+            "missing_evidence": "Whether @sendgrid/mail's setApiKey also configures the default @sendgrid/client instance; the dependency source was not found in the checkout."
+          }
+        ]
+      },
+      {
+        "hunk": "H22",
+        "claims": [
+          {
+            "claim": "Narrowing the wrapper condition could hide sender ID controls",
+            "disposition": "safe",
+            "evidence": [
+              "packages/features/ee/workflows/components/WorkflowStepContainer.tsx:390",
+              "packages/features/ee/workflows/components/WorkflowStepContainer.tsx:464"
+            ],
+            "why": "The sender ID UI is rendered separately, outside the phone number block.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "exhaustive",
+    "reason": "6 danger signals",
+    "signals": [
+      "[guard asymmetry] sibling callers of a destructive change: handler (packages/features/bookings/lib/handleCancelBooking.ts:31) settles through cancelScheduledJobs, deleteScheduledEmailReminder, deleteScheduledSMSReminder, which 11 other call sites also make, e.g. packages/features/bookings/lib/handleNewBooking.ts:1174",
+      "sibling callers of a destructive change: handler (packages/features/bookings/lib/handleNewBooking.ts:317) settles through deleteScheduledEmailReminder, deleteScheduledSMSReminder, which 8 other call sites also make, e.g. packages/features/bookings/lib/handleCancelBooking.ts:488",
+      "state written elsewhere: handler (packages/features/bookings/lib/handleNewBooking.ts:317) tests method, which is set at apps/web/lib/core/http/error/http-error.ts:17, apps/web/lib/core/http/error/http-error.ts:29",
+      "state written elsewhere: handler (packages/features/bookings/lib/handleCancelBooking.ts:31) tests method, which is set at apps/web/lib/core/http/error/http-error.ts:17, apps/web/lib/core/http/error/http-error.ts:29",
+      "migration boundary: packages/prisma/migrations/20230217230604_add_cancelled_to_workflow_reminder/migration.sql is on a migration path",
+      "large change with open questions: 444 production lines, 1 open contract, 1 unproven claim",
+      "unproven fix claim (H21, packages/features/ee/workflows/api/scheduleEmailReminders.ts:40): The default SendGrid client used for cancellation may have no API key in this route",
+      "open contract: Cron cancels SendGrid batches for reminders marked cancelled (packages/features/ee/workflows/api/scheduleEmailReminders.ts:56-74)",
+      "outside callers of a destructive change: deleteScheduledEmailReminder is called from packages/features/bookings/lib/handleCancelBooking.ts:488, packages/features/bookings/lib/handleNewBooking.ts:968, packages/trpc/server/routers/viewer/bookings.tsx:490",
+      "outside callers of a destructive change: deleteScheduledSMSReminder is called from packages/features/bookings/lib/handleCancelBooking.ts:490, packages/features/bookings/lib/handleNewBooking.ts:970, packages/trpc/server/routers/viewer/bookings.tsx:492",
+      "async gap before destructive call in packages/features/ee/workflows/api/scheduleEmailReminders.ts",
+      "async gap before destructive call in packages/features/ee/workflows/lib/reminders/smsReminderManager.ts"
+    ],
+    "maxSpecialists": 3,
+    "escalated": true,
+    "specialists": 2,
+    "breaks": 1,
+    "safe": 1,
+    "cannotTell": 0,
+    "playbooks": [
+      "settle",
+      "outside"
+    ],
+    "costUsd": 0.5060567,
+    "status": "1 breaks, 1 safe, 0 cannot tell"
+  }
+}

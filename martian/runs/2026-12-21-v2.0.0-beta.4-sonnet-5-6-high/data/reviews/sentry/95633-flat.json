@@ -1,0 +1,1688 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-95633-flat` of sentry-95633-flat against fd358e8a388939959369f08f616e29552cdaf96e (merge-base fd358e8)",
+    "repository": {
+      "name": "sentry-95633-flat"
+    },
+    "base": {
+      "sha": "fd358e8a388939959369f08f616e29552cdaf96e",
+      "ref": "fd358e8a388939959369f08f616e29552cdaf96e"
+    },
+    "head": {
+      "sha": "547dd69e691a8dd78c48c043523e284d56c58ca7",
+      "ref": "pr-95633-flat"
+    },
+    "title": "pr-95633-flat",
+    "description": "feat(uptime): Add ability to use queues to manage parallelism",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "src/sentry/consumers/__init__.py",
+      "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+      "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+      "tests/sentry/remote_subscriptions/__init__.py",
+      "tests/sentry/remote_subscriptions/consumers/__init__.py",
+      "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+      "tests/sentry/uptime/consumers/test_results_consumer.py"
+    ],
+    "reviewed": [
+      "src/sentry/consumers/__init__.py",
+      "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+      "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+      "tests/sentry/remote_subscriptions/__init__.py",
+      "tests/sentry/remote_subscriptions/consumers/__init__.py",
+      "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+      "tests/sentry/uptime/consumers/test_results_consumer.py"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+      "line": 338,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "After a rebalance, the reused dead queue pool drops and commits every result",
+      "body": "The factory builds one `FixedQueuePool` in `__init__` (result_consumer.py:133) and passes it to every strategy that `create_with_partitions` returns (result_consumer.py:255). `close()` (line 338) and `terminate()` (line 342) shut that shared pool down.\n\nSequence:\n1. A rebalance revokes partitions, and Arroyo closes the strategy. The queues are shut down and the workers exit.\n2. On the next assignment, the same factory creates a new strategy with the same dead pool.\n3. In `submit`, `add_offset` runs, then `work_queue.put` (line 212) raises `queue.ShutDown`.\n4. The `except Exception` at line 317 catches it and marks the offset complete.\n5. The new commit thread commits it.\n\nFrom then on, every uptime result is consumed and committed without being processed. Only log lines show it.\n\nFix: let each strategy own its pool. Build a new `FixedQueuePool`, with a new `OffsetTracker`, inside `create_thread_queue_parallel_worker`, and keep `factory.shutdown()` as a final cleanup. A fresh tracker matters: reusing the old one would keep offsets and `last_committed` values for partitions this consumer no longer owns.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "The factory builds one pool in __init__ and hands it to every strategy, and close() shuts it down. A later strategy's put() raises ShutDown (Python 3.13), and the except path marks the offset complete, so it is committed unprocessed. That Arroyo reuses the factory after a rebalance is library behaviour not present in the checkout.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 133
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 255
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 338
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 212
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 317
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+      "line": 320,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A failed submit is marked complete, so the unprocessed message is committed",
+      "body": "The `except` block in `submit` covers decoding, `grouping_fn` and `queue_pool.submit`. On any failure it calls `add_offset` and then `complete_offset` (lines 320-325), so the commit loop commits a message that never reached a worker.\n\nFor example, `work_queue.put` on a shut-down queue raises `queue.ShutDown`, and the result is lost with only a log line. An exception from `grouping_fn` does the same.\n\nSkipping an undecodable message is already handled by the `result is None` branch. Do not mark the offset complete when enqueueing fails: let the error propagate so the offset stays uncommitted and is redelivered.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "The broad except covers grouping_fn and queue_pool.submit, then adds and completes the offset. A message that never reached a worker is therefore committed with only a log line.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 306
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 315
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 323
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+      "line": 185,
+      "severity": "fix",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Queues are unbounded, so there is no backpressure",
+      "body": "`queue.Queue()` has no `maxsize`, and `submit` never blocks or rejects a message. The class docstring (line 253) promises \"Natural backpressure when queues fill up\", but the queues never fill.\n\nWith a Kafka backlog, for instance after downtime or while handlers are slow, the main thread reads messages as fast as Kafka delivers them. Every payload is held in memory, and `OffsetTracker.all_offsets` grows with them. This can end in an OOM kill, after which the backlog is read again.\n\nFix: bound the number of in-flight items, and raise Arroyo's `MessageRejected` from `submit` when the limit is reached. Raise it outside the broad `except` at line 317, which would otherwise swallow it and mark the offset complete.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "The queues are created without maxsize, and submit never blocks or raises to reject a message. Nothing bounds in-flight work, despite the docstring promising backpressure.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 185
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 212
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 253
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+      "line": 234,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Shutdown neither drains the queues nor commits finished work",
+      "body": "`close()` stops the commit thread first (lines 336-337). That thread makes one last commit as soon as the event is set, while items are still queued or running.\n\n`shutdown()` then sets `worker.shutdown = True` (line 234) before `q.shutdown(immediate=False)`. Each worker therefore leaves its loop after the current item and abandons the backlog, which defeats `immediate=False`.\n\nAs a result, items that finish after that last commit are never committed, and queued items are discarded in memory. All of them are redelivered after every rebalance or deploy, so finished results run twice.\n\n`join(timeout)` also ignores `timeout`. It waits up to 5s for the commit thread and then 5s per worker in turn, about 105s with 20 hung workers.\n\nFix: stop intake, let the workers drain until `queue.ShutDown` within a single overall deadline, then do a final commit.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c4",
+        "status": "supported",
+        "reason": "The commit thread is stopped before the pool shuts down, and workers exit on the shutdown flag, leaving queued items behind. Work finishing after the last commit pass is never committed, and join ignores its timeout.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 129
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 234
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 337
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 345
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+      "line": 365,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "The gap test passes only because of timing; gaps do not block commits",
+      "body": "Offsets 100, 102 and 103 are submitted. The first tick commits 100, and `mark_committed` leaves `{102, 103}`. On the next tick, `start = max(101, 102)` (queue_consumer.py:86), so 103 is committed although 101 never arrived.\n\nThe assertion of 100 holds only because it runs before that second tick. If the tick happens before offset 101 is submitted, 101 is below `last_committed` and the second `commit_event.wait` times out.\n\nSkipping a gap is reasonable for Kafka offsets that do not exist. Decide which behaviour is intended, then make the test and the `OffsetTracker` docstring match it.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c5",
+        "status": "supported",
+        "reason": "After committing 100, the next pass starts at max(101, 102) and commits 103 past the missing 101. The test passes only if 101 is submitted before that second tick.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 86
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 105
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+            "line": 365
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+      "line": 200,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "`total_items > 0` races the worker threads",
+      "body": "The workers start consuming as soon as each item is put, and the processor is trivial. They can drain all 10 items before `get_stats()` runs, which fails this assertion intermittently. Block the processor on an event until the stats have been read.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c6",
+        "status": "supported",
+        "reason": "Workers are already running and consume items as they are put, with a trivial processor. Nothing holds them back, so total_items can be 0 when the test reads it.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+            "line": 200
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 195
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+      "line": 106,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Queue distribution assertion depends on the randomized string hash",
+      "body": "`get_queue_for_group` uses `hash(group_key)`, which is seeded per process for strings unless `PYTHONHASHSEED` is fixed. With 20 keys and 3 queues, some runs (about 1 in 1,100) leave a queue unused and fail `== 3`. Use a stable hash in the pool, or assert something that does not depend on the seed.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c7",
+        "status": "supported",
+        "reason": "Queue choice uses the built-in string hash, which is seeded per process, and no PYTHONHASHSEED setting was found in the repository. With 20 keys over 3 queues, one queue is left empty about once in 1,100 runs.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 202
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+            "line": 106
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+      "line": 1922,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Error-handling test passes only because it asserts before the first commit tick",
+      "body": "This assertion says nothing is committed after a processing error, but the code does commit.\n\n- Offsets 100 and 101 are submitted and the first call raises. The worker still calls `complete_offset` in `finally` (`queue_consumer.py:144-149`), so both offsets complete.\n- On its next tick, `_commit_loop` commits them, and `commit_offsets` passes 102 to `track_commits`.\n- The first tick is 1.0s after the strategy is created (`queue_consumer.py:276`). The test stops waiting after roughly 0.1s plus the 0.2s sleep, so `committed_offsets` is normally still empty.\n\nOn a slow runner that takes over 1s, this assertion fails. It also contradicts the docstring, which says errors don't block offset commits. Wait for a commit and assert `committed_offsets[test_partition] == 102`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c8",
+        "status": "supported",
+        "reason": "The failed item is still completed in finally, so both offsets become committable. The test asserts no commit only because it usually finishes before the first 1s commit tick, which contradicts its docstring.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 149
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 276
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1922
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+      "line": 1982,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Offset-gap test stops before the consumer commits past the gap",
+      "body": "The test claims gaps prevent committing past 101, but the next commit tick commits 104.\n\n- With offsets 100, 102 and 103, the first tick commits 100 (reported as 101). `mark_committed` leaves `{102, 103}` (`queue_consumer.py:103-105`).\n- On the next tick, `start = max(last_committed + 1, min_offset)` is `max(101, 102) = 102` (`queue_consumer.py:86`). The gap at 101 is skipped, 103 becomes committable, and 104 is committed.\n\nThe test breaks out about 0.2s after the first commit, so it never sees the second tick 1s later. Decide which behaviour is intended. If gaps must block, `get_committable_offsets` needs fixing. If skipping gaps is fine (compacted or transactional topics), the test should expect 104. Either way, wait through at least two ticks.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c9",
+        "status": "supported",
+        "reason": "The test stops about 0.2s after the first commit. The next tick skips the gap at 101 and commits 104, which the test never sees.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 86
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1966
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1982
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+      "line": 1820,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Concurrency test does not check that anything runs concurrently",
+      "body": "The only assertion is `call_count == 2`, which also holds with a single worker processing serially. With `max_workers=2`, the two random subscription ids can also hash to the same queue (`queue_consumer.py:202`).\n\nTo test concurrency, pick ids that map to different queues. Then make both mocked calls wait on a `threading.Barrier(2, timeout=...)` and assert that both get past it.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c10",
+        "status": "supported",
+        "reason": "The only assertion is call_count == 2, which serial processing also satisfies, and random ids can hash to the same queue. The concurrency the test names is never exercised.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1820
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 202
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+      "line": 1747,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "Order test would likely pass even without per-subscription queueing",
+      "body": "`track_calls` returns immediately. If the five results were spread across the three workers, they would still very likely finish in submission order. Add a delay to the first call, for example a longer sleep for earlier items, so that wrong routing actually reorders `processed_guids`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c11",
+        "status": "supported",
+        "reason": "The mocked processor returns immediately, so misrouting across workers would very likely still finish in submission order. The ordering guarantee is not really exercised.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1747
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1775
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+      "line": 2005,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Graceful-shutdown test passes even if every queued result is dropped",
+      "body": "`factory.shutdown()` sets `queue_pool = None` unconditionally (`result_consumer.py:183-185`), so this assertion does not check that the five submitted results were processed or drained.\n\nThey may well not be. `FixedQueuePool.shutdown` sets `worker.shutdown = True` first (`queue_consumer.py:233-234`), and the worker loop exits on that flag with items still queued (`queue_consumer.py:129`).\n\nThe processor is also not mocked here, so real result handling runs on background threads. Mock it, and assert on the calls made or on the intended handling of unprocessed offsets.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c12",
+        "status": "supported",
+        "reason": "shutdown() always sets queue_pool to None, so the assertion passes even if queued results are dropped. The processor is also left unmocked.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 185
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 129
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 2005
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+      "line": 1731,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "New tests leave commit threads running",
+      "body": "Each strategy starts a commit thread that stops only when `close()` or `terminate()` sets `shutdown_event` (`queue_consumer.py:270-274`, `335-342`). These tests call only `factory.shutdown()`, which shuts the queue pool and never touches the strategy (`result_consumer.py:180-185`). The daemon threads keep looping, and can still call the commit callbacks, while later tests run.\n\nCall `consumer.close()` in each test, ideally in a `finally` or `addCleanup`, so that a failed assertion does not leak the workers either.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c13",
+        "status": "supported",
+        "reason": "factory.shutdown() only shuts the pool and never sets the strategy's shutdown_event. The new uptime tests never call consumer.close(), so their commit threads keep looping.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 274
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 184
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1731
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1778
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+      "line": 337,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "close() loses final commits, and a leftover revoked partition then blocks every later commit, including for assigned partitions",
+      "body": "The commit path breaks on close and rebalance. The fix needs to:\n- drain the workers before the last commit;\n- force that commit (commit(..., force=True), as in src/sentry/sentry_metrics/consumers/indexer/routing_producer.py:184), which needs the result_consumer.py:249-252 wrapper to pass force through;\n- reset the tracker, or use a new pool, for each strategy.\n\n**On a plain shutdown:** offsets from the last pass and from the drain are never committed, so they are redelivered. The uptime processor skips already-processed results (src/sentry/uptime/consumers/results_consumer.py:490), so the cost there is replay rather than duplicate actions.\n\n**Other parts of the question:**\n- **Traffic stopping mid-run:** this part of the suspicion does not hold. The loop waits 1.0 s before every commit (queue_consumer.py:276), so successive calls are at least 1 s apart and ONCE_PER_SECOND lets each through.\n- **Thread safety:** I found no concrete race. This strategy's main-thread methods never call commit, and during close() the main thread is blocked joining the commit thread (5 s timeout).\n\n**Not verifiable here:** Arroyo is not in the checkout. Its behaviour (throttling, discarding staged offsets on revoke, rejecting unassigned partitions) comes from my knowledge of the pinned sentry-arroyo 2.28.0, not from lines I read.\n\n**Related, outside this question:** close() also shuts down the factory-owned pool (queue_consumer.py:338), which the next strategy reuses. put() would then raise, and the except path (queue_consumer.py:317-325) would mark messages complete without processing them. If nobody has reported this, it is more serious than the commit problem.\n\nHow it breaks:\n1. In thread-queue-parallel mode the consumer owns p0 and p1. The last real commit was at t=10.0, and p1 offsets 101-105 are queued or in flight (src/sentry/remote_subscriptions/consumers/queue_consumer.py:211-212).\n2. A rebalance at t=10.4 makes Arroyo call close(), which sets shutdown_event (queue_consumer.py:336). The wait returns at once (queue_consumer.py:276) and the loop runs one last pass. commit() comes less than 1 s after the previous commit and has no force=True (queue_consumer.py:287), so ONCE_PER_SECOND (src/sentry/consumers/__init__.py:625) only stages it. mark_committed still forgets those offsets (queue_consumer.py:289). Arroyo then discards staged offsets for revoked partitions.\n3. The commit thread is joined first (queue_consumer.py:337) and only then are the queues drained (queue_consumer.py:338). Workers complete p1 101-105 (queue_consumer.py:149). No thread is left to commit them, and they stay in OffsetTracker.all_offsets.\n4. The factory gives the same pool and tracker to the next strategy (src/sentry/remote_subscriptions/consumers/result_consumer.py:254-259). p1 has moved to another consumer and only p0 is assigned here.\n5. The new commit thread walks every partition the tracker has ever held (queue_consumer.py:74) and builds a dict with p0 and p1:105, sent as 106 (result_consumer.py:251-252). Arroyo's KafkaConsumer.stage_offsets raises ConsumerError for unassigned p1 before staging anything, so p0 is rejected too.\n6. The error is only logged (queue_consumer.py:290-291) and mark_committed is skipped (queue_consumer.py:288-289), so p1 stays in the tracker. Every later tick fails the same way, and p0's committed offset stops advancing until the process restarts.\n\nQuestion asked: Does committing through Arroyo's `commit` callback from `_commit_loop`, never with `force=True`, break or stay safe? Answer for thread safety against the main consumer thread, for offsets throttled by the commit policy when traffic stops or on close/join, and for a commit dict that still holds a revoked partition.",
+      "sources": [
+        {
+          "call": "squad:specialist",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c14",
+        "status": "supported",
+        "reason": "The commit thread stops before in-flight work finishes, commits are never forced, and the shared tracker carries revoked partitions into the next strategy's commit dict. Only in-flight items complete during close (queued ones are abandoned), and the claim that Arroyo then rejects the whole commit rests on library behaviour not in the checkout.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 74
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 287
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 337
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 252
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/consumers/__init__.py",
+            "line": 625
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/sentry_metrics/consumers/indexer/routing_producer.py",
+            "line": 184
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Run uptime results with `--mode thread-queue-parallel` through a rebalance (close, then create_with_partitions again)",
+      "location": "src/sentry/remote_subscriptions/consumers/result_consumer.py:254",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/remote_subscriptions/consumers/result_consumer.py:133-137",
+        "src/sentry/remote_subscriptions/consumers/result_consumer.py:180-185",
+        "src/sentry/remote_subscriptions/consumers/queue_consumer.py:317-325",
+        "src/sentry/remote_subscriptions/consumers/queue_consumer.py:335-342"
+      ],
+      "equivalent_path": "The batched-parallel and parallel modes keep a factory-owned executor or pool that only factory.shutdown() closes.",
+      "before_after": "The existing modes reuse a live executor across strategies. The new strategy shuts down the factory-owned queue pool on close, and the next strategy gets the dead pool.",
+      "visible_effect": "Uptime results stop being processed while offsets keep advancing.",
+      "failure_mode": "put raises queue.ShutDown, which is caught and marked complete, so the message is committed.",
+      "evidence_checked": true
+    },
+    {
+      "action": "What bounds the whole wait in close/join, wait_until_empty and the commit loop",
+      "location": "src/sentry/remote_subscriptions/consumers/queue_consumer.py:335",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/remote_subscriptions/consumers/queue_consumer.py:222-243",
+        "src/sentry/remote_subscriptions/consumers/queue_consumer.py:273-291",
+        "src/sentry/remote_subscriptions/consumers/queue_consumer.py:335-345"
+      ],
+      "equivalent_path": "Arroyo strategy join(timeout)",
+      "before_after": "join ignores its timeout. close waits up to 5s for the commit thread and then 5s for each worker in turn. wait_until_empty is bounded by its own timeout and counts only queued items. The commit loop runs until the shutdown event is set.",
+      "visible_effect": "A rebalance or shutdown can stall for about 105s with 20 hung workers.",
+      "failure_mode": "There is no overall deadline across the sequential joins.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Commit offsets from a background thread through Arroyo's commit callback",
+      "location": "src/sentry/remote_subscriptions/consumers/queue_consumer.py:287",
+      "status": "open",
+      "evidence": [
+        "src/sentry/remote_subscriptions/consumers/queue_consumer.py:273-291",
+        "src/sentry/remote_subscriptions/consumers/result_consumer.py:249-252",
+        "src/sentry/remote_subscriptions/consumers/result_consumer.py:214-218"
+      ],
+      "equivalent_path": "Serial mode commits through CommitOffsets on the consumer's main thread.",
+      "before_after": "Commits move from the strategy pipeline to a separate thread.",
+      "failure_mode": "A commit exception is logged and retried on the next tick. Thread safety of the callback and its commit-policy throttling were not verified.",
+      "open_question": "Is Arroyo 2.28's commit callback safe to call off the main thread, and does a commit throttled by the commit policy get flushed when traffic stops?",
+      "candidates": [
+        "arroyo/processing/processor.py",
+        "arroyo/backends/kafka/consumer.py"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "**Batch 1 of 2.** The new thread-queue-parallel mode is not safe to merge as it is. The factory shares one queue pool across strategies, but closing a strategy shuts that pool down. After the first rebalance, every uptime result is committed without being processed.\n\nAlso worth fixing:\n- A failed submit is committed as if it had succeeded.\n- The queues are unbounded, so there is no backpressure.\n- Shutdown neither drains the queues nor commits finished work.\n\nThree tests depend on timing or on the hash seed. The Arroyo library source was not available, so its rebalance and commit behaviour comes from its known contract, not from reading it. Nothing was run.\n\n**Batch 2 of 2.** This part adds thread-queue-parallel tests to the uptime results consumer tests, including one Kafka integration test.\n\nTwo tests assert commit behaviour the consumer does not have, and pass only because they stop before a later 1-second commit tick:\n- The error-handling test expects no commit, but offset 102 would be committed.\n- The offset-gap test expects commits never to pass 101, but 104 would be committed on the next tick.\n\nThe concurrency, ordering and shutdown tests are weaker than their names say, and the tests leave commit threads running. Nothing was run; these conclusions come from reading the code.",
+  "riskMap": {
+    "level": "medium",
+    "floor": false,
+    "facts": [
+      {
+        "kind": "concurrency",
+        "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+        "line": 287,
+        "why": "A background thread commits Kafka offsets based on what the worker threads have marked complete."
+      }
+    ],
+    "judgement": [],
+    "pathReasons": [],
+    "readFirst": [
+      "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+      "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+      "src/sentry/consumers/__init__.py",
+      "tests/sentry/uptime/consumers/test_results_consumer.py",
+      "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 2",
+      "files": 6,
+      "lines": 814,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 13,
+      "costUsd": 0.3142409
+    },
+    {
+      "label": "Batch 2 of 2",
+      "files": 1,
+      "lines": 468,
+      "maxRisk": 2,
+      "status": "reviewed",
+      "turns": 7,
+      "costUsd": 0.2400986
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "fd358e8a388939959369f08f616e29552cdaf96e"
+  },
+  "execution": {
+    "costUsdEstimate": 1.1034452,
+    "usage": {
+      "input": 42,
+      "output": 54081,
+      "cacheRead": 578937,
+      "cacheWrite": 201863
+    },
+    "calls": 5,
+    "callsWithOutput": 2,
+    "turns": 41,
+    "durationMs": 273598,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-6",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.24916449999999998,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+        "line": 338,
+        "title": "After a rebalance, the reused dead queue pool drops and commits every result",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The factory builds one pool in __init__ and hands it to every strategy, and close() shuts it down. A later strategy's put() raises ShutDown (Python 3.13), and the except path marks the offset complete, so it is committed unprocessed. That Arroyo reuses the factory after a rebalance is library behaviour not present in the checkout.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 133
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 255
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 338
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 212
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 317
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+        "line": 320,
+        "title": "A failed submit is marked complete, so the unprocessed message is committed",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The broad except covers grouping_fn and queue_pool.submit, then adds and completes the offset. A message that never reached a worker is therefore committed with only a log line.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 306
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 315
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 323
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+        "line": 185,
+        "title": "Queues are unbounded, so there is no backpressure",
+        "topic": "perf",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The queues are created without maxsize, and submit never blocks or raises to reject a message. Nothing bounds in-flight work, despite the docstring promising backpressure.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 185
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 212
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 253
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c4",
+        "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+        "line": 234,
+        "title": "Shutdown neither drains the queues nor commits finished work",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The commit thread is stopped before the pool shuts down, and workers exit on the shutdown flag, leaving queued items behind. Work finishing after the last commit pass is never committed, and join ignores its timeout.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 129
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 234
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 337
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 345
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c5",
+        "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+        "line": 365,
+        "title": "The gap test passes only because of timing; gaps do not block commits",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "After committing 100, the next pass starts at max(101, 102) and commits 103 past the missing 101. The test passes only if 101 is submitted before that second tick.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 86
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 105
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+            "line": 365
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c6",
+        "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+        "line": 200,
+        "title": "`total_items > 0` races the worker threads",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Workers are already running and consume items as they are put, with a trivial processor. Nothing holds them back, so total_items can be 0 when the test reads it.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+            "line": 200
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 195
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c7",
+        "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+        "line": 106,
+        "title": "Queue distribution assertion depends on the randomized string hash",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Queue choice uses the built-in string hash, which is seeded per process, and no PYTHONHASHSEED setting was found in the repository. With 20 keys over 3 queues, one queue is left empty about once in 1,100 runs.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 202
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py",
+            "line": 106
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c8",
+        "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+        "line": 1922,
+        "title": "Error-handling test passes only because it asserts before the first commit tick",
+        "topic": "tests",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The failed item is still completed in finally, so both offsets become committable. The test asserts no commit only because it usually finishes before the first 1s commit tick, which contradicts its docstring.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 149
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 276
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1922
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c9",
+        "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+        "line": 1982,
+        "title": "Offset-gap test stops before the consumer commits past the gap",
+        "topic": "tests",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The test stops about 0.2s after the first commit. The next tick skips the gap at 101 and commits 104, which the test never sees.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 86
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1966
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1982
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c10",
+        "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+        "line": 1820,
+        "title": "Concurrency test does not check that anything runs concurrently",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The only assertion is call_count == 2, which serial processing also satisfies, and random ids can hash to the same queue. The concurrency the test names is never exercised.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1820
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 202
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c11",
+        "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+        "line": 1747,
+        "title": "Order test would likely pass even without per-subscription queueing",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The mocked processor returns immediately, so misrouting across workers would very likely still finish in submission order. The ordering guarantee is not really exercised.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1747
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1775
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c12",
+        "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+        "line": 2005,
+        "title": "Graceful-shutdown test passes even if every queued result is dropped",
+        "topic": "tests",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "shutdown() always sets queue_pool to None, so the assertion passes even if queued results are dropped. The processor is also left unmocked.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 185
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 129
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 2005
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c13",
+        "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+        "line": 1731,
+        "title": "New tests leave commit threads running",
+        "topic": "cleanup",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "factory.shutdown() only shuts the pool and never sets the strategy's shutdown_event. The new uptime tests never call consumer.close(), so their commit threads keep looping.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 274
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 184
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1731
+          },
+          {
+            "snapshot": "head",
+            "path": "tests/sentry/uptime/consumers/test_results_consumer.py",
+            "line": 1778
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c14",
+        "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+        "line": 337,
+        "title": "close() loses final commits, and a leftover revoked partition then blocks every later commit, including for assigned partitions",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The commit thread stops before in-flight work finishes, commits are never forced, and the shared tracker carries revoked partitions into the next strategy's commit dict. Only in-flight items complete during close (queued ones are abandoned), and the claim that Arroyo then rejects the whole commit rests on library behaviour not in the checkout.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 74
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 287
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/queue_consumer.py",
+            "line": 337
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/remote_subscriptions/consumers/result_consumer.py",
+            "line": 252
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/consumers/__init__.py",
+            "line": 625
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/sentry_metrics/consumers/indexer/routing_producer.py",
+            "line": 184
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 17,
+    "coveredHunks": 17,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "The new CLI choice reaches a factory that does not handle it",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:131-137",
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:209-210"
+            ],
+            "why": "The factory handles \"thread-queue-parallel\" both at construction and in create_with_partitions.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "Help text change only",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Only the help string for --max-workers changed.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "Closing a strategy kills the factory-shared pool, and later messages are committed unprocessed",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:335-342"
+            ],
+            "why": "Reported at line 338.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "A submit failure marks the offset complete",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:317-325"
+            ],
+            "why": "Reported at line 320.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Unbounded queues give no backpressure",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:185"
+            ],
+            "why": "Reported at line 185.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Shutdown abandons queued work and does not commit finished work",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:231-243"
+            ],
+            "why": "Reported at line 234.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "An offset is committed while a lower submitted offset is still outstanding",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:89-93",
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:211-212"
+            ],
+            "why": "Each offset is recorded as outstanding before it is enqueued, and the scan stops at the first outstanding one.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Items of one subscription are processed out of order within a strategy",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:198-212",
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:184-196"
+            ],
+            "why": "A group key maps to one FIFO queue that has exactly one worker.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "queue.ShutDown does not exist on the supported Python version",
+            "disposition": "safe",
+            "evidence": [
+              "setup.cfg:24"
+            ],
+            "why": "The package requires Python 3.13 or later, which provides queue.ShutDown.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Committing from a background thread is unsafe or leaves throttled commits unflushed",
+            "disposition": "unproven",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:287-289"
+            ],
+            "why": "The commit thread calls Arroyo's callback while the main thread polls the consumer, and mark_committed assumes the offset was durably committed.",
+            "if_true_severity": "consider",
+            "missing_evidence": "The Arroyo StreamProcessor commit callback and KafkaConsumer implementation."
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "Import of the new module",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import only, and queue_consumer does not import result_consumer back.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "New class attributes and mode literal",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "These are declarations with safe defaults (False and None).",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "result_processor is used before it is assigned",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:118",
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:133-135"
+            ],
+            "why": "It is assigned at line 118, before the pool receives it at line 134.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "The pool is created once per factory although strategies are recreated and each close shuts it down",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:133-137"
+            ],
+            "why": "Covered by the blocker at queue_consumer.py:338.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "max_workers of None or 0 yields zero queues and a modulo by zero",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:136"
+            ],
+            "why": "`max_workers or 20` replaces both None and 0 with 20.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "Moving the result_processor assignment breaks other modes",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:118",
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:214-218"
+            ],
+            "why": "The attribute is still set unconditionally in __init__, before any worker factory reads it.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "factory.shutdown after a strategy close fails on the already shut-down pool",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:236-243"
+            ],
+            "why": "Each queue shutdown is wrapped in try/except, and joining a finished thread returns immediately.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "The new branch changes dispatch for existing modes",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:205-212"
+            ],
+            "why": "Batched and parallel return earlier, and serial still falls to the else branch.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "The committed offset is off by one",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:249-252"
+            ],
+            "why": "One is added to the last processed offset, giving the next offset to read.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Each new strategy receives the same shared pool and tracker",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:254-259"
+            ],
+            "why": "Covered by the blocker at queue_consumer.py:338.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H12",
+        "claims": [
+          {
+            "claim": "The gap test asserts blocking behaviour that the tracker does not provide",
+            "disposition": "finding",
+            "evidence": [
+              "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py:351-372"
+            ],
+            "why": "Reported at line 365.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The stats assertion races the workers",
+            "disposition": "finding",
+            "evidence": [
+              "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py:199-200"
+            ],
+            "why": "Reported at line 200.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The distribution assertion depends on the hash seed",
+            "disposition": "finding",
+            "evidence": [
+              "tests/sentry/remote_subscriptions/consumers/test_queue_consumer.py:100-106"
+            ],
+            "why": "Reported at line 106.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H13",
+        "claims": [
+          {
+            "claim": "Adds the time and Mapping imports.",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import-only change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H14",
+        "claims": [
+          {
+            "claim": "Adds arroyo, confluent_kafka and settings imports.",
+            "disposition": "trivial",
+            "evidence": [],
+            "why": "Import-only change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H15",
+        "claims": [
+          {
+            "claim": "The newly imported UptimeTestCase and requires_kafka might not exist.",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/testutils/cases.py:3191",
+              "src/sentry/testutils/skips.py:54"
+            ],
+            "why": "Both names are defined at the cited lines.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H16",
+        "claims": [
+          {
+            "claim": "The create_topics and wait_for_topics imports might not match how the test calls them.",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/utils/batching_kafka_consumer.py:12",
+              "src/sentry/utils/batching_kafka_consumer.py:46"
+            ],
+            "why": "The signatures (admin_client, topics) and (cluster_name, topics) match the calls in the new test.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H17",
+        "claims": [
+          {
+            "claim": "The error-handling test asserts no commit, although both offsets complete and are committed on the first tick.",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:144-149",
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:273-289"
+            ],
+            "why": "The assertion runs before the 1s tick.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The offset-gap test asserts no commit passes the gap, but the second tick commits 104.",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:86-96",
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:100-105"
+            ],
+            "why": "After 100 is committed, the start offset jumps to the minimum remaining offset, 102.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The concurrent-subscriptions test does not verify concurrency.",
+            "disposition": "finding",
+            "evidence": [
+              "tests/sentry/uptime/consumers/test_results_consumer.py:1820",
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:198-202"
+            ],
+            "why": "It asserts only the call count.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The order test uses an instant mock, so wrong routing would likely go unnoticed.",
+            "disposition": "finding",
+            "evidence": [
+              "tests/sentry/uptime/consumers/test_results_consumer.py:1746-1749"
+            ],
+            "why": "No delay is introduced that could reorder calls.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The graceful-shutdown test asserts only an unconditional assignment.",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:183-185",
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:129"
+            ],
+            "why": "It passes even when queued items are abandoned.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The tests never close their strategies, so commit threads leak.",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:270-274",
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:180-185"
+            ],
+            "why": "factory.shutdown does not set the strategy's shutdown_event.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The offset-commit test could expect the wrong committed offset for 100-104.",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/result_consumer.py:249-252"
+            ],
+            "why": "commit_offsets adds 1 to the highest completed offset, 104, giving the asserted 105.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Patching __call__ on the processor class might not intercept the calls made by worker threads.",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/remote_subscriptions/consumers/queue_consumer.py:140"
+            ],
+            "why": "Workers call the processor instance, which resolves __call__ on the patched class at call time.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "exhaustive",
+    "reason": "1 danger signal",
+    "signals": [
+      "large change with open questions: 393 production lines, 1 open contract, 0 unproven claims",
+      "open contract: Commit offsets from a background thread through Arroyo's commit callback (src/sentry/remote_subscriptions/consumers/queue_consumer.py:287)",
+      "data-path question fired: bounded-wait"
+    ],
+    "maxSpecialists": 3,
+    "escalated": true,
+    "specialists": 1,
+    "breaks": 1,
+    "safe": 0,
+    "cannotTell": 0,
+    "playbooks": [
+      "between"
+    ],
+    "costUsd": 0.2999412,
+    "status": "1 breaks, 0 safe, 0 cannot tell"
+  }
+}

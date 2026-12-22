@@ -1,0 +1,162 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 3fdcef0 of wachiman-bench-t3code against its parent (48745ff)",
+    "repository": {
+      "name": "wachiman-bench-t3code"
+    },
+    "base": {
+      "sha": "48745ffba50d8c00e430fc3d06244b4317690227",
+      "ref": "48745ff"
+    },
+    "head": {
+      "sha": "3fdcef09944955a3e94e906ecf892bfbc1f7efc4",
+      "ref": "3fdcef0"
+    },
+    "title": "fix(server): recover pulls from unrelated ref locks (#22107)",
+    "description": "fix(server): recover pulls from unrelated ref locks (#22107)",
+    "author": "Yash Singh"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/vcs/GitVcsDriver.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "apps/server/src/vcs/GitVcsDriverCore.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2670,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Pull can wait many minutes on a background fetch, including one that has not started",
+      "body": "`Fiber.await(pending)` has no limit of its own.\n\n- **Hung remote:** a running status fetch ends only at `STATUS_UPSTREAM_FETCH_TIMEOUT` (5 minutes, line 1291). The 30s pull starts after that, so a user's Pull can spin for about 5.5 minutes. Before this change, the status refresh ahead of a pull gave up after 5s.\n- **Queued fetch:** `statusFetches` also holds fetches still waiting for one of the four permits (lines 1302 and 1310). The 5-minute timeout sits inside `withPermits`, so it does not cover that queue time. If four other repositories have hung remotes, pulling a healthy one waits for a slot, possibly over several 5-minute rounds. It is waiting on a fetch that holds no ref lock.\n\nBound this wait and then run the pull anyway, since lock failures already have the upstream-only retry. A fetch that has not acquired a permit should not be waited on at all.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2667,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Pull waits on a status fetch that is only queued behind other repositories",
+      "body": "A `statusFetches` entry is added as soon as the fiber is forked (line 1310), but the fiber must still get one of 4 permits (lines 925 and 1302). The 5-minute timeout is inside the permit, so time spent queued is not limited by it. `Fiber.await(pending)` (line 2670) therefore also waits for a fetch that has not started and holds no ref lock.\n\nSequence: four repositories have stalled remotes and hold all the permits for up to 5 minutes. A status poll for a healthy repository queues its fetch and returns after 5s. Pressing Pull there now blocks until a stalled fetch times out and the queued fetch then runs, although `git pull` could have run at once. With more fetches queued ahead, the wait grows further.\n\nFix: wait only for a fetch that has acquired its permit, and cancel or skip one that is still queued.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/vcs/GitVcsDriverCore.ts",
+      "line": 2719,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A tag with the branch's name disables the ref-lock fallback",
+      "body": "Take a repository on branch `stable` that also has a tag `stable`.\n\n1. `refName` comes from `git status --porcelain=2` `# branch.head` (lines 2133-2135, 2642-2643), so it is `stable`.\n2. A first `git pull --ff-only` fails on a lock for an unrelated remote-tracking ref, so the fallback starts (line 2693).\n3. `currentBranch` comes from `git symbolic-ref --quiet --short HEAD` (lines 2702-2707). `--short` returns the shortest unambiguous name, which is `heads/stable` here because `refs/tags/stable` takes precedence.\n4. `currentBranch === refName` is false although HEAD has not moved. The targeted retry is skipped and the pull fails with the lock error that this fallback exists to get past.\n\nRead the full ref (`symbolic-ref --quiet HEAD`) and compare it with `refs/heads/${refName}`.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "User or automatic pull waits for an in-flight status fetch of the same repository and remote before running git pull",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:2664",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2642",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2664-2671",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1288-1310",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:85",
+        "apps/server/src/ws.ts:2756-2763",
+        "apps/server/src/vcs/VcsStatusBroadcaster.ts:446-454",
+        "apps/server/src/serverRuntimeStartup.ts:231"
+      ],
+      "equivalent_path": "The previous pull ran statusDetails first, whose upstream refresh now waits at most 5s for the fetch",
+      "before_after": "Before, the pull followed a status refresh limited to 5s. Now the pull reads local status, then awaits the fetch fiber with no timeout, then runs pull with a 30s timeout.",
+      "visible_effect": "The Pull request (vcsPull) does not return until the fetch ends. The same method serves the automatic pulls.",
+      "failure_mode": "A fetch failure is not propagated, because Fiber.await returns an Exit. A hung or queued fetch delays the pull by 5 minutes or more.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Status refresh starts or joins a background fetch in the driver's scope and waits at most 5s",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:1281",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:924-925",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1278-1321",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:1545-1571",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2254-2265"
+      ],
+      "equivalent_path": "The previous in-line fetch with a 5s process timeout",
+      "before_after": "A fetch that outlives the 5s wait keeps running for up to 5 minutes. The waiter returns success, so the refresh cache holds it for 15s. Later callers join the same fiber. Failures are recorded by the fiber and set a cooldown.",
+      "visible_effect": "Status is computed from the last fetched refs while the fetch runs, with only a debug log.",
+      "failure_mode": "A timeout or non-zero exit logs a warning and backs off. At most four fetches run at once across all repositories, so hung remotes delay the refresh of other repositories.",
+      "evidence_checked": true
+    },
+    {
+      "action": "On a ref-lock failure, pull retries once with only the configured remote and merge ref",
+      "location": "apps/server/src/vcs/GitVcsDriverCore.ts:2693",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/vcs/GitVcsDriverCore.ts:2693-2741",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:551-596",
+        "apps/server/src/vcs/GitVcsDriverCore.ts:3932-3947"
+      ],
+      "equivalent_path": "fetchRemote reruns a fetch that lost a ref lock",
+      "before_after": "The retry runs only if there is a single merge ref and both the branch and HEAD are unchanged. Otherwise the original failure is reported with a fixed diagnosis, so raw stderr is not exposed.",
+      "visible_effect": "The pull succeeds despite an unrelated lock. A lock on the upstream's own ref reports the local-reference error.",
+      "failure_mode": "A second failure raises GitCommandError with the exit code and a sanitized detail.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change runs status fetches as shared background fibers and retries a pull on the upstream ref only when an unrelated ref lock makes it fail. One problem to fix: a pull now waits on a pending status fetch with no limit of its own, including fetches still queued for a permit.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 686,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 58,
+      "costUsd": 1.4272998
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "48745ffba50d8c00e430fc3d06244b4317690227"
+  },
+  "execution": {
+    "costUsdEstimate": 1.4272998,
+    "usage": {
+      "input": 48,
+      "output": 41279,
+      "cacheRead": 1336438,
+      "cacheWrite": 352308
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 58,
+    "durationMs": 80347,
+    "stop": "complete",
+    "notices": []
+  }
+}

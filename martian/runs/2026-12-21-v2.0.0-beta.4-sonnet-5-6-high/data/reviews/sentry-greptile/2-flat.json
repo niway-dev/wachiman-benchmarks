@@ -1,0 +1,1477 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pr-2-flat` of sentry-greptile-2-flat against 28e3db2520d4ea28c57b08da57b83917ba7b2e15 (merge-base 28e3db2)",
+    "repository": {
+      "name": "sentry-greptile-2-flat"
+    },
+    "base": {
+      "sha": "28e3db2520d4ea28c57b08da57b83917ba7b2e15",
+      "ref": "28e3db2520d4ea28c57b08da57b83917ba7b2e15"
+    },
+    "head": {
+      "sha": "d9ec059622064d987f55a0f355a68e28bd08a9e1",
+      "ref": "pr-2-flat"
+    },
+    "title": "pr-2-flat",
+    "description": "Optimize spans buffer insertion with eviction during insert",
+    "author": "martian-bootstrap"
+  },
+  "engine": {
+    "version": "2.0.0-beta.4"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "src/sentry/api/endpoints/organization_auditlogs.py",
+      "src/sentry/api/paginator.py",
+      "src/sentry/scripts/spans/add-buffer.lua",
+      "src/sentry/spans/buffer.py",
+      "src/sentry/spans/consumers/process/factory.py",
+      "src/sentry/utils/cursors.py",
+      "tests/sentry/spans/consumers/process/test_consumer.py",
+      "tests/sentry/spans/consumers/process/test_flusher.py",
+      "tests/sentry/spans/test_buffer.py"
+    ],
+    "reviewed": [
+      "src/sentry/api/endpoints/organization_auditlogs.py",
+      "src/sentry/api/paginator.py",
+      "src/sentry/scripts/spans/add-buffer.lua",
+      "src/sentry/spans/buffer.py",
+      "src/sentry/spans/consumers/process/factory.py",
+      "src/sentry/utils/cursors.py",
+      "tests/sentry/spans/consumers/process/test_consumer.py",
+      "tests/sentry/spans/consumers/process/test_flusher.py",
+      "tests/sentry/spans/test_buffer.py"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/sentry/spans/buffer.py",
+      "line": 197,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Existing Redis Set segment keys fail with WRONGTYPE after deploy",
+      "body": "The key name `span-buf:s:{project:trace}:span` is unchanged (line 196), but its type changes from Set (`sadd`) to sorted set. Keys written before the deploy can live for up to `redis_ttl` = 3600s (line 151) and are still referenced by `span-buf:q:*`.\n\nWith such a key in Redis:\n- Ingest: a new span for that segment makes `zadd` here, or `zcard`/`zunionstore` in `add-buffer.lua`, fail with WRONGTYPE. `p.execute()` raises and the batch fails.\n- Flush: `zscan` (line 434) on a queued old key raises from `p.execute()`. The flusher re-raises (`flusher.py:157-159`) before `done_flush_segments`, so the queue entry remains and a restarted flusher hits it again until the data key expires.\n\nUse a new key prefix for the sorted sets and drain the old Set keys, or handle both types during the rollout.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "introduced",
+      "originReason": "The diff changes the key's data type from Set to sorted set without changing its name.",
+      "originEvidence": [
+        {
+          "snapshot": "base",
+          "path": "src/sentry/spans/buffer.py",
+          "line": 196
+        },
+        {
+          "snapshot": "head",
+          "path": "src/sentry/spans/buffer.py",
+          "line": 197
+        }
+      ],
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "The head writes and reads the unchanged `span-buf:s:` key with zadd/zcard/zscan, while the base wrote it as a Set with sadd, and there is no migration or type handling. Leftover keys therefore raise WRONGTYPE on ingest or flush, and the flusher re-raises before `done_flush_segments`.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 197
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 434
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 46
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/consumers/process/flusher.py",
+            "line": 157
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 196
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/paginator.py",
+      "line": 840,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "OptimizedCursorPaginator crashes on the datetime sort key",
+      "body": "The only caller uses `order_by=\"-datetime\"` (`organization_auditlogs.py:80`), so `value` is a `datetime` and `math.floor`/`math.ceil` raise `TypeError`.\n\nTrigger: a superuser or global-access member sends `?optimized_pagination=true` for an organization with at least one audit entry. `build_cursor` calls `key(results[0])` (`cursors.py:122`), and `paginate` only catches `BadPaginationError` (`base.py:540`), so the request returns 500.\n\n`value_from_cursor` (line 842) also returns the raw integer, which would be compared against the datetime column on following pages. `DateTimePaginator` converts in both directions (lines 233-241); reuse it for those conversions.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "The endpoint orders by `-datetime`, so `build_cursor` calls `get_item_key` on a datetime and `math.floor`/`math.ceil` raise TypeError. `paginate` only catches BadPaginationError, so a non-empty optimized request returns 500.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 840
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_auditlogs.py",
+            "line": 80
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/utils/cursors.py",
+            "line": 122
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/base.py",
+            "line": 540
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 238
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/endpoints/organization_auditlogs.py",
+      "line": 71,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "`member.has_global_access` raises when the caller has no membership",
+      "body": "`RpcUserOrganizationContext.member` is `None` when the requester is not an organization member (`organizations/services/organization/model.py:346`). This line runs on every GET, even without `optimized_pagination`.\n\nTrigger: a request with a legacy API key that has `org:write`. `ApiKeyAuthentication` authenticates with no user (`authentication.py:272`), so `is_superuser` is false and `organization_context.member.has_global_access` raises `AttributeError`. The request that used to list audit logs now returns 500. Other token principals without a membership row take the same path.\n\nGuard with `organization_context.member is not None and ...`, and evaluate it only when the flag is requested.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "ApiKeyAuthentication yields no user, so the organization context is loaded with `user_id=None` and `member` is None. Line 71 runs on every GET and dereferences `member.has_global_access`, which raises AttributeError for an API key with `org:write`.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_auditlogs.py",
+            "line": 71
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/authentication.py",
+            "line": 272
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/base.py",
+            "line": 90
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/bases/organization.py",
+            "line": 111
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/bases/organization.py",
+            "line": 285
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/organizations/services/organization/model.py",
+            "line": 346
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "must",
+      "rank": 90,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/paginator.py",
+      "line": 882,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Negative cursor offsets raise instead of paginating",
+      "body": "Django querysets do not support negative slicing: `queryset[-1:100]` raises `ValueError(\"Negative indexing is not supported.\")`. The comment at line 876 says the opposite.\n\nTrigger: `?optimized_pagination=true&cursor=0:-1:0` from an admin. `Cursor.from_string` accepts `-1` (`cursors.py:59`), this branch passes it to the slice, and `paginate` does not catch `ValueError` raised from `get_result`, so the request returns 500.\n\nRemove the negative-offset branch and the `enable_advanced_features` flag, or reject negative offsets with `BadPaginationError`. The new comment in `cursors.py:26-27` advertises the same unsupported behaviour.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c4",
+        "status": "supported",
+        "reason": "`Cursor.from_string` accepts a negative offset, and the optimized paginator slices the queryset with it. Django rejects negative slicing with ValueError, which `paginate` does not catch around `get_result`.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 882
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/utils/cursors.py",
+            "line": 59
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/base.py",
+            "line": 540
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/scripts/spans/add-buffer.lua",
+      "line": 63,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Spans over the 1000 limit are now deleted silently",
+      "body": "`zpopmin` permanently removes the spans with the lowest `end_timestamp_precise` once a segment holds more than 1000. The script returns nothing about this, and the Python side removed the `segment_span_count_exceeded` metric and error log.\n\nTrigger: a trace segment with 1500 spans is flushed with 1000, and 500 are lost with no metric or log. Operators cannot tell that truncation happened or how often.\n\nReturn the number of popped members from the script and emit a metric for it in `process_spans`.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c5",
+        "status": "supported",
+        "reason": "The script removes excess members with `zpopmin` and returns no count, and the head has no metric or log for this truncation. The base logged and counted segments that exceeded the span limit.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 63
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 72
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 237
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 448
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/spans/buffer.py",
+      "line": 449,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "`max_segment_spans` no longer has any effect",
+      "body": "This removed check was the only reader of `self.max_segment_spans`. The constructor still accepts it (line 150, default 1001), but the limit is now hard-coded as 1000 in `add-buffer.lua:62-63`. Passing a different value does nothing. Either pass it to the script as an argument or remove the parameter.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c6",
+        "status": "supported",
+        "reason": "`max_segment_spans` is now only assigned in the constructor and never read, while the limit is hard-coded as 1000 in Lua and disagrees with the 1001 default. No production caller currently passes it.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 158
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 62
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/consumers/process/factory.py",
+            "line": 66
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 447
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/scripts/spans/add-buffer.lua",
+      "line": 30,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Redirect walk limit cut tenfold without explanation",
+      "body": "The limit drops from 10000 to 1000, and the comment describing its consequence was removed. If a redirect chain is longer than the limit, which can happen with a deep linear trace arriving leaf-first, the loop stops on an intermediate ID. The span then goes into a separate set and the segment is split. If the lower bound is intended for script runtime, document it; otherwise keep 10000.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c7",
+        "status": "supported",
+        "reason": "The walk bound dropped from 10000 to 1000 and its explanatory comment was removed, so longer redirect chains now resolve to an intermediate ID. Pure leaf-first arrival does not itself cause a long walk; it takes a later span whose parent sits deep in the chain.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 30
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 40
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 30
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "src/sentry/api/paginator.py",
+      "line": 182,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Comment in BasePaginator claims negative offsets are allowed and safe",
+      "body": "The code does the opposite for forward cursors, where it clamps to 0. For `is_prev` cursors it passes a negative offset to the queryset slice, which raises `ValueError` in Django. The comment at lines 179-181 would lead someone to rely on support that does not exist. The change also alters behaviour shared by every `BasePaginator` subclass for no working feature; consider reverting it.",
+      "sources": [
+        {
+          "call": "patrol-v2",
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c8",
+        "status": "supported",
+        "reason": "The new comment says negative offsets are allowed and safe, but forward cursors clamp them to 0 and previous cursors pass them to a queryset slice, which raises ValueError.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 179
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 182
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/api/paginator.py",
+            "line": 180
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "GET audit logs with optimized_pagination=true uses OptimizedCursorPaginator",
+      "location": "src/sentry/api/endpoints/organization_auditlogs.py:76",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/api/paginator.py:838-843",
+        "src/sentry/api/paginator.py:233-241",
+        "src/sentry/utils/cursors.py:121-122",
+        "src/sentry/api/base.py:533-541"
+      ],
+      "equivalent_path": "DateTimePaginator branch in the same method",
+      "before_after": "DateTimePaginator converts datetimes to millisecond cursors and back; the new paginator applies math.floor/ceil to a datetime and passes the raw integer cursor to the filter.",
+      "visible_effect": "500 whenever there is at least one result.",
+      "failure_mode": "TypeError from get_item_key is not caught by paginate, which only handles BadPaginationError.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Reading organization_context.member.has_global_access on every audit log GET",
+      "location": "src/sentry/api/endpoints/organization_auditlogs.py:71",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/organizations/services/organization/model.py:346",
+        "src/sentry/api/authentication.py:251-272",
+        "src/sentry/api/bases/organization.py:110-124"
+      ],
+      "equivalent_path": "Previous handler, which did not read membership",
+      "before_after": "Before, callers without membership that passed permissions got results; now a non-superuser without membership hits AttributeError.",
+      "visible_effect": "500 for API key callers.",
+      "failure_mode": "member is Optional and not checked.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Segment storage changes from Set to sorted set under the same keys",
+      "location": "src/sentry/spans/buffer.py:197",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/spans/buffer.py:196-201",
+        "src/sentry/spans/buffer.py:431-437",
+        "src/sentry/spans/consumers/process/flusher.py:123",
+        "src/sentry/spans/consumers/process/flusher.py:157-159",
+        "src/sentry/scripts/spans/add-buffer.lua:46-60"
+      ],
+      "equivalent_path": "Previous sadd/sscan on the same key names",
+      "before_after": "New deployments are consistent; keys left over from the old code have the wrong type for zadd, zcard and zscan.",
+      "visible_effect": "Consumer and flusher errors after deploy until old keys expire.",
+      "failure_mode": "WRONGTYPE raised from pipeline execute; flusher re-raises before removing the queue entry.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Segment size limit enforced by zpopmin in the insert script",
+      "location": "src/sentry/scripts/spans/add-buffer.lua:63",
+      "status": "closed",
+      "evidence": [
+        "src/sentry/scripts/spans/add-buffer.lua:58-64",
+        "src/sentry/spans/buffer.py:439-453"
+      ],
+      "equivalent_path": "Previous span count check in _load_segment_data",
+      "before_after": "Before, oversized segments were skipped at flush with a metric and log; now the oldest spans are deleted at insert with neither.",
+      "visible_effect": "Truncated segments with no operational signal.",
+      "failure_mode": "Silent data loss above 1000 spans.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change has three merge blockers:\n\n- Segment keys change Redis type under the same names, so keys that are in flight at deploy time raise WRONGTYPE in both ingest and flush.\n- The new audit log paginator crashes on the datetime sort key.\n- The audit log endpoint now raises for any caller that has no organization membership, even when the new flag is not used.\n\nAlso worth fixing: negative cursor offsets return 500, and span eviction over 1000 spans is now silent.",
+  "riskMap": {
+    "level": "high",
+    "floor": false,
+    "facts": [
+      {
+        "kind": "data-migration",
+        "path": "src/sentry/spans/buffer.py",
+        "line": 197,
+        "why": "Segment keys change from Redis Set to sorted set without a new key name or a transition for in-flight data."
+      },
+      {
+        "kind": "irreversible",
+        "path": "src/sentry/scripts/spans/add-buffer.lua",
+        "line": 63,
+        "why": "zpopmin permanently deletes buffered spans once a segment exceeds 1000."
+      }
+    ],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "src/sentry/scripts/spans/add-buffer.lua",
+        "line": 63,
+        "why": "Keeping a truncated segment of the latest-ending 1000 spans replaces dropping oversized segments entirely, and the code cannot say which downstream consumers prefer."
+      }
+    ],
+    "pathReasons": [],
+    "readFirst": [
+      "src/sentry/spans/buffer.py",
+      "src/sentry/scripts/spans/add-buffer.lua",
+      "src/sentry/api/paginator.py",
+      "src/sentry/api/endpoints/organization_auditlogs.py",
+      "src/sentry/spans/consumers/process/factory.py"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 9,
+      "lines": 212,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 22,
+      "costUsd": 0.37672500000000003
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "28e3db2520d4ea28c57b08da57b83917ba7b2e15"
+  },
+  "execution": {
+    "costUsdEstimate": 0.5784897,
+    "usage": {
+      "input": 20,
+      "output": 28210,
+      "cacheRead": 374397,
+      "cacheWrite": 103564
+    },
+    "calls": 2,
+    "callsWithOutput": 1,
+    "turns": 22,
+    "durationMs": 175244,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-6",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.2017647,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "src/sentry/spans/buffer.py",
+        "line": 197,
+        "title": "Existing Redis Set segment keys fail with WRONGTYPE after deploy",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "introduced",
+        "originReason": "The diff changes the key's data type from Set to sorted set without changing its name.",
+        "originEvidence": [
+          {
+            "snapshot": "base",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 196
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 197
+          }
+        ],
+        "reason": "The head writes and reads the unchanged `span-buf:s:` key with zadd/zcard/zscan, while the base wrote it as a Set with sadd, and there is no migration or type handling. Leftover keys therefore raise WRONGTYPE on ingest or flush, and the flusher re-raises before `done_flush_segments`.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 197
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 434
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 46
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/consumers/process/flusher.py",
+            "line": 157
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 196
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "src/sentry/api/paginator.py",
+        "line": 840,
+        "title": "OptimizedCursorPaginator crashes on the datetime sort key",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The endpoint orders by `-datetime`, so `build_cursor` calls `get_item_key` on a datetime and `math.floor`/`math.ceil` raise TypeError. `paginate` only catches BadPaginationError, so a non-empty optimized request returns 500.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 840
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_auditlogs.py",
+            "line": 80
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/utils/cursors.py",
+            "line": 122
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/base.py",
+            "line": 540
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 238
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "src/sentry/api/endpoints/organization_auditlogs.py",
+        "line": 71,
+        "title": "`member.has_global_access` raises when the caller has no membership",
+        "topic": "bug",
+        "severity": "blocker",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "ApiKeyAuthentication yields no user, so the organization context is loaded with `user_id=None` and `member` is None. Line 71 runs on every GET and dereferences `member.has_global_access`, which raises AttributeError for an API key with `org:write`.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/endpoints/organization_auditlogs.py",
+            "line": 71
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/authentication.py",
+            "line": 272
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/base.py",
+            "line": 90
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/bases/organization.py",
+            "line": 111
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/bases/organization.py",
+            "line": 285
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/organizations/services/organization/model.py",
+            "line": 346
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c4",
+        "path": "src/sentry/api/paginator.py",
+        "line": 882,
+        "title": "Negative cursor offsets raise instead of paginating",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "`Cursor.from_string` accepts a negative offset, and the optimized paginator slices the queryset with it. Django rejects negative slicing with ValueError, which `paginate` does not catch around `get_result`.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 882
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/utils/cursors.py",
+            "line": 59
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/base.py",
+            "line": 540
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c5",
+        "path": "src/sentry/scripts/spans/add-buffer.lua",
+        "line": 63,
+        "title": "Spans over the 1000 limit are now deleted silently",
+        "topic": "bug",
+        "severity": "fix",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The script removes excess members with `zpopmin` and returns no count, and the head has no metric or log for this truncation. The base logged and counted segments that exceeded the span limit.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 63
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 72
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 237
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 448
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c6",
+        "path": "src/sentry/spans/buffer.py",
+        "line": 449,
+        "title": "`max_segment_spans` no longer has any effect",
+        "topic": "cleanup",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "`max_segment_spans` is now only assigned in the constructor and never read, while the limit is hard-coded as 1000 in Lua and disagrees with the 1001 default. No production caller currently passes it.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 158
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 62
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/spans/consumers/process/factory.py",
+            "line": 66
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/spans/buffer.py",
+            "line": 447
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c7",
+        "path": "src/sentry/scripts/spans/add-buffer.lua",
+        "line": 30,
+        "title": "Redirect walk limit cut tenfold without explanation",
+        "topic": "bug",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The walk bound dropped from 10000 to 1000 and its explanatory comment was removed, so longer redirect chains now resolve to an intermediate ID. Pure leaf-first arrival does not itself cause a long walk; it takes a later span whose parent sits deep in the chain.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 30
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 40
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/scripts/spans/add-buffer.lua",
+            "line": 30
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c8",
+        "path": "src/sentry/api/paginator.py",
+        "line": 182,
+        "title": "Comment in BasePaginator claims negative offsets are allowed and safe",
+        "topic": "docs",
+        "severity": "consider",
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The new comment says negative offsets are allowed and safe, but forward cursors clamp them to 0 and previous cursors pass them to a queryset slice, which raises ValueError.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 179
+          },
+          {
+            "snapshot": "head",
+            "path": "src/sentry/api/paginator.py",
+            "line": 182
+          },
+          {
+            "snapshot": "base",
+            "path": "src/sentry/api/paginator.py",
+            "line": 180
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "hunkLedger": {
+    "totalHunks": 30,
+    "coveredHunks": 30,
+    "missingHunks": [],
+    "downgradedSafe": 0,
+    "promotedUnproven": 0,
+    "entries": [
+      {
+        "hunk": "H1",
+        "claims": [
+          {
+            "claim": "Import of OptimizedCursorPaginator",
+            "disposition": "trivial",
+            "evidence": [
+              "src/sentry/api/paginator.py:821"
+            ],
+            "why": "The imported class exists.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H2",
+        "claims": [
+          {
+            "claim": "member may be None and is dereferenced unconditionally",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/endpoints/organization_auditlogs.py:71",
+              "src/sentry/organizations/services/organization/model.py:346"
+            ],
+            "why": "API key callers have no membership.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Optimized branch uses a paginator that cannot handle datetime keys",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/paginator.py:838-840"
+            ],
+            "why": "TypeError on any non-empty result.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "The optimized branch widens which audit rows a caller can see",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/api/endpoints/organization_auditlogs.py:48-66"
+            ],
+            "why": "Both branches receive the same queryset, filtered by organization.id.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H3",
+        "claims": [
+          {
+            "claim": "Comment claims negative offsets are supported, but clamping and Django slicing contradict it",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/paginator.py:179-184"
+            ],
+            "why": "Forward cursors are clamped and prev cursors would raise.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Clamping changes pagination for non-negative offsets",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/api/paginator.py:182-183"
+            ],
+            "why": "max(0, offset) equals offset when offset is non-negative, so start and stop are unchanged.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H4",
+        "claims": [
+          {
+            "claim": "get_item_key and value_from_cursor do not convert datetimes",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/paginator.py:838-843"
+            ],
+            "why": "The only caller sorts by datetime.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Negative offset is passed to a Django queryset slice",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/api/paginator.py:877-882",
+              "src/sentry/utils/cursors.py:59"
+            ],
+            "why": "Django raises ValueError on negative slicing.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Page size is unbounded",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/api/paginator.py:850"
+            ],
+            "why": "limit is capped at max_limit before slicing.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H5",
+        "claims": [
+          {
+            "claim": "Lower redirect limit splits very deep segments",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/scripts/spans/add-buffer.lua:30-38"
+            ],
+            "why": "The loop exits on an intermediate ID after the limit.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H6",
+        "claims": [
+          {
+            "claim": "Existing Set keys cause WRONGTYPE in zcard and zunionstore",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/scripts/spans/add-buffer.lua:46-60",
+              "src/sentry/spans/buffer.py:197"
+            ],
+            "why": "Key names are unchanged across the type change.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Eviction above 1000 spans is silent",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/scripts/spans/add-buffer.lua:62-64"
+            ],
+            "why": "Nothing reports the popped members.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "zunionstore loses the TTL on set_key",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/scripts/spans/add-buffer.lua:56"
+            ],
+            "why": "expire is applied to set_key after both unions.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "zunionstore default SUM doubles the score of a member present in both sets, distorting eviction order",
+            "disposition": "unproven",
+            "evidence": [
+              "src/sentry/scripts/spans/add-buffer.lua:47"
+            ],
+            "why": "A redelivered identical payload present in both source and destination gets twice the timestamp and outlives newer spans at eviction.",
+            "if_true_severity": "consider",
+            "missing_evidence": "Whether redelivery can place the same payload under two different set keys."
+          }
+        ]
+      },
+      {
+        "hunk": "H7",
+        "claims": [
+          {
+            "claim": "A new required field breaks a Span constructor",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/spans/consumers/process/factory.py:135-143"
+            ],
+            "why": "The production constructor supplies end_timestamp_precise.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H8",
+        "claims": [
+          {
+            "claim": "zadd on a pre-existing Set key fails",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/spans/buffer.py:196-201"
+            ],
+            "why": "Keys written by the old code are Sets with a TTL of up to an hour.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "zadd receives an empty mapping",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/spans/buffer.py:314-318"
+            ],
+            "why": "Every entry in trees has at least the appended span.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H9",
+        "claims": [
+          {
+            "claim": "zscan on a pre-existing Set key crashes the flusher repeatedly",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/spans/buffer.py:434-437",
+              "src/sentry/spans/consumers/process/flusher.py:157-159"
+            ],
+            "why": "The error propagates before the queue entry is removed.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Byte size accounting reads tuples incorrectly",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/spans/buffer.py:439-440"
+            ],
+            "why": "The member is unpacked from each member-score pair before len is taken.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H10",
+        "claims": [
+          {
+            "claim": "Removing the span count check leaves max_segment_spans dead",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/spans/buffer.py:150-158",
+              "src/sentry/spans/buffer.py:449"
+            ],
+            "why": "No remaining code reads it.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          },
+          {
+            "claim": "Flushed segments are now unbounded in size",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/scripts/spans/add-buffer.lua:62-64",
+              "src/sentry/spans/buffer.py:441-447"
+            ],
+            "why": "The script caps the count and the byte limit still applies at load.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H11",
+        "claims": [
+          {
+            "claim": "Import of cast",
+            "disposition": "trivial",
+            "evidence": [
+              "src/sentry/spans/consumers/process/factory.py:5"
+            ],
+            "why": "Standard library import.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H12",
+        "claims": [
+          {
+            "claim": "Import of the SpanEvent type",
+            "disposition": "trivial",
+            "evidence": [
+              "src/sentry/spans/consumers/process/factory.py:14"
+            ],
+            "why": "Type-only use in cast.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H13",
+        "claims": [
+          {
+            "claim": "A message without end_timestamp_precise raises KeyError",
+            "disposition": "safe",
+            "evidence": [
+              "src/sentry/spans/consumers/process_segments/enrichment.py:162"
+            ],
+            "why": "The downstream segment consumer reads this field from every span, so it is part of the ingest span contract.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H14",
+        "claims": [
+          {
+            "claim": "Comment advertises negative offset pagination that the queryset slice rejects",
+            "disposition": "finding",
+            "evidence": [
+              "src/sentry/utils/cursors.py:26-28"
+            ],
+            "why": "Covered in the negative offset finding.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H15",
+        "claims": [
+          {
+            "claim": "Test input gains the required field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/consumers/process/test_consumer.py:44"
+            ],
+            "why": "Fixture update.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H16",
+        "claims": [
+          {
+            "claim": "Expected output includes the passed-through field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/consumers/process/test_consumer.py:73"
+            ],
+            "why": "It mirrors the added input field.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H17",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/consumers/process/test_flusher.py:47-63"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H18",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/consumers/process/test_flusher.py:72"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H19",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:126-142"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H20",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:151"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H21",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:195"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H22",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:204"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H23",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:213-221"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H24",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:265-289"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H25",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:298"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H26",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:343-359"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H27",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:368"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H28",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:420-436"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H29",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:445"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      },
+      {
+        "hunk": "H30",
+        "claims": [
+          {
+            "claim": "Fixture supplies the new Span field",
+            "disposition": "trivial",
+            "evidence": [
+              "tests/sentry/spans/test_buffer.py:500"
+            ],
+            "why": "Constructor update only.",
+            "if_true_severity": "",
+            "missing_evidence": ""
+          }
+        ]
+      }
+    ]
+  },
+  "escalation": {
+    "tier": "light",
+    "reason": "no structural signal",
+    "signals": [],
+    "maxSpecialists": 0
+  }
+}

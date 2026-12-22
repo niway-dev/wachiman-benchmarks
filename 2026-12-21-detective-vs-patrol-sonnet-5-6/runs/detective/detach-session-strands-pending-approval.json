@@ -1,0 +1,176 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "commit 519d64f of wachiman-bench-t3code against its parent (adb0420)",
+    "repository": {
+      "name": "wachiman-bench-t3code"
+    },
+    "base": {
+      "sha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4",
+      "ref": "adb0420"
+    },
+    "head": {
+      "sha": "519d64f6cec0a0f9ed18fbca4a3f8695cac44506",
+      "ref": "519d64f"
+    },
+    "title": "fix(server): settled and idle-released threads no longer stay Waiting (#19355)",
+    "description": "fix(server): settled and idle-released threads no longer stay Waiting (#19355)",
+    "author": "Theo Browne"
+  },
+  "engine": {
+    "version": "1.23.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.6 via Claude Code 2.1.336",
+    "model": "claude-sonnet-5-6",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts"
+    ],
+    "reviewed": [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/EventSink.ts",
+      "apps/server/src/orchestration-v2/ProjectionStore.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "packages/provider-core/src/server/ProviderAdapter.ts",
+      "packages/provider-muse/src/server/adapter.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 807,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Released background subagents still keep the thread Waiting",
+      "body": "Release clears only the provider-thread rosters. The Waiting list also includes every active `subagent`, `command_execution` and `dynamic_tool` turn item (`orchestrationV2PendingBackgroundWork.ts:275-282`).\n\nTake a Claude `run_in_background` agent that is still running after its root turn completed, then idle-release the session or detach it on settle or archive. Its subagent row and turn item stay `running`:\n- The run subscriber only logs the release failure once the root run is finalized (`RunExecutionService.ts:1325-1333`).\n- `failSubscribers` runs before the scope closes, so nothing the adapter emits while closing is ingested.\n\nThe process is dead and the thread still shows Waiting, which is what this PR sets out to fix.\n\nThe sibling paths for dead processes end these items as well as the roster: Stop (`Orchestrator.ts:8461-8589`) and startup recovery (`ProviderRuntimeRecoveryService.ts:479-579`). Release should settle the released session's background turn items, native subagents and child root turns too, for runtimes with `backgroundTasksEndWithProcess`. The new tests seed only a roster command and assert only rosters, so they miss this. I did not check whether Muse workflows leave such items.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 822,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A failed roster read is never retried",
+      "body": "If `getThreadRecords` fails here, the error becomes `[]` with only a log warning. `writeReleaseRecords` then succeeds, so `retryReleaseRecords` never runs for the rosters. The entry has already left the live map, so the thread stays Waiting until a restart. The request and session writes beside it are retried. One option is to capture the failure and let the retried write path redo the read, taking care not to remove tasks a replacement session reported in the meantime.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 1066,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Roster updates still queued at release can leave the thread Waiting",
+      "body": "The roster is snapshotted (line 1066) before the subscribers are failed (lines 1076-1085) and before anything waits for them to persist what is already queued. `failSubscribers` only appends a failure after the queued events (lines 582-591), and `RunExecutionService` keeps ingesting those (RunExecutionService.ts:1227-1278).\n\nSequence:\n1. Claude reports background task `B`, and its `provider_thread.updated` is queued but not yet committed.\n2. The user archives the thread, or the CLI exits and causes a `runtime_error` release.\n3. `readReleasedBackgroundTasks` sees a roster without `B`. If the roster is otherwise empty, it captures nothing (line 809).\n4. The queued update commits `[B]`, through `writeIfRunCurrent` while the run is still `running`, or `writeIfProviderThreadOwner` after it ended.\n5. Cleanup only removes the captured ids (line 854), so `B` stays and the thread keeps showing Waiting although its process is gone.\n\nThe reverse order also fails. If ingestion lags past `writeReleasedBackgroundWorkEvents`, a queued update, or the failed-run finalization that spreads the cached `latestProviderThread` (RunExecutionService.ts:1334-1344 and 680-684), writes the removed tasks back. Neither write checks that the session was released.\n\nThe cleanup needs to run after the released runtime's queued events are persisted, or those later writes must not carry its roster. It must still spare tasks reported by a replacement session.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 857,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Roster cleanup can repoint the app thread at the released, older provider thread",
+      "body": "The cleanup writes `provider-thread.updated` for the released session's provider thread, even when that is no longer the thread's active one. The projection treats every such event, other than a queued placeholder, as \"this is now active\" and sets `activeProviderThreadId = event.payload.id` (`ProjectionStore.ts:2249-2274`, mirrored at 821-826).\n\nSequence:\n1. Claude provider thread C has a `dev-server` task.\n2. A `message.dispatch` switches the thread to Codex. That path detaches the old session only on an account change that can resume (`Orchestrator.ts:6559`), so Claude stays live and the Codex provider thread X becomes active.\n3. Settling or archiving (`Orchestrator.ts:3420-3422`), or the idle pin expiring, releases Claude.\n4. This write makes C active again.\n5. The user then sends with Claude. `isProviderSwitch` is false (`Orchestrator.ts:5298-5300`), so the run continues on C with no handoff (5325-5351). Claude silently lacks everything done in the Codex turns.\n\nClear the roster without moving the active pointer, for example by having the projection leave `activeProviderThreadId` alone for this cleanup write.",
+      "anchor": "diff"
+    },
+    {
+      "path": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "line": 869,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Release clears the roster but leaves background subagents running, so the thread stays Waiting",
+      "body": "Waiting is derived from two sources: the provider-thread roster (`packages/shared/src/orchestrationV2PendingBackgroundWork.ts:261`) and any still-active `subagent`, `command_execution` or `dynamic_tool` turn item (same file, lines 193-197 and 275). Release clears only the roster.\n\nSequence:\n1. A Claude turn starts a `run_in_background` agent and the root turn completes. The roster lists the task, and its `subagent` turn item is `running` (`ClaudeAdapterV2.ts:5349`, `:5354`). Muse subagents are also published as `subagent` items (`packages/provider-muse/src/server/adapter.ts:671-677`).\n2. The user settles the thread. The detach reaches `releaseEntry`.\n3. `failSubscribers` runs before the scope closes (`ProviderSessionManager.ts:1081-1086`), so the adapter's closing updates are not ingested. `RunExecutionService.ts:1332-1333` only logs when the root run is already final.\n4. The roster becomes `[]`, but the turn item stays `running`. `derivePendingBackgroundWork` still returns it, so the thread stays Waiting.\n\nIdle release after the pin cap does the same. The item stays until the user presses Stop, or the server restarts. Release should also end the released session's active background turn items and their subagent records, as `settleBackgroundWork` does (`Orchestrator.ts:8461-8490`).",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Releasing a session (idle release, a detach for settle or archive, runtime error, manual close) now removes its background tasks from the provider-thread rosters.",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:785",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:785-828",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:910",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:1097-1103",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:2524-2533",
+        "apps/server/src/orchestration-v2/Orchestrator.ts:8461-8490",
+        "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts:523-579",
+        "packages/shared/src/orchestrationV2PendingBackgroundWork.ts:261-282",
+        "apps/server/src/orchestration-v2/RunExecutionService.ts:1325-1333"
+      ],
+      "equivalent_path": "Stop settle in Orchestrator and startup recovery also handle work left by a dead process. Both end the background turn items and native subagents as well as clearing rosters, and recovery also records the cancelled work.",
+      "before_after": "Before, rosters stayed after release. Now the roster entries read at release are removed, but turn items and subagent rows are left as they were.",
+      "visible_effect": "Roster-only tasks such as background shell commands leave the Waiting list. Background subagents with a running turn item stay in it.",
+      "failure_mode": "A failed roster read is logged and dropped without retry. A failed roster write is retried with the other release records.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Writes a provider-thread row built from an earlier read, using a new compare-and-set write.",
+      "location": "apps/server/src/orchestration-v2/ProviderSessionManager.ts:857",
+      "status": "closed",
+      "evidence": [
+        "apps/server/src/orchestration-v2/EventSink.ts:536-558",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:1059-1062",
+        "apps/server/src/orchestration-v2/ProjectionStore.ts:2204-2205",
+        "apps/server/src/orchestration-v2/ProviderSessionManager.ts:846-884"
+      ],
+      "equivalent_path": "Other provider-thread writers append provider-thread.updated events carrying the whole row.",
+      "before_after": "The stored payload_json is compared with the encoded expected row inside the commit transaction. On a mismatch the row is read again, up to 3 attempts.",
+      "visible_effect": "Tasks or fields another writer published between the read and the write are kept.",
+      "failure_mode": "After 3 conflicts a warning is logged, the write is not retried, and the roster stays.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The roster cleanup and its compare-and-set write look sound for tasks listed only in the roster. They do not fully fix the stuck Waiting state. A background subagent's turn item and subagent row are still `running` after release, so the thread stays Waiting, unlike what Stop and startup recovery do for dead processes. A failed roster read is also never retried. The large files were reviewed through their diff hunks and the related regions, not read in full. Nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 7,
+      "lines": 455,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 147,
+      "costUsd": 2.0521450999999997
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "adb04202b25c1c45255e76be9f03f0b346b9c5c4"
+  },
+  "execution": {
+    "costUsdEstimate": 2.0521450999999997,
+    "usage": {
+      "input": 130,
+      "output": 65256,
+      "cacheRead": 4592026,
+      "cacheWrite": 376049
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 147,
+    "durationMs": 146953,
+    "stop": "complete",
+    "notices": []
+  }
+}
