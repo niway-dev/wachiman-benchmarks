@@ -102,7 +102,7 @@ Paired on `orpc-2570` (Small), `browser-use-6624` (Medium), and `cline-15644` (H
 | Scenario | Recommended Model & Effort | Why |
 | --- | --- | --- |
 | **Default OpenCode Go daily reviewer (best speed + quality + 0 FP)** | **`opencode-go/minimax-m4` + `WACHIMAN_EFFORT=low`** | Strongest overall OpenCode Go configuration: **9 Mode 1 High (0 FP) + 2 Mode 2 High** across 15 PRs, **1.85× faster** than DeepSeek `low` (`2.2m` Small, `4.8m` Medium, `6.2m` Heavy), and **0 operational errors**. |
-| **Lowest API-equivalent cost / maximum PRs per 5h Go quota window** | **`opencode-go/deepseek-v4.1-flash` + `WACHIMAN_EFFORT=low`** | **3.8× lower API-equivalent cost** (`$0.050/PR` vs `$0.190/PR`) stretches OpenCode Go's 5-hour quota roughly 3–4× further, at the trade-off of `2×` slower reviews (`8.2m` mean, up to `24.8m` Heavy) and slightly lower Mode 1 High recall (`7` vs `9` clusters). |
+| **Lowest API-equivalent cost / maximum PRs per 5h Go quota window** | **`opencode-go/deepseek-v4.1-flash` + `WACHIMAN_EFFORT=low`** | **3.8× lower API-equivalent cost** (`$0.050/PR` vs `$0.190/PR`) and, by the plan's per-model limits, [about 14× less of the Go quota](../2026-12-23-opencode-go-plan-usage/README.md) (corrected 2026-12-23; this said 3–4×), at the trade-off of `2×` slower reviews (`8.2m` mean, up to `24.8m` Heavy) and slightly lower Mode 1 High recall (`7` vs `9` clusters). |
 | **Avoid for routine reviews** | **`opencode-go/minimax-m4` at `effort=high`** | Doubles latency (`7.1m` vs `4.0m`) and cost (`$0.274` vs `$0.152`) while introducing `4` Mode 1 FPs from external-API speculation, with `0` Mode 1 High cluster gain over `low`. Reserve `medium`/`high` only for targeted deep audits of complex cross-file PRs. |
 
 ## Limits
