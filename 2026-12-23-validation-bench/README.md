@@ -9,6 +9,8 @@ repositories with 1,046 labelled bugs, 227 of them P0 or P1. Greptile built it a
 **In short: Wachiman found 97 of the 227 serious bugs (42.7%). Claude Code's own `/code-review` command with the same model and
 effort finds 57.6% at about half the price per review.** Wachiman's comments match a labelled bug more often (45.9% against 37.3%).
 
+**What came after, and what to try next: [NEXT.md](NEXT.md).** One change has been adopted since, with Opus 5.5: the five questions.
+
 ## Found and missed
 
 | Bugs | Found | Missed | Total | Recall |
@@ -132,6 +134,53 @@ marker is the first line of each file.
 | [bugs.tsv](results/opus-5-5-high/bugs.tsv) | 1,046 bugs: severity, question, what it needs, found or not, where a missed P0 or P1 was lost |
 | [comments.tsv](results/opus-5-5-high/comments.tsv) | 627 comments: severity, matched or not, and Neon's verdict on the 60 it judged |
 | [pull-requests.tsv](results/opus-5-5-high/pull-requests.tsv) | 168 reviews: size, batches, bugs, comments, cost, minutes |
+
+## The first change adopted: one reader with five questions
+
+`finder-lean` is one reader over the whole change, asked five open questions, with the verifier and without lead or
+specialists. It is the first change that reached ADOPT on the 128 pull requests nobody read
+([Work](results/finder-lean-work.md), [Confirm](results/finder-lean-confirm.md)). The switch is not on by default in any release.
+
+| Confirm, 128 pull requests, Opus 5.5 high, one pass each side | Before | After |
+| --- | --- | --- |
+| P0+P1 bugs found | 74 of 177 (41.8%) | 98 of 177 (55.4%) |
+| All bugs found | 223 of 777 | 316 of 777 |
+| Strict precision | 45.0% | 46.1% |
+| Cost per review | $1.82 | $1.38 |
+| Comments | 478 | 661 |
+
+It gains most where the bug is in another place (`other_place`, +19.7 points) and where old behaviour is lost (`lost_behaviour`,
++19.6). No gain is shown for `external_contract`, `stale_state` or `concurrency`: their intervals include zero.
+
+**Second reading, declared before the run:** the same comments without the topics `tests`, `docs` and `cleanup`. That removes 133
+of 661 comments, no P0+P1 bug and at most 20 minor ones, and strict precision goes from 46.1% to 54.0%.
+
+### Half of the diff is tests and documents, and no serious bug was found there
+
+By the kind of file each comment sits on (`scripts/by_file_kind.py finder-lean`):
+
+| Group | Files | Share of the diff | Comments | Match a bug | P0+P1 found | Other bugs found |
+| --- | --- | --- | --- | --- | --- | --- |
+| Work | Code | 54% | 166 | 93 | 32 | 69 |
+| Work | Tests | 42% | 24 | 1 | 0 | 1 |
+| Work | Documents | 4% | 6 | 1 | 0 | 1 |
+| Confirm | Code | 47% | 559 | 289 | 98 | 202 |
+| Confirm | Tests | 38% | 83 | 13 | 0 | 13 |
+| Confirm | Documents | 16% | 19 | 3 | 0 | 3 |
+
+All 130 serious bugs found were reported on a code file. The five questions are asked over every file today, so the next idea is to ask
+them over the code only (`code-first`). What this does not show: how much of the cost goes to tests and documents (their share of
+the diff is not their share of the cost), and whether reading a test helps the reader find a bug in the code. That is why
+`code-first` still lets the reader open them, and why it needs its own trial.
+
+On another set, 24 reviews of agent-orchestrator, the same engine is compared with CodeRabbit:
+[agent-orchestrator](../agent-orchestrator/README.md#the-five-questions-on-the-same-events-2026-12-24).
+
+### On Sonnet 5.5 it does not pass
+
+The same change against the same engine on the 40 pull requests of `work`, both on Sonnet 5.5 ([result](results/sonnet-5-5-finder-work.md)): P0+P1 16 to 21 of 50
+(+10.0 points, -3.9 to +24.5), all bugs 51 to 70 of 269 (+7.1, +1.9 to +15.2), cost $33.6 to $23.5. Strict precision fell from 46.7%
+to 39.0%, more than the 3 points allowed, so the verdict is STOPS.
 
 ## Trying a change
 

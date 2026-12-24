@@ -103,6 +103,46 @@ engine was not changed. v1.4.0 read the PR's current title and body; the local c
 The scores differ slightly from the first pass (v1.17.0: 26 defects there, 23 here), because this judge
 merged more duplicates. Within one pass the tools are comparable; across passes they are not.
 
+## The five questions on the same events (2026-12-24)
+
+The same 24 events, reviewed by an engine that is not released: one reader with five open questions, the verifier, no lead and no
+specialists (local commit `00432913`, `WACHIMAN_EXP_ONE_READER=finder`, `WACHIMAN_ADAPTIVE_SQUAD=0`). It ran once with Opus 5.5 and
+once with Sonnet 5.5, both at high effort. CodeRabbit's 62 comments, v1.17.0's 64 and the two new sets went shuffled through one
+blind pass by Sonnet 5.5 high ([judging](replays/judging-2026-12-24-finder/)).
+
+| Tool | Comments | Real | Style | False | Distinct real defects | Medium or high | Shared with CodeRabbit | Cost |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CodeRabbit | 62 | 55 | 2 | 4 | **54** | 19 | | not published |
+| Five questions, Opus 5.5 | 98 | 60 | 31 | 2 | **60** | 27 | 21 | $25.99 |
+| Five questions, Sonnet 5.5 | 89 | 45 | 35 | 6 | **45** | 16 | 17 | $10.56 |
+| v1.17.0, Sonnet 5.5 | 64 | 27 | 36 | 1 | **26** | 12 | 13 | $8.78 |
+
+- **With Opus it is level with CodeRabbit or a little above.** Drawing the 10 pull requests again gives -8 to +19 defects, so a lead
+  is not shown.
+- **On the same model it finds 45 against 26.** Part of that can come from other engine changes since v1.17.0; the two were not
+  separated.
+- **They find different things.** 39 defects of the Opus run are not in CodeRabbit's list, and 33 of CodeRabbit's are not in ours.
+- **Noise is still the weak point.** 61% of the Opus comments are real defects, against 89% of CodeRabbit's.
+
+An earlier blind pass without the Sonnet set gave 58 (Opus), 54 (CodeRabbit) and 26 (v1.17.0). The two passes gave the same verdict on 208 of
+the 224 comments they share.
+
+### Against v2, on four other pull requests
+
+The 9 known defects of the [Wave 2 test](../2026-12-12-hybrid-squad-wave2/README.md) (its `fresh4` set), three runs each, all with Sonnet 5.5:
+
+| Engine | Defects caught, of 27 | Cost per review |
+| --- | --- | --- |
+| v2 beta.3 | 10 | $1.15 |
+| Wave 1 | 13 | $0.77 |
+| Wave 2 | 15 | $1.12 |
+| Five questions | 10, and 2 partial | $0.66 |
+
+**With Sonnet the five questions do not beat v2 here.** They missed `9265-r1-i01` in all three runs, and Wave 1 and Wave 2 caught it in all
+three: a machine changes its identity while the app waits for it to be removed. The matches of the five questions were read by the
+author's agent, who knew the engine ([scores](replays/judging-2026-12-24-finder/fresh4-scores.tsv)); comments outside the 9 defects are not scored. v2 was not
+run on the 24 events, so the table above does not compare the two.
+
 ## Recall of owner-accepted findings (first batch, 2026-11-26)
 
 > One-directional, kept for the gap analysis below. For the comparison between the tools, read

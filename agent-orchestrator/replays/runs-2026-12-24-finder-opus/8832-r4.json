@@ -1,0 +1,357 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pull-request` of finder-8832-r4 against base (merge-base a235f63)",
+    "repository": {
+      "name": "finder-8832-r4"
+    },
+    "base": {
+      "sha": "a235f63ffdf2042b26d45188460d263fdb9efaf8",
+      "ref": "base"
+    },
+    "head": {
+      "sha": "910836ce94b3a339bc7dcdc294cede0c75ef10c6",
+      "ref": "pull-request"
+    },
+    "title": "pull-request",
+    "description": "fix(chat): search every file, map nested repos, and retry cancelled opens\nfix(chat): satisfy lint and update workspace read test expectations",
+    "author": "Dhruv Sharma"
+  },
+  "engine": {
+    "version": "2.0.0-beta.5"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.336",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/service/session/workspace_file_paths.go",
+      "backend/internal/service/session/workspace_file_paths_test.go",
+      "backend/internal/service/session/workspace_review.go",
+      "frontend/src/renderer/components/SessionInspector.test.tsx",
+      "frontend/src/renderer/components/SessionView.tsx",
+      "frontend/src/renderer/hooks/useFilesReviewSelection.test.tsx"
+    ],
+    "reviewed": [
+      "backend/internal/service/session/workspace_file_paths.go",
+      "backend/internal/service/session/workspace_review.go",
+      "frontend/src/renderer/components/SessionView.tsx",
+      "backend/internal/service/session/workspace_file_paths_test.go",
+      "frontend/src/renderer/components/SessionInspector.test.tsx",
+      "frontend/src/renderer/hooks/useFilesReviewSelection.test.tsx"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "frontend/src/renderer/components/SessionView.tsx",
+      "line": 2448,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "The retry loop for cancelled workspace-file fetches never gives up, so an open can hang with no feedback",
+      "body": "Before this change, a cancelled `fetchQuery` was retried once and then the `CancelledError` went back to the caller. Now `for (;;)` retries on every `CancelledError` with no cap and no way to stop it.\n\nWhat cancels it: on every local workspace change event, `lib/workspace-file-events.ts:150` runs `queryClient.invalidateQueries({ queryKey })` on `session-workspace-files`, debounced to 150 ms (`INVALIDATE_DEBOUNCE_MS`, line 8). That call does not pass `cancelRefetch: false`, so it uses the default `cancelRefetch: true`. When the query has an active observer (the Files panel is open) and a fetch is running, TanStack cancels that fetch and starts a new one. The pending `fetchQuery` promise rejects with `CancelledError`, and the loop then joins the new fetch.\n\nWhen it fails: an agent keeps writing files while `/workspace/manifest` takes longer than the gap between events (a large repo). Each fetch is cancelled by the next invalidation, so `revealResolvedWorkspaceFile` (SessionView.tsx:2560) and the pane command `resolvePaneFile` (SessionView.tsx:2286) never resolve. The user's file open, or the agent's pane command, hangs silently until the churn stops, and every pass sends one more manifest request. `lib/event-transport.ts:129-130` describes this same problem ('Do not repeatedly cancel a slow fetch under continuous CDC traffic') and guards against it there; this loop has no such guard.\n\nThe loop also keeps running after `sessionId` changes or the view unmounts, because the closure holds the old session. When it finally resolves, it calls the old `openCenterFile`.\n\nFix: cap the retries (for example 3 attempts), or stop the loop through an abort ref that is cleared on unmount or session change. I did not confirm how the callers show a thrown `CancelledError`.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "The loop retries on every CancelledError with no cap. The invalidation at workspace-file-events.ts:150 omits cancelRefetch:false, and the query fn passes the abort signal, so continuous invalidations can keep cancelling the fetch and leave the caller waiting.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/components/SessionView.tsx",
+            "line": 2448
+          },
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/lib/workspace-file-events.ts",
+            "line": 150
+          },
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts",
+            "line": 818
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/service/session/workspace_review.go",
+      "line": 668,
+      "severity": "consider",
+      "topic": "perf",
+      "confidence": "high",
+      "title": "Each workspace search now builds and sorts the full path inventory with no cap",
+      "body": "`SearchWorkspaceFiles` used to pass `maxWorkspaceFilePaths` (20000) and now passes `math.MaxInt`. On every request, `workspaceSourcePaths` (workspace_file_paths.go:119-173) now:\n- allocates `unchanged` with capacity `total` (line 130);\n- fills a `seen` map with one entry per path (lines 131-155);\n- copies everything with `slices.Concat` (line 166);\n- runs `sort.Strings` over the whole list (line 171).\n\n`SearchWorkspaceFiles` then calls `strings.ToLower` on every path (workspace_review.go:673-676). The git inventory is cached (`workspace_cache.go:154-207`), but all of this work runs again on every search request, which can mean every keystroke.\n\nIn a monorepo with a few hundred thousand files, one search request now allocates tens of MB and runs an O(n log n) sort. Before, it stopped at 20000 entries. Results are still capped by `limit`, so this extra work does not show up in the results.\n\nOptions: filter by the needle before the dedupe and sort (only matched paths need ordering), or keep a large but finite cap and leave `truncated` meaningful.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "status": "unverified",
+        "reason": "",
+        "checked": []
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Retry workspace-file fetch on CancelledError until it succeeds or fails with another error",
+      "location": "frontend/src/renderer/components/SessionView.tsx:2448",
+      "status": "closed",
+      "evidence": [
+        "frontend/src/renderer/components/SessionView.tsx:2446-2455",
+        "frontend/src/renderer/components/SessionView.tsx:2282-2292",
+        "frontend/src/renderer/components/SessionView.tsx:2556-2578",
+        "frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts:815-822",
+        "frontend/src/renderer/lib/workspace-file-events.ts:8",
+        "frontend/src/renderer/lib/workspace-file-events.ts:147-151",
+        "frontend/src/renderer/lib/event-transport.ts:129-153"
+      ],
+      "equivalent_path": "Previous one-shot retry: fetchQuery(...).catch(err => isCancelledError(err) ? fetchQuery(options) : throw)",
+      "before_after": "Before: at most two attempts, then the CancelledError reached the caller. After: unlimited attempts while every rejection is a CancelledError.",
+      "visible_effect": "Opening a file by a relative path (revealResolvedWorkspaceFile) and agent pane commands (resolvePaneFile) wait for the manifest before resolving.",
+      "failure_mode": "When an active observer exists and local change events keep invalidating the query (invalidateQueries without cancelRefetch:false), each fetch is cancelled and the loop never ends. The open hangs silently and the loop keeps running after unmount or session change.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Workspace search scans the full path inventory instead of the first 20000 paths",
+      "location": "backend/internal/service/session/workspace_review.go:668",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/service/session/workspace_review.go:650-700",
+        "backend/internal/service/session/workspace_file_paths.go:119-173",
+        "backend/internal/service/session/workspace_cache.go:154-207"
+      ],
+      "equivalent_path": "ListWorkspaceFilePaths keeps the maxWorkspaceFilePaths cap (workspace_file_paths.go:48)",
+      "before_after": "Before: candidates were cut to 20000 (changed files first) and could set truncated=true. After: every path is a candidate and truncated is always false for non-scratch sessions.",
+      "visible_effect": "Search finds files past the file-browser cap; the truncated flag no longer appears for git-backed workspaces.",
+      "failure_mode": "Allocation and an O(n log n) sort over the full inventory on every search request.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The backend changes look correct. `workspacePathSourceFor` now maps a nested-repo entry such as `a/b/` to its parent source instead of handing an empty relative path to the child source. `slices.Concat` behaves like the old `append`, and the controller still turns a nil result into an empty list (sessions.go:1163). Two problems:\n- **Unbounded retry (fix):** the new loop in SessionView.tsx retries every cancelled fetch with no limit. Local change events invalidate this query with the default `cancelRefetch: true` (workspace-file-events.ts:150), so while an agent keeps editing a large repo, a file open can hang with no feedback.\n- **Search cost (consider):** removing the cap means every search request builds, dedupes and sorts the whole path inventory.\n\nThe rewritten test assertions match code this PR leaves unchanged: both requests already pass `signal`. I raised them only as a low-confidence question.",
+  "riskMap": {
+    "level": "low",
+    "floor": false,
+    "facts": [],
+    "judgement": [],
+    "pathReasons": [],
+    "readFirst": [
+      "frontend/src/renderer/components/SessionView.tsx",
+      "backend/internal/service/session/workspace_file_paths.go",
+      "backend/internal/service/session/workspace_review.go",
+      "backend/internal/service/session/workspace_file_paths_test.go",
+      "frontend/src/renderer/hooks/useFilesReviewSelection.test.tsx"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 6,
+      "lines": 36,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 22,
+      "costUsd": 0.729547
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "a235f63ffdf2042b26d45188460d263fdb9efaf8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.7687132,
+    "usage": {
+      "input": 38,
+      "output": 14558,
+      "cacheRead": 747062,
+      "cacheWrite": 73431
+    },
+    "calls": 2,
+    "callsWithOutput": 1,
+    "turns": 22,
+    "durationMs": 156842,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.0391662,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "frontend/src/renderer/components/SessionView.tsx",
+        "line": 2448,
+        "title": "The retry loop for cancelled workspace-file fetches never gives up, so an open can hang with no feedback",
+        "topic": "bug",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The loop retries on every CancelledError with no cap. The invalidation at workspace-file-events.ts:150 omits cancelRefetch:false, and the query fn passes the abort signal, so continuous invalidations can keep cancelling the fetch and leave the caller waiting.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/components/SessionView.tsx",
+            "line": 2448
+          },
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/lib/workspace-file-events.ts",
+            "line": 150
+          },
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts",
+            "line": 818
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "frontend/src/renderer/hooks/useFilesReviewSelection.test.tsx",
+        "line": 161,
+        "title": "Changed assertion: confirm `signal` is meant to be part of the history request contract",
+        "topic": "question",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "refuted",
+        "origin": "unknown",
+        "reason": "This is a question, not a defect. The query function already passes signal to the history fetch, so the updated assertion matches working code.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts",
+            "line": 242
+          },
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts",
+            "line": 251
+          },
+          {
+            "snapshot": "head",
+            "path": "frontend/src/renderer/hooks/useFilesReviewSelection.test.tsx",
+            "line": 161
+          }
+        ],
+        "disproof": {
+          "snapshot": "head",
+          "path": "frontend/src/renderer/hooks/useSessionWorkspaceFiles.ts",
+          "line": 840
+        },
+        "outcome": "dropped"
+      }
+    ],
+    "dropped": 1,
+    "inconclusive": 0
+  },
+  "attribution": {
+    "triggers": [],
+    "obligations": [],
+    "evidence": [
+      {
+        "batch": "batch 1/1",
+        "status": "truncated",
+        "selectedSymbols": 2,
+        "omittedSymbols": 0,
+        "noOtherMatches": 0,
+        "callSites": 6,
+        "truncatedEntries": 1,
+        "truncatedByCap": true
+      }
+    ],
+    "squadTasks": [],
+    "candidates": [
+      {
+        "id": "c1",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "bug",
+        "verificationStatus": "supported",
+        "verificationOutcome": "kept",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "c2",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "question",
+        "verificationStatus": "refuted",
+        "verificationOutcome": "dropped",
+        "publicationDisposition": "dropped_refuted"
+      },
+      {
+        "id": "u1",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "consider",
+        "topic": "perf",
+        "verificationStatus": "unverified",
+        "verificationOutcome": "unverified",
+        "publicationDisposition": "published"
+      }
+    ],
+    "verificationReconciliation": {
+      "checked": 2,
+      "droppedFromEntries": 1,
+      "droppedReported": 1,
+      "inconclusiveFromEntries": 0,
+      "inconclusiveReported": 0,
+      "publishedCandidates": 1,
+      "consistent": true
+    }
+  }
+}

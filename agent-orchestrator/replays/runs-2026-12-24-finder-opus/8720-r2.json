@@ -1,0 +1,352 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pull-request` of finder-8720-r2 against base (merge-base 06f399b)",
+    "repository": {
+      "name": "finder-8720-r2"
+    },
+    "base": {
+      "sha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316",
+      "ref": "base"
+    },
+    "head": {
+      "sha": "34b9a0d0e89d7fbae444d6aae6e8cd6ece8feda9",
+      "ref": "pull-request"
+    },
+    "title": "pull-request",
+    "description": "fix(spawn): share one deadline across base resolution and fetch",
+    "author": "ronish"
+  },
+  "engine": {
+    "version": "2.0.0-beta.5"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.336",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/session_manager/manager_test.go",
+      "line": 6104,
+      "severity": "fix",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "New test passes against both the old per-repo budget and a reverted manager",
+      "body": "The test sets `defaultBranchRefreshTimeout = 25ms` and fails only when four resolutions take more than 250ms (manager_test.go:6111, 6122). It cannot tell a shared budget from a per-repo one.\n\n(1) Suppose the manager gave each repository its own 25ms remoteCtx (the per-call budget this PR removes). Four stalls would take about 100ms, which is under 250ms, so the test still passes.\n(2) Suppose manager.go:2237-2242 were reverted to call `refresher.ResolveDefaultBranch`. The fake's `ResolveDefaultBranch` (manager_test.go:1303-1317) never calls `resolveRemoteFunc`. Elapsed time is then about 0, `len(baseRefs)==4` still holds, and the test passes.\n\nThe fake also misrepresents the real adapter. Its comment says \"A lookup that hit the deadline still answers from local refs\" (manager_test.go:1321), and the test expects 4 base refs \"from local refs\". In the real adapter, though, `resolveAutomaticDefault` reaches `resolver.Resolve` only after `Inspect` found no cached HEAD (gitworktree/workspace.go:2061-2069). After a failed live lookup, `Resolve` falls back to the same `cachedRemoteHead` and otherwise returns `ErrUnresolved` (gitdefault/resolver.go:178-193). So a repository whose remote stalls past the shared deadline produces an error, not a base ref.\n\nFix: have the fake record that `ResolveDefaultBranchWithin` was called. Assert that all calls got the same `remoteCtx` deadline, or set the elapsed bound below the number of repos × the timeout. Make the fake return an error when `remoteCtx` expired, as the real adapter does, and assert that the refresh still returns.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "The test only bounds elapsed time at 250ms against a 25ms budget. A per-repo 25ms budget would take about 100ms and still pass. If the manager were reverted to `ResolveDefaultBranch`, the fake would skip `resolveRemoteFunc` entirely and the test would pass in about 0ms. The fake also swallows the deadline error and returns local refs, which the real adapter doesn't do after a failed live lookup.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/session_manager/manager_test.go",
+            "line": 1319
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/session_manager/manager_test.go",
+            "line": 1303
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/session_manager/manager_test.go",
+            "line": 6111
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/session_manager/manager.go",
+            "line": 2237
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/session_manager/manager.go",
+      "line": 2235,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Resolution now runs first under the shared deadline and can leave every fetch with an expired context",
+      "body": "Before this change, each resolution's live lookup had its own `defaultBranchResolutionBudget` (5s). Fetches then got a fresh `defaultBranchRefreshTimeout` (5s), created after the resolution loop. Now `fetchCtx` is created before resolution and passed as `remoteCtx` (manager.go:2235-2241), and the fetch loop reuses it (manager.go:2287).\n\nTake a workspace where one child has no cached `origin/HEAD`, for example a repo set up with `git remote add` + `fetch`. That child goes through `resolver.Resolve`, which runs `ls-remote` and then `git fetch` under `remoteCtx` (gitdefault/resolver.go:151-157). If its remote is slow or offline, it uses the whole 5s. Three things follow:\n(a) Every other uncached child's resolution runs with an expired `remoteCtx` and returns `ErrUnresolved` (resolver.go:175-193). Those repos are dropped from `baseRefs` (manager.go:2251-2258) and resolved again during worktree creation under a new budget (gitworktree/workspace.go:540).\n(b) Every `FetchDefaultBranch` call in the second loop gets an already-expired context. That includes healthy repos with cached HEADs that would have fetched in well under 5s. They fail, a warning is logged, and the session starts on a stale base. Before the change they had their own 5s.\n\nThis is the trade the PR title asks for. Still, one stalled repository now blocks the base refresh of every other repository, where before it only added to latency. Consider reserving part of the budget for fetches, or running the live lookups after (or alongside) the fetches of repos that already resolved locally.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "status": "unverified",
+        "reason": "",
+        "checked": []
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/session_manager/manager.go",
+      "line": 2244,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Comment still says resolution is protected from the shared budget, which is no longer true",
+      "body": "Lines 2244-2246 say that resolving first \"preserves each repository's own inferred origin/HEAD even if an earlier fetch uses the entire shared refresh budget.\" Resolution now shares that same budget (manager.go:2235-2241). An earlier repository's live HEAD lookup can use all of it, and later uncached repositories then fail to resolve (gitdefault/resolver.go:175-193). The comment should describe the new ordering risk, not only the fetch case.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "status": "unverified",
+        "reason": "",
+        "checked": []
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Default-branch resolution's live remote HEAD lookup now uses the manager's shared refresh deadline instead of a 5s budget per repository",
+      "location": "backend/internal/session_manager/manager.go:2235",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/session_manager/manager.go:2235-2264",
+        "backend/internal/session_manager/manager.go:2287-2291",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2058-2077",
+        "backend/internal/gitdefault/resolver.go:139-194",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:537-541",
+        "backend/internal/adapters/workspace/gitworktree/workspace.go:2124-2128",
+        "backend/internal/session_manager/manager.go:2417",
+        "backend/internal/session_manager/manager.go:2452"
+      ],
+      "equivalent_path": "gitworktree ResolveDefaultBranch with its own defaultBranchResolutionBudget (backend/internal/adapters/workspace/gitworktree/workspace.go:192-196); worktree creation's aggregate budget (backend/internal/adapters/workspace/gitworktree/workspace.go:540)",
+      "before_after": "Before: resolution could take N × 5s (one budget per uncached repo), then the fetches got their own fresh 5s. After: one 5s deadline covers both the resolution remote work and the fetches. Local Git reads stay bounded only by the caller's ctx.",
+      "visible_effect": "Spawn waits at most about 5s in the refresh step (the SpawnStepBranchFetch step in the async chat path). Repos whose resolution failed are left out of baseRefs and resolved again during worktree creation under a separate 5s budget, so a spawn's worst-case remote wait is about 10s plus local Git time.",
+      "failure_mode": "If an earlier repo's live lookup expires the shared deadline, later uncached repos return ErrUnresolved and every fetch fails immediately. Both are logged as warnings and the session starts on a stale or later-resolved base.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change gives default-branch resolution and fetch one shared deadline. The wiring is correct: the gitworktree adapter and the router both implement the new port, and the manager uses it when it is available. One finding needs a fix: the new test passes both with a per-repo budget and with the manager change reverted. Its fake also returns local refs where the real adapter returns ErrUnresolved. The other two findings are 'consider'. Resolution now runs first under the shared deadline, so one stalled uncached repo can expire it for every other repo's resolution and fetch. The resolution comment in manager.go is also stale.",
+  "riskMap": {
+    "level": "low",
+    "floor": false,
+    "facts": [],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "backend/internal/session_manager/manager.go",
+        "line": 2235,
+        "why": "Putting resolution and fetch under one deadline caps spawn latency. The cost is that one repository's slow live HEAD lookup can cancel the base refresh of every other repository in the workspace. Someone has to decide whether latency or fresh bases matter more here."
+      }
+    ],
+    "pathReasons": [],
+    "readFirst": [
+      "backend/internal/session_manager/manager.go",
+      "backend/internal/adapters/workspace/gitworktree/workspace.go",
+      "backend/internal/adapters/workspace/router/router.go",
+      "backend/internal/ports/outbound.go",
+      "backend/internal/session_manager/manager_test.go"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 87,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 17,
+      "costUsd": 0.6531072
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "06f399b87ed0bd9bfb0d68708c3dc8b882516316"
+  },
+  "execution": {
+    "costUsdEstimate": 0.6986686,
+    "usage": {
+      "input": 24,
+      "output": 13872,
+      "cacheRead": 458695,
+      "cacheWrite": 74991
+    },
+    "calls": 2,
+    "callsWithOutput": 1,
+    "turns": 17,
+    "durationMs": 166621,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.0455614,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "backend/internal/session_manager/manager_test.go",
+        "line": 6104,
+        "title": "New test passes against both the old per-repo budget and a reverted manager",
+        "topic": "tests",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "The test only bounds elapsed time at 250ms against a 25ms budget. A per-repo 25ms budget would take about 100ms and still pass. If the manager were reverted to `ResolveDefaultBranch`, the fake would skip `resolveRemoteFunc` entirely and the test would pass in about 0ms. The fake also swallows the deadline error and returns local refs, which the real adapter doesn't do after a failed live lookup.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/session_manager/manager_test.go",
+            "line": 1319
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/session_manager/manager_test.go",
+            "line": 1303
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/session_manager/manager_test.go",
+            "line": 6111
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/session_manager/manager.go",
+            "line": 2237
+          }
+        ],
+        "outcome": "kept"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 0
+  },
+  "attribution": {
+    "triggers": [
+      "bounded-wait"
+    ],
+    "obligations": [
+      {
+        "batch": "batch 1/1",
+        "questionId": "bounded-wait",
+        "obligationId": "bounded-wait",
+        "patrolDisposition": "finding"
+      }
+    ],
+    "evidence": [
+      {
+        "batch": "batch 1/1",
+        "status": "truncated",
+        "selectedSymbols": 12,
+        "omittedSymbols": 1,
+        "noOtherMatches": 2,
+        "callSites": 29,
+        "truncatedEntries": 10,
+        "truncatedByCap": true
+      }
+    ],
+    "squadTasks": [],
+    "candidates": [
+      {
+        "id": "c1",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "tests",
+        "verificationStatus": "supported",
+        "verificationOutcome": "kept",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "u1",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "consider",
+        "topic": "bug",
+        "verificationStatus": "unverified",
+        "verificationOutcome": "unverified",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "u2",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "consider",
+        "topic": "docs",
+        "verificationStatus": "unverified",
+        "verificationOutcome": "unverified",
+        "publicationDisposition": "published"
+      }
+    ],
+    "verificationReconciliation": {
+      "checked": 1,
+      "droppedFromEntries": 0,
+      "droppedReported": 0,
+      "inconclusiveFromEntries": 0,
+      "inconclusiveReported": 0,
+      "publishedCandidates": 1,
+      "consistent": true
+    }
+  }
+}

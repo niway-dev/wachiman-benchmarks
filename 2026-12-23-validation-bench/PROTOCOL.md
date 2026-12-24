@@ -1,6 +1,6 @@
 # How a change to Wachiman is tried
 
-Status, 2026-12-23: **built, no change tried yet.** The goal is more High and Critical bugs (P0 and P1) than the other tools.
+Status, 2026-12-24: **in use; `finder-lean` is the first ADOPT.** What to try next is in [NEXT.md](NEXT.md). The goal is more High and Critical bugs (P0 and P1) than the other tools.
 
 | File | What it holds |
 | --- | --- |
@@ -33,6 +33,9 @@ Status, 2026-12-23: **built, no change tried yet.** The goal is more High and Cr
 | `confirm` | other 128 | 777 | 177 | 41.8% | 28.7% | 45.0% | 232 |
 | All | 168 | 1,046 | 227 | 42.7% | 28.8% | 45.9% | 308 |
 
+**Decided by the owner on 2026-12-24.** Ideas are tried on `work`, on Sonnet 5.5 first because a trial costs about $24 instead of $59. `confirm` was used once, for
+`finder-lean` on Opus. It stays closed until one final version holds every change that went on, and then runs on each model whose default would change.
+
 Bugs of `work` can be read to get ideas. Nobody reads the bugs of `confirm`: the script gives counts only.
 
 ## The rules
@@ -47,6 +50,20 @@ Each side is one pass on the same pull requests, compared bug by bug. Intervals 
 | `confirm` | ADOPT, CHEAPER | Cost down 15% or more, the P0+P1 interval stays above -3 points, strict precision falls 3 at most |
 | `confirm` | HARMFUL | The P0+P1 interval is below zero |
 | `confirm` | NOT SHOWN | Anything else. It is not reported as a small gain |
+
+**Against another change.** A change that builds on an adopted one names it: `"against": "finder-lean"` in `changes.json`. That change's
+runs take the baseline's place, with the same rules, model and effort. The same engine and switches twice give NOISE, not a verdict.
+
+**Declared for `code-first` on 2026-12-24, before its first run.** It has to pass the `work` rules against `finder-lean`. The goals it was built
+for, on `work`: at most 1 severe bug fewer in net, cost down 20% or more, and 60% fewer comments on tests, docs and cleanup. It is dropped
+if it loses 3 severe bugs or more in net, or 2 or more because a file was taken for a test or a document. `finder-lean-2` runs next to it: a
+difference that the same engine also gives against itself is noise.
+
+**Another model.** A change names its `"model"`, and `"against"` names a rival on the same model. The rival that starts a model has
+`"isBaseline": true`: `sonnet-5-5-v2` for Sonnet 5.5. The script refuses to compare two models.
+
+**Declared for `sonnet-5-5-code-first` on 2026-12-24, before its first run.** It has to pass the `work` rules against `sonnet-5-5-v2`, the engine Sonnet users have today.
+`sonnet-5-5-finder` failed them on precision alone (-7.7 points, the limit is -3). Its figures are also read next to `sonnet-5-5-finder`: 3 severe bugs fewer in net, or more, drops it.
 
 **Why all bugs filter on `work` and only P0+P1 decide on `confirm`.** `work` has 50 severe bugs, so one is 2 points. A
 simulation gives the chance of proving a real gain with one pass on each side:
@@ -70,7 +87,8 @@ with half the bugs per pull request, the whole filter let 26% through. `confirm`
 - The noise is taken from another benchmark until `repeat`, the first entry of the list, runs the same engine again here.
 - The question breakdown used all 168 pull requests, so `confirm` is unseen for tuning and not for choosing ideas.
 - The labels come from a model. A second labelling of 200 bugs agreed on 81%.
-- Everything is compared with Opus 5.5 at high effort. Another model needs its own baseline.
+- Opus 5.5 and Sonnet 5.5 have a baseline, both at high effort. Another model needs its own. Sonnet's covers `work` only.
+- An idea that wins on one model is not assumed to win on the other: the five questions passed on Opus and not on Sonnet.
 - Both sides review the same prepared input, made by the baseline engine. A change to how the diff is read from git needs its own.
 - Trying many changes on `work` wears it out: a change shaped by its misses proves nothing until `confirm`. Each run on `confirm`
   spends some of it too, which is why changes go there together.
