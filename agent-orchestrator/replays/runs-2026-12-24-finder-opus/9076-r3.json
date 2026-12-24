@@ -1,0 +1,340 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pull-request` of finder-9076-r3 against base (merge-base 9fadf37)",
+    "repository": {
+      "name": "finder-9076-r3"
+    },
+    "base": {
+      "sha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24",
+      "ref": "base"
+    },
+    "head": {
+      "sha": "371e04dd49ec134916e80218e21ab431d7ac5060",
+      "ref": "pull-request"
+    },
+    "title": "pull-request",
+    "description": "fix(devices): record the boot a helper was made for, read before it",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "2.0.0-beta.5"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.336",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "reviewed": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 241,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A hung simctl now blocks or fails the hub start, Android included",
+      "body": "The boot snapshot used to be taken in a background goroutine with its own 30 s deadline from `p.life` (removed lines after 256), so it could never delay or fail the hub. It is now a synchronous `p.currentBoots(ctx)` (line 241) that runs before `p.startHub(ctx, ...)` (line 242), on the same `ctx` and while holding `startMu` (line 193). `p.run` is `process.CommandContext(ctx, ...)` (line 127), so the only limit on `xcrun simctl list` is the caller's deadline: 10 minutes from `devices.Service.startLocked` (backend/internal/devices/service.go:359), and 2 minutes from `reviveHub` (line 558) and `restartHub` (line 1173).\n\nTrigger: on macOS, CoreSimulatorService is wedged or slow to launch, which is a known simctl failure mode. Then `simctl list` hangs until `ctx` expires, and `startHub` gets a context that is already dead and fails. EnsureReady returns an error and the service records `SetupError` (service.go:364), so device support is down for every platform, Android emulators included, even though the boot snapshot is only a best-effort input. If simctl answers just before the deadline, the hub start still waits that long while every other EnsureReady caller queues on `startMu`.\n\nFix: give the snapshot its own short deadline, for example `bctx, cancel := context.WithTimeout(ctx, 15*time.Second); boots := p.currentBoots(bctx); cancel()`. That keeps the read-before-start ordering and stops it from using up the hub start's budget.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "currentBoots(ctx) now runs synchronously at line 241 under startMu, before startHub, using the caller's ctx. The old code did this in a background goroutine with its own 30s deadline. A hung `xcrun simctl list` therefore eats the hub start's budget and can fail EnsureReady. It runs only on darwin, but the failure then affects the whole device service.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 193
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 212
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 241
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 242
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/adapters/device/local/provider.go",
+      "line": 1014,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Is simctl's lastUsedAt already moved when the hub's /api/devices/boot returns?",
+      "body": "`helperBoot` is now read right after `POST /api/devices/boot` succeeds (lines 992-1014). The old code read it after `awaitLiveStream` (line 1037), which was much later. The recorded value is simctl's `lastUsedAt` (line 727 in `unlistedSimulators`).\n\nThe question: can the hub's boot endpoint return before CoreSimulator has written the new `lastUsedAt`? For example, it may start the boot without waiting for the Booted state, or the timestamp may be written slightly after. If so, `helperBoot` is the previous boot's value and is stored at line 1042. Once Boot clears `ownBoots` (line 971), the device service's next `NoteBooted` sees the real new boot as different from the stored one (lines 1105-1110). It then replaces the hub after every AO-initiated simulator boot, which drops every viewer's stream. The new test fakes simctl with a fixed value (toolchain_test.go:926-934), so it cannot catch this.\n\nI did not read the hub's (serve-sim) boot implementation, so I could not confirm whether it waits for `simctl boot` to finish. If it does not wait, read the boot after the boot is confirmed (for example, poll until `lastUsedAt` differs from the value seen before the boot call) but still before the grid start.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "inconclusive",
+        "reason": "The answer depends on whether the hub's boot endpoint (serve-sim) waits for simctl boot to finish and for lastUsedAt to update. That code is outside the repository and I could not check it.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 1014
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "EnsureReady now reads every simulator's boot synchronously, before starting the hub, and stores it under p.mu once the hub is set",
+      "location": "backend/internal/adapters/device/local/provider.go:241",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:126-128",
+        "backend/internal/adapters/device/local/provider.go:192-271",
+        "backend/internal/adapters/device/local/provider.go:1123-1146",
+        "backend/internal/devices/service.go:354-372",
+        "backend/internal/adapters/device/local/provider.go:550-566",
+        "backend/internal/adapters/device/local/provider.go:1150-1182"
+      ],
+      "equivalent_path": "The removed background recordBoots goroutine, which ran after p.hub was set with a 30 s deadline from p.life",
+      "before_after": "Before: hub start → async simctl read, bounded at 30 s and never blocking. After: simctl read on the caller's ctx (up to 10 min or 2 min) → startHub on the same ctx → storeBootsLocked",
+      "visible_effect": "Device setup state (SetupInstalling/SetupReady/SetupError) in devices.Service depends on how long this read takes",
+      "failure_mode": "simctl error → nil map, nothing stored (same as before). simctl hang → uses up ctx, startHub fails, SetupError for all platforms (reported as a finding)",
+      "evidence_checked": true
+    },
+    {
+      "action": "Boot reads the simulator's boot after the hub boot and before the grid start, and records it at the end",
+      "location": "backend/internal/adapters/device/local/provider.go:1012-1015",
+      "status": "open",
+      "evidence": [
+        "backend/internal/adapters/device/local/provider.go:954-1046",
+        "backend/internal/adapters/device/local/provider.go:1097-1119",
+        "backend/internal/adapters/device/local/provider.go:695-735"
+      ],
+      "equivalent_path": "The removed recordBoots(recordCtx, device.ID) after restoreQuality, with a detached 15 s deadline",
+      "before_after": "Before: the boot was read after awaitLiveStream/restoreQuality, so an outside reboot during that window was taken as the helper's boot. After: it is read before the helper is made and stored at the end",
+      "visible_effect": "Whether a later NoteBooted replaces the hub, which makes every viewer reconnect",
+      "failure_mode": "simctl failure → helperBoot empty, nothing recorded. If lastUsedAt has not moved yet when the hub's boot returns, the stale boot is recorded and causes a spurious hub replacement (reported as a question)",
+      "open_question": "Does the hub's /api/devices/boot wait until simctl reports the simulator booted, with lastUsedAt updated, before it returns?",
+      "candidates": [
+        "serve-sim hub boot handler (vendored npm tool, not in this repository)"
+      ],
+      "evidence_checked": true
+    }
+  ],
+  "summary": "This change records each simulator's boot from a reading taken before its helper is made, both at hub start and in Boot, instead of after. That closes the window where an outside reboot was recorded as the helper's own boot, and the new test checks that case.\n\n1. **Fix: a hung simctl can now take down device setup.** At hub start, EnsureReady used to read the boots in the background with its own 30 s limit. It now reads them synchronously, before the hub starts and on the same context. If simctl hangs (for example, a wedged CoreSimulatorService), that read uses up the setup deadline: 10 minutes at first start, 2 minutes on a revive or restart. The hub start then fails and device support goes to an error state for every platform, Android included. A short deadline of its own on that read would fix it.\n2. **Question: is the boot read too early in Boot?** It is now taken right after the hub's boot call returns, much earlier than before. If simctl's lastUsedAt has not moved by then, the stored boot is the previous one. The next check would then restart the hub after every boot AO itself starts, and every viewer would reconnect. I couldn't confirm this because the hub's boot code isn't in this repository.",
+  "riskMap": {
+    "level": "low",
+    "floor": false,
+    "facts": [],
+    "judgement": [],
+    "pathReasons": [],
+    "readFirst": [
+      "backend/internal/adapters/device/local/provider.go",
+      "backend/internal/adapters/device/local/toolchain_test.go"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 2,
+      "lines": 106,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 15,
+      "costUsd": 0.45578080000000004
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "9fadf374fc63d8b5808759cdfdb6bd249ed8bc24"
+  },
+  "execution": {
+    "costUsdEstimate": 0.5019725,
+    "usage": {
+      "input": 16,
+      "output": 10313,
+      "cacheRead": 223126,
+      "cacheWrite": 59443
+    },
+    "calls": 2,
+    "callsWithOutput": 1,
+    "turns": 15,
+    "durationMs": 123424,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.0461917,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "backend/internal/adapters/device/local/provider.go",
+        "line": 241,
+        "title": "A hung simctl now blocks or fails the hub start, Android included",
+        "topic": "bug",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "currentBoots(ctx) now runs synchronously at line 241 under startMu, before startHub, using the caller's ctx. The old code did this in a background goroutine with its own 30s deadline. A hung `xcrun simctl list` therefore eats the hub start's budget and can fail EnsureReady. It runs only on darwin, but the failure then affects the whole device service.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 193
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 212
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 241
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 242
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "backend/internal/adapters/device/local/provider.go",
+        "line": 1014,
+        "title": "Is simctl's lastUsedAt already moved when the hub's /api/devices/boot returns?",
+        "topic": "question",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "inconclusive",
+        "origin": "unknown",
+        "reason": "The answer depends on whether the hub's boot endpoint (serve-sim) waits for simctl boot to finish and for lastUsedAt to update. That code is outside the repository and I could not check it.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 1014
+          }
+        ],
+        "outcome": "degraded"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 1
+  },
+  "attribution": {
+    "triggers": [],
+    "obligations": [],
+    "evidence": [
+      {
+        "batch": "batch 1/1",
+        "status": "truncated",
+        "selectedSymbols": 12,
+        "omittedSymbols": 9,
+        "noOtherMatches": 1,
+        "callSites": 30,
+        "truncatedEntries": 10,
+        "truncatedByCap": true
+      }
+    ],
+    "squadTasks": [],
+    "candidates": [
+      {
+        "id": "c1",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "bug",
+        "verificationStatus": "supported",
+        "verificationOutcome": "kept",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "c2",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "question",
+        "verificationStatus": "inconclusive",
+        "verificationOutcome": "degraded",
+        "publicationDisposition": "inconclusive_section"
+      }
+    ],
+    "verificationReconciliation": {
+      "checked": 2,
+      "droppedFromEntries": 0,
+      "droppedReported": 0,
+      "inconclusiveFromEntries": 1,
+      "inconclusiveReported": 1,
+      "publishedCandidates": 2,
+      "consistent": true
+    }
+  }
+}

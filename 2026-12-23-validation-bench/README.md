@@ -133,6 +133,47 @@ marker is the first line of each file.
 | [comments.tsv](results/opus-5-5-high/comments.tsv) | 627 comments: severity, matched or not, and Neon's verdict on the 60 it judged |
 | [pull-requests.tsv](results/opus-5-5-high/pull-requests.tsv) | 168 reviews: size, batches, bugs, comments, cost, minutes |
 
+## The first change adopted: one reader with five questions
+
+`finder-lean` is one reader over the whole change, asked five open questions, with the verifier and without lead or
+specialists. It is the first change that reached ADOPT on the 128 pull requests nobody read
+([Work](results/finder-lean-work.md), [Confirm](results/finder-lean-confirm.md)). The switch is not on by default in any release.
+
+| Confirm, 128 pull requests, Opus 5.5 high, one pass each side | Before | After |
+| --- | --- | --- |
+| P0+P1 bugs found | 74 of 177 (41.8%) | 98 of 177 (55.4%) |
+| All bugs found | 223 of 777 | 316 of 777 |
+| Strict precision | 45.0% | 46.1% |
+| Cost per review | $1.82 | $1.38 |
+| Comments | 478 | 661 |
+
+It gains most where the bug is in another place (`other_place`, +19.7 points) and where old behaviour is lost (`lost_behaviour`,
++19.6). No gain is shown for `external_contract`, `stale_state` or `concurrency`: their intervals include zero.
+
+**Second reading, declared before the run:** the same comments without the topics `tests`, `docs` and `cleanup`. That removes 133
+of 661 comments, no P0+P1 bug and at most 20 minor ones, and strict precision goes from 46.1% to 54.0%.
+
+### Half of the diff is tests and documents, and no serious bug was found there
+
+By the kind of file each comment sits on (`scripts/by_file_kind.py finder-lean`):
+
+| Group | Files | Share of the diff | Comments | Match a bug | P0+P1 found | Other bugs found |
+| --- | --- | --- | --- | --- | --- | --- |
+| Work | Code | 54% | 166 | 93 | 32 | 69 |
+| Work | Tests | 42% | 24 | 1 | 0 | 1 |
+| Work | Documents | 4% | 6 | 1 | 0 | 1 |
+| Confirm | Code | 47% | 559 | 289 | 98 | 202 |
+| Confirm | Tests | 38% | 83 | 13 | 0 | 13 |
+| Confirm | Documents | 16% | 19 | 3 | 0 | 3 |
+
+All 130 serious bugs found were reported on a code file. The five questions are asked over every file today, so the next idea is to ask
+them over the code only (`code-first`). What this does not show: how much of the cost goes to tests and documents (their share of
+the diff is not their share of the cost), and whether reading a test helps the reader find a bug in the code. That is why
+`code-first` still lets the reader open them, and why it needs its own trial.
+
+On another set, 24 reviews of agent-orchestrator, the same engine is compared with CodeRabbit:
+[agent-orchestrator](../agent-orchestrator/README.md#the-five-questions-on-the-same-events-2026-12-24).
+
 ## Trying a change
 
 [PROTOCOL.md](PROTOCOL.md) says how a change to the engine is tried on part of this set, and [CHANGES.md](CHANGES.md) lists the

@@ -1,0 +1,708 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pull-request` of finder-9086-r1 against base (merge-base 707eeff)",
+    "repository": {
+      "name": "finder-9086-r1"
+    },
+    "base": {
+      "sha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4",
+      "ref": "base"
+    },
+    "head": {
+      "sha": "a4542d6c630184148510fd43d2a3a83eb7d32b87",
+      "ref": "pull-request"
+    },
+    "title": "pull-request",
+    "description": "fix(devices): power off a simulator AO started once its session ends",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "2.0.0-beta.5"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.336",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "reviewed": [
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 331,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A partial device list makes retireParked forget a simulator that is still running",
+      "body": "retireParked calls `s.cfg.Provider.List(ctx)` (line 331) and treats a parked device missing from that list as off: `running` stays false (lines 341-347), then the device is dropped from `owned` and `parked` and saved (lines 353-354, 362), with no shutdown (line 364). The local provider's `List` (`backend/internal/adapters/device/local/provider.go:596-599`) throws away the per-platform failure map from `listReport` and still succeeds when one platform's listing failed: an iOS error from the hub or from `simctl list` (provider.go:640-644, 652-655) only lands in `failed`, and the simulators that listing would have returned are simply missing. This happens most often right after a daemon restart, because a fresh hub lists only devices it booted itself, so a running simulator then shows up only through `simctl` (provider.go:669-672).\n\nHow it fails: s-1 ended, A is parked and running, and `simctl` errors once during the reaper pass. A is missing from the list, so it is forgotten for good: nothing is shut down and nothing is retried. The simulator AO started keeps running and is no longer recorded as AO's, which is the exact leak this PR sets out to fix. `releaseIfGone` (service.go:897-903) already avoids this by using `ports.DevicePlatformLister.ListPlatform`, with the comment \"A list where the device's own platform failed ... says nothing about whether the device exists\". Fix: list each ended device's platform through `ListPlatform` when the provider has it, and keep the device parked when that platform's listing failed. Forget it only when a clean listing shows it off or absent.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "retireParked uses Provider.List, which discards listReport's per-platform failure map. If simctl fails, a running parked simulator is absent from the list, so `running` stays false and it is dropped from owned and parked without a shutdown. releaseIfGone already uses ListPlatform to avoid this.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 331
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 341
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 596
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 652
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 899
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 643,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A reopen that boots a stopped device does not record it as AO's, so it is never powered off",
+      "body": "The doc change (device.md:77) and the Close comment (service.go:1119-1121) promise that a simulator AO started is powered off when its session ends. Ownership is recorded only on the fresh-open path, `if !wasBooted { s.owned[key] = true }` (service.go:757-759). The reopen path boots the listed device (lines 635-641). When that device is stopped, `Boot` starts it (provider.go:938 `startedHere := !device.Booted`). `confirmReopen` (lines 856-885) then writes the lease without ever touching `s.owned`.\n\nHow it fails: a session leases a simulator the user already had running (`wasBooted`, so it is not owned). The user shuts it down in Xcode, and the session runs `ao device open` again, so AO boots it. When the session ends, `finishRelease` sees `!s.owned[key]` and takes the default branch (lines 252-253), so nothing is parked and the simulator AO just booted keeps running for nobody. Fix: in `confirmReopen`, mark the key as owned when the listed device was not booted and the boot started it. My medium confidence comes from one premise: I assumed the hub listing reports such a device with `Booted=false` after the user's shutdown.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "supported",
+        "reason": "Ownership is set only in the fresh Open path (`if !wasBooted`). confirmReopen rewrites the lease without touching s.owned, even when s.boot started a device that was stopped. When the session ends, the simulator is neither parked nor retired.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 641
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 757
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 856
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 882
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "outside"
+    },
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 295,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "One retire pass can hold up the reaper for 2 minutes and delay freeing leases of ended sessions",
+      "body": "`reap` now runs `retireParked` on the reaper goroutine itself, bounded by `retireTimeout = 2 * time.Minute` (line 164). That one bound covers the session lookups, `List` and every sequential `Shutdown` (lines 323-384). While a shutdown hangs, the ticker keeps dropping ticks and `pruneEnded` (line 291) does not run, so the leases of other sessions that ended in the meantime are not freed. Without a Status or Open call to trigger `pruneEnded`, freeing a lease can take about 2.5 minutes. device.md:76-77 promises \"releases its device automatically within half a minute\", and New's comment says the same (service.go:273-274). Suggested fix: run retireParked on its own goroutine with a single-flight guard, or give each Shutdown a shorter per-device timeout.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c3",
+        "status": "supported",
+        "reason": "reap runs retireParked synchronously after pruneEnded, with a 2-minute bound covering sequential Shutdowns. A hung shutdown blocks the next pruneEnded tick. Status and Open also call pruneEnded, so the delay only applies when neither is called.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 291
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 295
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 296
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/leasestore.go",
+      "line": 89,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Devices released before the upgrade stay owned but are never parked, so they are never retired",
+      "body": "A device lands in `parked` only through `finishRelease` (service.go:247-251) or from a `parked` record in leases.json. A leases.json written by the previous daemon has `owned` entries and no `parked` entries. So an owned simulator that is idle and running at upgrade time, released warm before the upgrade, stays in `owned` (loaded at leasestore.go:86-88) and never enters `parked` (lines 89-95). It is never powered off, even though the session that released it has ended. It is only retired after some later session takes it and releases it. A one-time migration could fix this: on load, park owned idle devices that no lease holds under a sentinel session that counts as ended. Otherwise, mention the gap in the PR.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c4",
+        "status": "supported",
+        "reason": "loadLeases only fills parked from file.Parked. Owned entries written by an older daemon get no parked record, so idle running owned devices are never retired until a later session takes and releases them.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/leasestore.go",
+            "line": 86
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/leasestore.go",
+            "line": 89
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/leasestore.go",
+            "line": 94
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "backend/internal/devices/service.go",
+      "line": 795,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "low",
+      "title": "A false Booted=false from the Android listing drops ownership of a running emulator",
+      "body": "`forgetStoppedLocked` (line 795) and `retireParked` (line 344) both trust `Booted=false` to mean the device is off. The local provider's `unlistedEmulators` reports an AVD the hub does not know as stopped (`ID=name`, `Booted=false`) whenever `runningAVDs` finds no serial for it (provider.go:741-748). `runningAVDs` returns nil without any error when `adb devices` fails (provider.go:756-758). After a daemon restart, a fresh hub does not list the emulator it booted before, so a single failed `adb devices` makes a running AO emulator look stopped. AO then drops its ownership (and its parked record) and never powers it off. I did not confirm whether the restarted hub still lists emulators booted under the previous hub.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c5",
+        "status": "inconclusive",
+        "reason": "The mechanism is real: runningAVDs returns nil on an adb error, and unlistedEmulators then reports the AVD as Booted=false. It only misfires if the restarted hub does not list the emulator itself. That is unconfirmed, and the candidate says so.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 735
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 742
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 756
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 795
+          }
+        ]
+      },
+      "tier": "Nit",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Reaper powers off parked devices whose session ended (retireParked)",
+      "location": "backend/internal/devices/service.go:306",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:331-335",
+        "backend/internal/devices/service.go:341-366",
+        "backend/internal/devices/service.go:367-383",
+        "backend/internal/adapters/device/local/provider.go:596-599",
+        "backend/internal/adapters/device/local/provider.go:640-660",
+        "backend/internal/devices/service.go:897-903"
+      ],
+      "equivalent_path": "Close(..., shutdown=true) -> finishRelease -> Provider.Shutdown; Open rollback shutdown at service.go:711-717; releaseIfGone platform-scoped listing",
+      "before_after": "Before: devices kept running after their session ended. After: an owned, parked device whose session is gone is listed and shut down under its current serial; one that is absent or not booted from the list is forgotten.",
+      "visible_effect": "Simulator/emulator window closes about one reaper tick (30s) after the session ends; logged at Info/Warn.",
+      "failure_mode": "List error: devices stay parked (Debug log). Shutdown error: device re-parked and retried next pass. Partial list (one platform failed): device is absent from the list and forgotten without a shutdown. That last case is reported as a finding.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Bound on one retire pass",
+      "location": "backend/internal/devices/service.go:295",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:162-164",
+        "backend/internal/devices/service.go:282-300",
+        "backend/internal/adapters/device/local/provider.go:1057-1064",
+        "backend/internal/adapters/device/local/provider.go:1262-1284"
+      ],
+      "equivalent_path": "pruneEnded pass bounded by reapEvery (service.go:290)",
+      "before_after": "Before: the reaper pass waited at most reapEvery. After: an extra pass of up to retireTimeout (2 min) runs on the same goroutine.",
+      "visible_effect": "While a shutdown hangs, freeing leases in the background is delayed by up to 2 minutes.",
+      "failure_mode": "The ctx deadline covers the session lookups, List and every sequential Shutdown. Devices after a hung shutdown get a cancelled ctx and are re-parked for the next pass. Provider.Shutdown has no own timeout beyond that ctx (hubJSON/hubRaw).",
+      "evidence_checked": true
+    },
+    {
+      "action": "Daemon exit while retireParked is mid-shutdown",
+      "location": "backend/internal/devices/service.go:367",
+      "status": "closed",
+      "evidence": [
+        "backend/internal/devices/service.go:1314-1319",
+        "backend/internal/devices/service.go:368-378"
+      ],
+      "equivalent_path": "Service.Shutdown cancels reaper and closes provider",
+      "before_after": "stopReaper cancels the ctx, but Shutdown() does not wait for the reaper goroutine before calling Provider.Close.",
+      "failure_mode": "An in-flight Shutdown fails, so the device is re-parked and saved, and the next daemon retries it. State stays consistent.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The PR records the devices AO booted, keyed by the session that last held them, and saves that record in leases.json. The reaper then powers a device off once its session has ended and no other session has taken it. The hand-offs from finishRelease and Open and the re-checks under the lock look correct. The main defect: retireParked uses the provider's lenient `List`, so when one platform's listing partly fails, a running simulator is silently forgotten instead of shut down. `releaseIfGone` avoids this by using `ListPlatform`. A smaller gap: a reopen that boots a stopped device never marks it as AO's. Also noted: one retire pass can stall the reaper for 2 minutes, and owned devices released before the upgrade are never retired.",
+  "riskMap": {
+    "level": "high",
+    "floor": false,
+    "facts": [
+      {
+        "kind": "irreversible",
+        "path": "backend/internal/devices/service.go",
+        "line": 367,
+        "why": "The background reaper now shuts down simulators and emulators on its own, without the user asking, based on session lookups and a device list."
+      },
+      {
+        "kind": "data-migration",
+        "path": "backend/internal/devices/leasestore.go",
+        "line": 43,
+        "why": "leases.json gets a new `parked` array, and older files without it load as having nothing parked."
+      }
+    ],
+    "judgement": [
+      {
+        "kind": "tradeoff",
+        "path": "backend/internal/devices/service.go",
+        "line": 243,
+        "why": "`ao device close` without --shutdown now keeps the device on only until the releasing session ends, and a device AO booted that the user kept using after release is powered off; whether that matches what users expect is a product call."
+      }
+    ],
+    "pathReasons": [],
+    "readFirst": [
+      "backend/internal/devices/service.go",
+      "backend/internal/devices/leasestore.go",
+      "backend/internal/devices/service_test.go",
+      "backend/internal/devices/leasestore_test.go",
+      "backend/internal/skillassets/using-ao/commands/device.md"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 577,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 13,
+      "costUsd": 0.8218466
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "707eeff96e6640f0c8a3f4f40e495b1a6c894ec4"
+  },
+  "execution": {
+    "costUsdEstimate": 0.926855,
+    "usage": {
+      "input": 26,
+      "output": 17454,
+      "cacheRead": 699047,
+      "cacheWrite": 108574
+    },
+    "calls": 2,
+    "callsWithOutput": 1,
+    "turns": 13,
+    "durationMs": 205913,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.1050084,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "backend/internal/devices/service.go",
+        "line": 331,
+        "title": "A partial device list makes retireParked forget a simulator that is still running",
+        "topic": "bug",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "retireParked uses Provider.List, which discards listReport's per-platform failure map. If simctl fails, a running parked simulator is absent from the list, so `running` stays false and it is dropped from owned and parked without a shutdown. releaseIfGone already uses ListPlatform to avoid this.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 331
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 341
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 596
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 652
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 899
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "backend/internal/devices/service.go",
+        "line": 643,
+        "title": "A reopen that boots a stopped device does not record it as AO's, so it is never powered off",
+        "topic": "bug",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "Ownership is set only in the fresh Open path (`if !wasBooted`). confirmReopen rewrites the lease without touching s.owned, even when s.boot started a device that was stopped. When the session ends, the simulator is neither parked nor retired.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 641
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 757
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 856
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 882
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c3",
+        "path": "backend/internal/devices/service.go",
+        "line": 295,
+        "title": "One retire pass can hold up the reaper for 2 minutes and delay freeing leases of ended sessions",
+        "topic": "bug",
+        "severity": "consider",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "reap runs retireParked synchronously after pruneEnded, with a 2-minute bound covering sequential Shutdowns. A hung shutdown blocks the next pruneEnded tick. Status and Open also call pruneEnded, so the delay only applies when neither is called.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 291
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 295
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 296
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c4",
+        "path": "backend/internal/devices/leasestore.go",
+        "line": 89,
+        "title": "Devices released before the upgrade stay owned but are never parked, so they are never retired",
+        "topic": "bug",
+        "severity": "consider",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "loadLeases only fills parked from file.Parked. Owned entries written by an older daemon get no parked record, so idle running owned devices are never retired until a later session takes and releases them.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/leasestore.go",
+            "line": 86
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/leasestore.go",
+            "line": 89
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/leasestore.go",
+            "line": 94
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c5",
+        "path": "backend/internal/devices/service.go",
+        "line": 795,
+        "title": "A false Booted=false from the Android listing drops ownership of a running emulator",
+        "topic": "bug",
+        "severity": "consider",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "inconclusive",
+        "origin": "unknown",
+        "reason": "The mechanism is real: runningAVDs returns nil on an adb error, and unlistedEmulators then reports the AVD as Booted=false. It only misfires if the restarted hub does not list the emulator itself. That is unconfirmed, and the candidate says so.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 735
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 742
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/adapters/device/local/provider.go",
+            "line": 756
+          },
+          {
+            "snapshot": "head",
+            "path": "backend/internal/devices/service.go",
+            "line": 795
+          }
+        ],
+        "outcome": "degraded"
+      }
+    ],
+    "dropped": 0,
+    "inconclusive": 1
+  },
+  "attribution": {
+    "triggers": [
+      "bounded-wait"
+    ],
+    "obligations": [
+      {
+        "batch": "batch 1/1",
+        "questionId": "bounded-wait",
+        "obligationId": "bounded-wait",
+        "patrolDisposition": "finding"
+      }
+    ],
+    "evidence": [
+      {
+        "batch": "batch 1/1",
+        "status": "truncated",
+        "selectedSymbols": 12,
+        "omittedSymbols": 27,
+        "noOtherMatches": 3,
+        "callSites": 27,
+        "truncatedEntries": 9,
+        "truncatedByCap": true
+      }
+    ],
+    "squadTasks": [],
+    "candidates": [
+      {
+        "id": "c1",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "bug",
+        "verificationStatus": "supported",
+        "verificationOutcome": "kept",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "c2",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "bug",
+        "verificationStatus": "supported",
+        "verificationOutcome": "kept",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "c3",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "consider",
+        "topic": "bug",
+        "verificationStatus": "supported",
+        "verificationOutcome": "kept",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "c4",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "consider",
+        "topic": "bug",
+        "verificationStatus": "supported",
+        "verificationOutcome": "kept",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "c5",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "consider",
+        "topic": "bug",
+        "verificationStatus": "inconclusive",
+        "verificationOutcome": "degraded",
+        "publicationDisposition": "published"
+      }
+    ],
+    "verificationReconciliation": {
+      "checked": 5,
+      "droppedFromEntries": 0,
+      "droppedReported": 0,
+      "inconclusiveFromEntries": 1,
+      "inconclusiveReported": 1,
+      "publishedCandidates": 5,
+      "consistent": true
+    }
+  }
+}

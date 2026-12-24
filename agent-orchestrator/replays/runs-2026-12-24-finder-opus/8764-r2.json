@@ -1,0 +1,451 @@
+{
+  "format": "wachiman.review-result/2",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `pull-request` of finder-8764-r2 against base (merge-base 6faac3c)",
+    "repository": {
+      "name": "finder-8764-r2"
+    },
+    "base": {
+      "sha": "6faac3c37b020d21738c6af6ae018724866d3a8d",
+      "ref": "base"
+    },
+    "head": {
+      "sha": "3b6f51b691fe5fd964b4c4357e34beafa9ad4215",
+      "ref": "pull-request"
+    },
+    "title": "pull-request",
+    "description": "fix(mobile): never restore a page over one the user moved to\nfix(mobile): hold the update screen during onboarding and pairing\nfix(mobile): keep root-level sheets out of the page restored after an update\nfix(mobile): compare whole routes when restoring; hide the update screen's hidden half from VoiceOver",
+    "author": "Prasad-D-Ware"
+  },
+  "engine": {
+    "version": "2.0.0-beta.5"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.336",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "default",
+    "mode": "patrol"
+  },
+  "coverage": {
+    "expected": [
+      "packages/mobile/lib/UpdateRouteKeeper.tsx",
+      "packages/mobile/lib/UpdateScreen.a11y.source.test.ts",
+      "packages/mobile/lib/UpdateScreen.tsx",
+      "packages/mobile/lib/UpdatesManager.tsx",
+      "packages/mobile/lib/updateResume.test.ts",
+      "packages/mobile/lib/updateResume.ts",
+      "packages/mobile/lib/updates.test.ts",
+      "packages/mobile/lib/updates.ts"
+    ],
+    "reviewed": [
+      "packages/mobile/lib/updateResume.ts",
+      "packages/mobile/lib/UpdateRouteKeeper.tsx",
+      "packages/mobile/lib/updates.ts",
+      "packages/mobile/lib/UpdatesManager.tsx",
+      "packages/mobile/lib/UpdateScreen.tsx",
+      "packages/mobile/lib/updateResume.test.ts",
+      "packages/mobile/lib/updates.test.ts",
+      "packages/mobile/lib/UpdateScreen.a11y.source.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/mobile/lib/updates.ts",
+      "line": 91,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "isSetupRoute misses manual connect and pairing's name sheet, so the update screen still opens in the middle of pairing",
+      "body": "`isSetupRoute` only matches `/onboarding` and `/pair`. But pairing does not stay on `/pair`. `app/_layout.tsx:267-270` says \"Pairing is two pages ... the scanner, then the manual form over it\" (`connect`). `app/pair.tsx:436` pushes `connectRoute(...)`, and `app/connect.tsx:14-15` describes itself as \"Manual pairing\". During a scan, `pair.tsx:239-241` pushes `sheets/machine-name` and waits on an in-memory `onSelect` promise for the result.\n\nWhat goes wrong: an update finishes downloading while the user is on `/pair`, so the offer is held. The user then taps \"connect manually\", or the scan reaches the name step. The pathname changes to `/connect` or `/sheets/machine-name`, the effect at `UpdatesManager.tsx:27-32` runs again, `shouldOfferUpdate` returns true, and the update screen covers the pairing form or the name sheet. If they tap Restart, the pairing still waiting on `chooseName` is lost. The PR promises to \"hold the update screen during onboarding and pairing\". Note also that `updateResume.ts:30-41` calls `/connect` one of \"the setup screens\", yet this list leaves it out.\n\nFix: add `/connect` to the regex. Also hold the offer while the machine-name sheet is open from pairing: either match `/sheets/machine-name`, or track a \"pairing in progress\" flag instead of matching the pathname. The `onForeground` check at `UpdatesManager.tsx:46` uses the same helper, so it gets the fix too.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c1",
+        "status": "supported",
+        "reason": "isSetupRoute only matches /onboarding and /pair. pair.tsx:436 pushes the connect route, and updateResume.ts classes /connect as a setup screen (TRANSIENT). On /connect the offer is no longer held.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/updates.ts",
+            "line": 91
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/updateResume.ts",
+            "line": 40
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/app/pair.tsx",
+            "line": 436
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/mobile/lib/UpdateRouteKeeper.tsx",
+      "line": 44,
+      "severity": "fix",
+      "topic": "question",
+      "confidence": "low",
+      "title": "Landing is captured before PushManager re-routes the cold-start notification, so the stale page now wins (\"drop\") instead of being replaced",
+      "body": "`landing` is fixed on the first render after `navState.key` exists (line 44). Navigations that start in that same render but finish later are not counted as part of the landing. `PushManager.tsx:103-114` starts at exactly that moment: it calls `Notifications.getLastNotificationResponseAsync()` and then `await findHost(...)` (line 139), and only after that calls `router.navigate(destination)` (line 158). Meanwhile this keeper waits for `takeResumeRoute()` (`updateResumeStore.ts:38-46`, an AsyncStorage get plus remove). Both are similar-sized async reads, so either can finish first.\n\nThe docstring (`updateResume.ts:89-92`) and the old code both treat \"the reload reopens a notification tapped long before\" as the case to *replace*. Here is how the new code handles it:\n- PushManager navigates first: `current` is `/session/old?...` and `landing` is `/`, so `restoreAction` returns \"drop\" (`updateResume.ts:97`). The stale notification page stays and the page the user was on is lost.\n- The keeper resolves first: it pushes the saved page, then PushManager navigates the stale page on top of it.\n\nThe old code waited for `config` before acting, which usually came after the push routing, and then replaced the stale page. This PR removes that wait and adds \"drop\", so the main case it was built for now fails silently.\n\nWhat I could not confirm: that `getLastNotificationResponseAsync` still returns the old response after `Updates.reloadAsync()`. The comment at `UpdateRouteKeeper.tsx:15-16` claims a stale reopen happens, but `+native-intent` deep links resolve before the first render, so it may not be this path. If it is, the restore needs to know about navigation the app makes itself, not only navigation the user makes. For example, have PushManager skip its cold-start replay when a resume record exists, or tell the keeper that a navigation was automatic.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "candidateId": "c2",
+        "status": "inconclusive",
+        "reason": "The race depends on timing between PushManager's cold-start replay and the AsyncStorage read, and on whether the stale response is replayed after a reload. The candidate says it could not confirm that either.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/UpdateRouteKeeper.tsx",
+            "line": 44
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/updateResume.ts",
+            "line": 97
+          }
+        ]
+      },
+      "tier": "Important",
+      "priority": "could",
+      "rank": 40,
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/mobile/lib/UpdatesManager.tsx",
+      "line": 46,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "A foreground re-prompt skipped on a setup route is never shown again after the user leaves",
+      "body": "When `onForeground` returns \"prompt\" (the user put the update off and has been away a while) while the pathname is `/onboarding` or `/pair`, line 46 skips `showUpdateReady()`. Nothing schedules it for later. The pathname effect at lines 27-32 cannot pick it up, because `lastOffered.current` already equals this `updateId` (set at line 30 on the first offer), so `shouldOfferUpdate` returns false once the user leaves. The re-offer is lost until the next long background. The comment at lines 21-22 says an offer \"is offered as soon as the user leaves\", but that only holds for a newly downloaded update. If the deferral should apply here too, record a pending re-prompt flag and fire it from the pathname effect when `isSetupRoute` turns false.",
+      "sources": [
+        {
+          "call": "patrol",
+          "provider": "claude-code",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "origin": "unknown",
+      "verification": {
+        "status": "unverified",
+        "reason": "",
+        "checked": []
+      },
+      "tier": "Nit",
+      "priority": "should",
+      "rank": 70,
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Restore the saved page as soon as navigation is ready (no longer waiting for config), dropping it if the route changed since the landing",
+      "location": "packages/mobile/lib/UpdateRouteKeeper.tsx:40-51",
+      "status": "open",
+      "evidence": [
+        "packages/mobile/lib/UpdateRouteKeeper.tsx:44",
+        "packages/mobile/lib/updateResume.ts:96-100",
+        "packages/mobile/lib/PushManager.tsx:103-114",
+        "packages/mobile/lib/PushManager.tsx:139-158",
+        "packages/mobile/lib/updateResumeStore.ts:38-46"
+      ],
+      "equivalent_path": "PushManager cold-start notification routing, which also navigates once navState.key exists",
+      "before_after": "Before: waited for saved and config, then compared only the path and pushed or replaced. After: landing is captured at the first nav-ready render; the saved page is pushed or replaced only if the current href still equals the landing, otherwise dropped.",
+      "visible_effect": "After an OTA restart the user is put back on the saved page, unless something navigated first. In that case they stay where that navigation put them.",
+      "failure_mode": "If PushManager's async replay of the last notification navigates before takeResumeRoute resolves, the restore is dropped and the stale notification page stays. If it navigates after, it lands on top of the restored page.",
+      "open_question": "Does Notifications.getLastNotificationResponseAsync return the pre-reload response after Updates.reloadAsync, so that PushManager re-navigates on every OTA restart?",
+      "candidates": [
+        "packages/mobile/lib/PushManager.tsx",
+        "packages/mobile/node_modules/expo-notifications"
+      ],
+      "evidence_checked": true
+    },
+    {
+      "action": "Hold the update screen while the pathname is a setup route and offer it when the user leaves",
+      "location": "packages/mobile/lib/UpdatesManager.tsx:27-32",
+      "status": "closed",
+      "evidence": [
+        "packages/mobile/lib/updates.ts:90-92",
+        "packages/mobile/lib/updates.ts:101-108",
+        "packages/mobile/app/_layout.tsx:267-270",
+        "packages/mobile/app/pair.tsx:239-241",
+        "packages/mobile/app/pair.tsx:436",
+        "packages/mobile/app/connect.tsx:14-15"
+      ],
+      "equivalent_path": "onForeground prompt path at UpdatesManager.tsx:45-46",
+      "before_after": "Before: offered whenever isUpdatePending and the id was not yet offered. After: also requires that the pathname is not /onboarding or /pair, and re-checks on every pathname change.",
+      "visible_effect": "The update screen appears when the user leaves /onboarding or /pair, including when they move into /connect or the machine-name sheet, which are still part of pairing.",
+      "failure_mode": "The offer is shown over manual connect or the name sheet during pairing. A foreground re-prompt skipped on a setup route is never re-shown.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "I found three problems and one test change to confirm, all in the update and restore logic:\n\n- **Update screen during pairing (fix, high):** `isSetupRoute` (`packages/mobile/lib/updates.ts:91`) only covers `/onboarding` and `/pair`. Pairing continues on `/connect` and the machine-name sheet, so the screen can still open in the middle of pairing, and a Restart there loses the pairing that is still waiting for the name.\n- **Restore can lose to a stale notification page (fix, medium):** `UpdateRouteKeeper` fixes the landing route at the first nav-ready render (`packages/mobile/lib/UpdateRouteKeeper.tsx:44`). PushManager's replay of the last notification navigates after that, asynchronously. If it finishes first, the restore is dropped and the stale page stays. If it finishes second, it lands on top of the restored page. The old code replaced the stale page in this case. I could not confirm that the notification replay actually happens after `reloadAsync`.\n- **Lost foreground re-prompt (consider):** a re-prompt skipped while on a setup route is never shown again after the user leaves (`packages/mobile/lib/UpdatesManager.tsx:46`).\n- **Test expectation reversed (fix, question):** the old \"none\" case for a session path without `hostId` versus a saved one with it now returns \"replace\". The PR body suggests this is deliberate; please confirm and pin it with an assertion.\n\nThe VoiceOver changes in `UpdateScreen.tsx` and the new root-level sheet routes in the transient list look right.",
+  "riskMap": {
+    "level": "low",
+    "floor": false,
+    "facts": [],
+    "judgement": [],
+    "pathReasons": [],
+    "readFirst": [
+      "packages/mobile/lib/updateResume.ts",
+      "packages/mobile/lib/UpdateRouteKeeper.tsx",
+      "packages/mobile/lib/updates.ts",
+      "packages/mobile/lib/UpdatesManager.tsx",
+      "packages/mobile/lib/UpdateScreen.tsx"
+    ],
+    "unreadFiles": 0,
+    "droppedFacts": 0
+  },
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 8,
+      "lines": 195,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 20,
+      "costUsd": 0.7437878
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "6faac3c37b020d21738c6af6ae018724866d3a8d"
+  },
+  "execution": {
+    "costUsdEstimate": 0.8021786,
+    "usage": {
+      "input": 30,
+      "output": 15720,
+      "cacheRead": 664297,
+      "cacheWrite": 82638
+    },
+    "calls": 2,
+    "callsWithOutput": 1,
+    "turns": 20,
+    "durationMs": 166318,
+    "stop": "complete",
+    "notices": []
+  },
+  "verification": {
+    "model": "claude-sonnet-5-5",
+    "effort": "medium",
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.336",
+    "status": "verified",
+    "costUsd": 0.0583908,
+    "entries": [
+      {
+        "id": "c1",
+        "path": "packages/mobile/lib/updates.ts",
+        "line": 91,
+        "title": "isSetupRoute misses manual connect and pairing's name sheet, so the update screen still opens in the middle of pairing",
+        "topic": "bug",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "supported",
+        "origin": "unknown",
+        "reason": "isSetupRoute only matches /onboarding and /pair. pair.tsx:436 pushes the connect route, and updateResume.ts classes /connect as a setup screen (TRANSIENT). On /connect the offer is no longer held.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/updates.ts",
+            "line": 91
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/updateResume.ts",
+            "line": 40
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/app/pair.tsx",
+            "line": 436
+          }
+        ],
+        "outcome": "kept"
+      },
+      {
+        "id": "c2",
+        "path": "packages/mobile/lib/UpdateRouteKeeper.tsx",
+        "line": 44,
+        "title": "Landing is captured before PushManager re-routes the cold-start notification, so the stale page now wins (\"drop\") instead of being replaced",
+        "topic": "bug",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "inconclusive",
+        "origin": "unknown",
+        "reason": "The race depends on timing between PushManager's cold-start replay and the AsyncStorage read, and on whether the stale response is replayed after a reload. The candidate says it could not confirm that either.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/UpdateRouteKeeper.tsx",
+            "line": 44
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/updateResume.ts",
+            "line": 97
+          }
+        ],
+        "outcome": "degraded"
+      },
+      {
+        "id": "c3",
+        "path": "packages/mobile/lib/updateResume.test.ts",
+        "line": 84,
+        "title": "Old \"none\" expectation for the same session path with a hostId was removed and its meaning reversed. Is that intended?",
+        "topic": "tests",
+        "severity": "fix",
+        "sources": [
+          {
+            "call": "patrol",
+            "provider": "claude-code",
+            "model": "claude-opus-5-5"
+          }
+        ],
+        "status": "refuted",
+        "origin": "unknown",
+        "reason": "The full-href comparison is deliberate and documented. The new tests pin it: same path with a different hostId gives replace, and an identical href gives none. The missing-query case is an optional extra assertion, not a defect.",
+        "checked": [
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/updateResume.test.ts",
+            "line": 88
+          },
+          {
+            "snapshot": "head",
+            "path": "packages/mobile/lib/updateResume.ts",
+            "line": 98
+          }
+        ],
+        "disproof": {
+          "snapshot": "head",
+          "path": "packages/mobile/lib/updateResume.test.ts",
+          "line": 88
+        },
+        "outcome": "dropped"
+      }
+    ],
+    "dropped": 1,
+    "inconclusive": 1
+  },
+  "attribution": {
+    "triggers": [
+      "stale-write-back"
+    ],
+    "obligations": [
+      {
+        "batch": "batch 1/1",
+        "questionId": "stale-write-back",
+        "obligationId": "stale-write-back",
+        "patrolDisposition": "unresolved"
+      }
+    ],
+    "evidence": [
+      {
+        "batch": "batch 1/1",
+        "status": "truncated",
+        "selectedSymbols": 2,
+        "omittedSymbols": 0,
+        "noOtherMatches": 0,
+        "callSites": 6,
+        "truncatedEntries": 1,
+        "truncatedByCap": true
+      }
+    ],
+    "squadTasks": [],
+    "candidates": [
+      {
+        "id": "c1",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "bug",
+        "verificationStatus": "supported",
+        "verificationOutcome": "kept",
+        "publicationDisposition": "published"
+      },
+      {
+        "id": "c2",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "bug",
+        "verificationStatus": "inconclusive",
+        "verificationOutcome": "degraded",
+        "publicationDisposition": "inconclusive_section"
+      },
+      {
+        "id": "c3",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "fix",
+        "topic": "tests",
+        "verificationStatus": "refuted",
+        "verificationOutcome": "dropped",
+        "publicationDisposition": "dropped_refuted"
+      },
+      {
+        "id": "u1",
+        "stages": [
+          "patrol"
+        ],
+        "severity": "consider",
+        "topic": "bug",
+        "verificationStatus": "unverified",
+        "verificationOutcome": "unverified",
+        "publicationDisposition": "published"
+      }
+    ],
+    "verificationReconciliation": {
+      "checked": 3,
+      "droppedFromEntries": 1,
+      "droppedReported": 1,
+      "inconclusiveFromEntries": 1,
+      "inconclusiveReported": 1,
+      "publishedCandidates": 2,
+      "consistent": true
+    }
+  }
+}
