@@ -48,6 +48,14 @@ Each side is one pass on the same pull requests, compared bug by bug. Intervals 
 | `confirm` | HARMFUL | The P0+P1 interval is below zero |
 | `confirm` | NOT SHOWN | Anything else. It is not reported as a small gain |
 
+**Against another change.** A change that builds on an adopted one names it: `"against": "finder-lean"` in `changes.json`. That change's
+runs take the baseline's place, with the same rules, model and effort. The same engine and switches twice give NOISE, not a verdict.
+
+**Declared for `code-first` on 2026-12-24, before its first run.** It has to pass the `work` rules against `finder-lean`. The goals it was built
+for, on `work`: at most 1 severe bug fewer in net, cost down 20% or more, and 60% fewer comments on tests, docs and cleanup. It is dropped
+if it loses 3 severe bugs or more in net, or 2 or more because a file was taken for a test or a document. `finder-lean-2` runs next to it: a
+difference that the same engine also gives against itself is noise.
+
 **Why all bugs filter on `work` and only P0+P1 decide on `confirm`.** `work` has 50 severe bugs, so one is 2 points. A
 simulation gives the chance of proving a real gain with one pass on each side:
 

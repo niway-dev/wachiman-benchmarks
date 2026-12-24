@@ -57,7 +57,8 @@ def listing():
 
     def cell(c, g):
         r = result(c["id"], g)
-        return f"[{r['verdict']}](results/{c['id']}-{g}.md), P0+P1 {r['severe']['change']:+.1f}, all {r['all']['change']:+.1f}" if r else "" if c["engine"] else "not built"
+        rival = f" against `{c['against']}`" if "against" in c else ""
+        return f"[{r['verdict']}](results/{c['id']}-{g}.md){rival}, P0+P1 {r['severe']['change']:+.1f}, all {r['all']['change']:+.1f}" if r else "" if c["engine"] else "not built"
 
     rows = [f"| `{c['id']}` | {c['idea']} | {', '.join(f'`{a}`' for a in c['aims']) or 'none'} | "
             f"{sum(m['question'] in c['aims'] for m in missed) or ''} | {cell(c, 'work')} | {cell(c, 'confirm')} |" for c in plan["changes"]]
@@ -81,12 +82,13 @@ def check(c):
     if A.group == "confirm" and (result(c["id"], "work") or {}).get("verdict") != "GOES ON":
         raise SystemExit(f"{c['id']} has no GOES ON from work")
     tasks = groups[A.group]
-    if graded(base["label"], tasks) < len(tasks):
+    rival = c.get("against", base["label"])
+    if graded(rival, tasks) < len(tasks):
         raise SystemExit("the baseline is not graded on every pull request of this group")
     want, f = {"engine": c["engine"], "set": c["set"], "model": base["model"], "effort": base["effort"]}, WORK / "runs" / c["id"] / "trial.json"
     if f.exists() and json.loads(f.read_text()) != want:
         raise SystemExit(f"runs/{c['id']} was made with another configuration. Give the new one another id")
-    cost = [json.loads((WORK / "runs" / base["label"] / "pass-1" / f"{t}.json").read_text())["execution"] for t in tasks]
+    cost = [json.loads((WORK / "runs" / rival / "pass-1" / f"{t}.json").read_text())["execution"] for t in tasks]
     left = len(tasks) - reviewed(c["id"], tasks)
     print(f"{c['id']} on {A.group}: {left} of {len(tasks)} reviews left. The baseline took ${sum(x['costUsdEstimate'] for x in cost):.0f} at list price "
           f"and about {sum(x['durationMs'] for x in cost) / 60000 / int(QUEUES):.0f} minutes with {QUEUES} in parallel, before grading.", flush=True)
