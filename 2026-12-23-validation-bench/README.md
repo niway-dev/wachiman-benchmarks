@@ -9,6 +9,8 @@ repositories with 1,046 labelled bugs, 227 of them P0 or P1. Greptile built it a
 **In short: Wachiman found 97 of the 227 serious bugs (42.7%). Claude Code's own `/code-review` command with the same model and
 effort finds 57.6% at about half the price per review.** Wachiman's comments match a labelled bug more often (45.9% against 37.3%).
 
+**What came after, and what to try next: [NEXT.md](NEXT.md).** One change has been adopted since, with Opus 5.5: the five questions.
+
 ## Found and missed
 
 | Bugs | Found | Missed | Total | Recall |
@@ -173,6 +175,12 @@ the diff is not their share of the cost), and whether reading a test helps the r
 
 On another set, 24 reviews of agent-orchestrator, the same engine is compared with CodeRabbit:
 [agent-orchestrator](../agent-orchestrator/README.md#the-five-questions-on-the-same-events-2026-12-24).
+
+### On Sonnet 5.5 it does not pass
+
+The same change against the same engine on the 40 pull requests of `work`, both on Sonnet 5.5 ([result](results/sonnet-5-5-finder-work.md)): P0+P1 16 to 21 of 50
+(+10.0 points, -3.9 to +24.5), all bugs 51 to 70 of 269 (+7.1, +1.9 to +15.2), cost $33.6 to $23.5. Strict precision fell from 46.7%
+to 39.0%, more than the 3 points allowed, so the verdict is STOPS.
 
 ## Trying a change
 

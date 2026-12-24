@@ -37,6 +37,10 @@ order = [l.split("\t")[1] for l in (ROOT / "order.tsv").read_text().splitlines()
 groups = {"work": order[:plan["workSize"]], "confirm": order[plan["workSize"]:]}
 
 
+def model(c):
+    return c.get("model", base["model"])
+
+
 def result(change, group):
     f = ROOT / f"results/{change}-{group}.json"
     return json.loads(f.read_text()) if f.exists() else None
@@ -56,6 +60,8 @@ def listing():
               json.loads((WORK / "runs" / base["label"] / "grades/pass-1" / t / "grading.json").read_text())["issueResults"] if not i["found"]]
 
     def cell(c, g):
+        if c.get("isBaseline"):
+            return "baseline of its model" if graded(c["id"], groups[g]) == len(groups[g]) else ""
         r = result(c["id"], g)
         rival = f" against `{c['against']}`" if "against" in c else ""
         return f"[{r['verdict']}](results/{c['id']}-{g}.md){rival}, P0+P1 {r['severe']['change']:+.1f}, all {r['all']['change']:+.1f}" if r else "" if c["engine"] else "not built"
@@ -79,18 +85,21 @@ def check(c):
     for name in c["set"]:
         if subprocess.run(["grep", "-rqw", name, str(engine / "src")]).returncode:
             raise SystemExit(f"engine {c['engine']} never reads {name}: the change would do nothing")
-    if A.group == "confirm" and (result(c["id"], "work") or {}).get("verdict") != "GOES ON":
+    if A.group == "confirm" and not c.get("isBaseline") and (result(c["id"], "work") or {}).get("verdict") != "GOES ON":
         raise SystemExit(f"{c['id']} has no GOES ON from work")
     tasks = groups[A.group]
     rival = c.get("against", base["label"])
-    if graded(rival, tasks) < len(tasks):
-        raise SystemExit("the baseline is not graded on every pull request of this group")
-    want, f = {"engine": c["engine"], "set": c["set"], "model": base["model"], "effort": base["effort"]}, WORK / "runs" / c["id"] / "trial.json"
+    if not c.get("isBaseline"):
+        if model(c) != model(next((x for x in plan["changes"] if x["id"] == rival), {})):
+            raise SystemExit(f"{c['id']} and {rival} run on different models: name a rival on the same one with \"against\"")
+        if graded(rival, tasks) < len(tasks):
+            raise SystemExit(f"{rival} is not graded on every pull request of this group: run it first")
+    want, f = {"engine": c["engine"], "set": c["set"], "model": model(c), "effort": base["effort"]}, WORK / "runs" / c["id"] / "trial.json"
     if f.exists() and json.loads(f.read_text()) != want:
         raise SystemExit(f"runs/{c['id']} was made with another configuration. Give the new one another id")
     cost = [json.loads((WORK / "runs" / rival / "pass-1" / f"{t}.json").read_text())["execution"] for t in tasks]
     left = len(tasks) - reviewed(c["id"], tasks)
-    print(f"{c['id']} on {A.group}: {left} of {len(tasks)} reviews left. The baseline took ${sum(x['costUsdEstimate'] for x in cost):.0f} at list price "
+    print(f"{c['id']} on {A.group}: {left} of {len(tasks)} reviews left, on {model(c)}. {rival} took ${sum(x['costUsdEstimate'] for x in cost):.0f} at list price "
           f"and about {sum(x['durationMs'] for x in cost) / 60000 / int(QUEUES):.0f} minutes with {QUEUES} in parallel, before grading.", flush=True)
     return want, f
 
@@ -106,7 +115,7 @@ def run(c):
     runs.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(want))
     (runs / "STOP").unlink(missing_ok=True)
-    env = {**os.environ, "WACHIMAN_DIR": str(ENGINES / c["engine"]), "MODEL": base["model"], "EFFORT": base["effort"]}
+    env = {**os.environ, "WACHIMAN_DIR": str(ENGINES / c["engine"]), "MODEL": model(c), "EFFORT": base["effort"]}
     if reviewed(c["id"], tasks) < len(tasks):
         subprocess.run([sys.executable, "-I", str(HERE / "run.py"), c["id"], "--passes", "1", "--queues", QUEUES, "--group", A.group,
                         *(f"--set={k}={v}" for k, v in c["set"].items())], env=env, check=True)
@@ -129,7 +138,8 @@ def run(c):
                 time.sleep(300 * n)
         finally:
             shim.terminate()
-    subprocess.run([sys.executable, "-I", str(HERE / "compare.py"), c["id"], "--group", A.group], check=True)
+    if not c.get("isBaseline"):
+        subprocess.run([sys.executable, "-I", str(HERE / "compare.py"), c["id"], "--group", A.group], check=True)
     listing()
 
 
@@ -143,7 +153,8 @@ elif A.do == "status":
             n = reviewed(c["id"], tasks)
             if n or (unit and f"-{g}." in unit):
                 r = result(c["id"], g)
-                state = "running" if unit and f"-{g}." in unit else r["verdict"] if r else "not running, unfinished"
+                ready = c.get("isBaseline") and graded(c["id"], tasks) == len(tasks)
+                state = "running" if unit and f"-{g}." in unit else r["verdict"] if r else "baseline, ready" if ready else "not running, unfinished"
                 print(f"{c['id']} {g}: {n}/{len(tasks)} reviewed, {graded(c['id'], tasks)}/{len(tasks)} graded, {state}")
     print(f"{len(live)} running")
 else:

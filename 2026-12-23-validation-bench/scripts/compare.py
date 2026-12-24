@@ -23,9 +23,13 @@ A = ap.parse_args()
 plan = json.loads((ROOT / "changes.json").read_text())
 change = next(c for c in plan["changes"] if c["id"] == A.change)
 base = dict(plan["baseline"])
-if "against" in change:  # another change of the list takes the baseline's place, with the same model and effort
+if change.get("isBaseline"):
+    raise SystemExit(f"{A.change} is the starting point of a model: others are compared with it")
+if "against" in change:  # another change of the list takes the baseline's place, on the same model and effort
     rival = next(c for c in plan["changes"] if c["id"] == change["against"])
-    base |= {"label": rival["id"], "engine": rival["engine"], "set": rival["set"]}
+    base |= {"label": rival["id"], "engine": rival["engine"], "set": rival["set"], "model": rival.get("model", base["model"])}
+if change.get("model", plan["baseline"]["model"]) != base["model"]:
+    raise SystemExit(f"{A.change} and {base['label']} ran on different models: this compares engines, not models")
 order = [l.split("\t")[1] for l in (ROOT / "order.tsv").read_text().splitlines()[1:]]
 tasks = order[:plan["workSize"]] if A.group == "work" else order[plan["workSize"]:]
 labels = json.loads((ROOT / "labels.json").read_text())["bugs"]
