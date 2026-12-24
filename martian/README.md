@@ -1,5 +1,8 @@
 # Martian's Code Review Bench: Wachiman, run after run
 
+> **Retired on 2026-12-23.** Do not start new runs here or base a decision on these figures. See
+> [which benchmark to use](../README.md#which-benchmark-to-use). The runs below stay as history.
+
 This section tracks Wachiman on [Martian's offline Code Review Bench](https://github.com/withmartian/code-review-benchmark)
 (MIT): 50 public pull requests from five repositories, 173 human-curated golden comments, 66 of
 them High or Critical. One run is one row in [history.md](history.md); every run keeps its raw data.
