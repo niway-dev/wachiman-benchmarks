@@ -7,20 +7,11 @@ structured dataset of every review the three tools posted on GitHub.
 This repository holds data and reports only. The reviewer's code, specs and decision records live in
 [niway-dev/wachiman](https://github.com/niway-dev/wachiman).
 
-## Which benchmark to use
-
-| Name | Use it to |
-| --- | --- |
-| **Validation Bench** ([Greptile](https://github.com/greptileai/validation-bench), 168 pull requests) | Publish the official figure |
-| **Validation Bench sample** (a fixed part of it) | Try and confirm ideas |
-| **[Blind-41](2026-12-23-model-side-plan/README.md#blind-41-the-41-pull-requests)** (our 41 public pull requests) | Compare with the live reviews of other tools |
-| Martian | Nothing new. Retired on 2026-12-23, kept as history |
-
 ## Start here
 
 - **[martian/models.md](martian/models.md)**: which model and effort to use as reviewer (Opus, Sonnet,
   Haiku side by side on Martian's 50 PRs), and what the benchmark's false positives really are.
-  History: Martian is retired.
+  The centre of the current conclusions.
 - **[results.md](results.md)**: every result so far in one page, newest first, each line linked to
   its full report. Read this first.
 - **[replay/reproduce-the-evidence.md](replay/reproduce-the-evidence.md)**: how to reproduce, from
@@ -53,7 +44,7 @@ This repository holds data and reports only. The reviewer's code, specs and deci
 | [`2026-12-21-detective-vs-patrol-sonnet-5-6/`](2026-12-21-detective-vs-patrol-sonnet-5-6/README.md) | The t3code escaped-bug runs repeated on Sonnet 5.6 (not scored). |
 | [`2026-12-22-opencode-minimax-m4-validation/`](2026-12-22-opencode-minimax-m4-validation/README.md) | OpenCode Go MiniMax M4 (`low`, `medium`, `high`) against DeepSeek V4.1 Flash and Claude baselines on the 15-PR Track 3 set: blind verdicts, latency, cost, reliability, and 5-hour quota ceiling. |
 | [`2026-12-23-opencode-go-plan-usage/`](2026-12-23-opencode-go-plan-usage/README.md) | What 66 of those reviews took from one $40 OpenCode Go Plus month, per model and effort, checked against the plan's own limits. |
-| [`2026-12-23-model-side-plan/`](2026-12-23-model-side-plan/README.md) | Plan to find more High bugs from the model side: which benchmark answers what, where Blind-41 comes from, and the ideas waiting for the Validation Bench run. |
+| [`2026-12-23-model-side-plan/`](2026-12-23-model-side-plan/README.md) | Plan to find more High bugs by changing the model, the passes and what each pass looks for. Waits for the Validation Bench run. |
 | [`replay/`](replay/README.md) | How a pull request is replayed into the `kaipu-bench-*` repositories. |
 | [`t3code/`](t3code/README.md) | A measurement unit next to `martian/`: 7 escaped bugs (5 valid) and 5 replayed PRs of pingdotgg/t3code with a machine-readable answer key (`cases.tsv`), one row per measured run set (`history.md`) and a runner (`scripts/run-set.sh`). Also the bug-history mining it comes from (791 merged PRs, CodeRabbit and Macroscope threads, a 183-row catalogue). |
 | [`agent-orchestrator/`](agent-orchestrator/README.md) | A standing source on OrchestratorInc/agent-orchestrator (Go and TypeScript, reviewed by CodeRabbit): owner-accepted CodeRabbit findings replayed on local Wachiman at the same base and head, with an answer key (`cases.tsv`), run history and a runner. First batch: 10 PRs, 8 of 34 cases caught. |

@@ -8,7 +8,6 @@ Quick-reference guide for testing **any new Wachiman version or branch** (`v2.0.
 | --- | ---: | --- | --- | --- |
 | [`manifests/2026-12-pub-track3-pullfrog-byok.tsv`](manifests/2026-12-pub-track3-pullfrog-byok.tsv) | **15** | 12 Mode 1 + 3 Mode 2 (`escaped`), 5 Small / 5 Medium / 5 Heavy, 8 OSI repos | **Fast Dev & Ablation Set** (also 24 public Actions replay repos) | `beta.4` Sonnet, `beta.4` Opus, Pullfrog BYOK Opus, live OSS bots |
 | [`manifests/2026-12-pub-heldout-51.tsv`](manifests/2026-12-pub-heldout-51.tsv) | **51** | 41 Mode 1 + 6 Mode 2a (`escaped`) + 4 Mode 2b (`rival-challenge`), 10 repos | **Clean Held-Out Release Gate** (`0` overlap with the 15 dev PRs) | 51/51 live OSS bots (CodeRabbit, Greptile, Cubic, Pullfrog OSS) + `beta.4` baseline once frozen |
-| [`manifests/blind-41.tsv`](manifests/blind-41.tsv) | **41** | The 41 Mode 1 PRs of the held-out 51, nothing else | **Blind-41**, the set for comparing with rivals ([where it comes from](../2026-12-23-model-side-plan/README.md#blind-41-the-41-pull-requests)) | Same as the 51 |
 | [`manifests/2026-12-pub-master-66.tsv`](manifests/2026-12-pub-master-66.tsv) | **66** | Union of Dev (15) + Held-Out (51) | **Full Publication Set** | 66/66 live OSS bots |
 | [`manifests/2026-12-pub-track2-ao-heldout.tsv`](manifests/2026-12-pub-track2-ao-heldout.tsv) | **15** | 15 held-out `OrchestratorInc/agent-orchestrator` PRs (38 CodeRabbit inline findings) | **CodeRabbit Gap-Tracking Slice** | 15/15 CodeRabbit reviews |
 
