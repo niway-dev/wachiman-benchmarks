@@ -6,8 +6,8 @@ precision, not an official score.**
 [Validation Bench](https://github.com/greptileai/validation-bench) is 168 merged pull requests from 36 public
 repositories with 1,046 labelled bugs, 227 of them P0 or P1. Greptile built it and is one of the reviewers scored on it.
 
-**In short: Wachiman found 97 of the 227 serious bugs (42.7%). Plain Claude Code with the same model and effort finds 57.6%
-at about half the price per review.** Wachiman's comments match a labelled bug more often (45.9% against 37.3%).
+**In short: Wachiman found 97 of the 227 serious bugs (42.7%). Claude Code's own `/code-review` command with the same model and
+effort finds 57.6% at about half the price per review.** Wachiman's comments match a labelled bug more often (45.9% against 37.3%).
 
 ## Found and missed
 
@@ -41,7 +41,7 @@ mean of three passes and Wachiman is one, so a gap of a few points says nothing.
 | Greptile v6 Apex | 83.3% | 47.5% | 10.00 | 7.0 |
 | Codex, Astra 6.2 high | 73.9% | 52.9% | 2.24 | 2.9 |
 | Greptile v6 Base | 69.8% | 56.2% | 1.00 | 5.2 |
-| **Control: Claude Code, Opus 5.5 high** | **57.6%** | **37.3%** | **0.98** | **2.5** |
+| **Control: Claude Code `/code-review`, Opus 5.5 high** | **57.6%** | **37.3%** | **0.98** | **2.5** |
 | Devin Review | 54.5% | 77.3% | 0.56 | 3.6 |
 | Greptile v5 Plus | 43.3% | 72.8% | 3.00 | 8.0 |
 | **Wachiman, Opus 5.5 high (1 pass)** | **42.7%** | **45.9%** | **1.83** | **3.5** |
@@ -118,7 +118,9 @@ Bugs the benchmark rates as harder are not missed more often: recall stays near 
   a side check, Gemini 4 Neon at medium effort judged 60 of the 339 comments that match no labelled bug, on 29 pull requests
   drawn at random, with the benchmark's own prompt and without knowing who wrote them: 26 real bugs, 17 true but without
   effect, 17 not real. One judge on a sample is not judged precision, so no figure is claimed from it. The verdicts are kept.
-- **Why the same model finds more without Wachiman.** The control's reviews of each pull request were not compared.
+- **Why the same model finds more in Claude Code.** The control is not a bare prompt: the harness runs `/code-review high
+  --max-findings all`, a review command of its own, and it may use a shell and the web, which Wachiman's run could not. The
+  control's reviews of each pull request were not compared.
 
 ## The data
 
@@ -156,7 +158,7 @@ between July and October 2026. The benchmark reports 5.6 apart for the same reas
 2. A second figure counts only `blocker` and `fix` findings. It is reported next to the headline, never instead of it.
 3. A review that ends on Wachiman's own budget, turn or time limit counts as it is. Only a usage limit, a sign-in or
    network failure, or a crash is run again.
-4. The control is the published row for Claude Code on Opus 5.5 high: 57.6% recall, 52.7% judged precision, F1 55.0.
+4. The control is the published row for Claude Code's `/code-review` on Opus 5.5 high: 57.6% recall, 52.7% judged precision, F1 55.0.
 5. The engine and the prompts do not change between passes.
 
 ## Changed after the run began
