@@ -20,6 +20,8 @@ Tiers are split by cost and never chain on their own.
 | 2 | Our own production reviews | a few dollars, needs `--cap-usd` |
 | 3 | Full reviews through other projects' runners | $10 or more, needs `--cap-usd` |
 
+Martian is [retired](../README.md#which-benchmark-to-use): run tier 3 with `--only demo-shop`.
+
 A tier that is not built yet prints "not built yet" and exits 2.
 
 ## Flags

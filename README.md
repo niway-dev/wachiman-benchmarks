@@ -7,11 +7,30 @@ structured dataset of every review the three tools posted on GitHub.
 This repository holds data and reports only. The reviewer's code, specs and decision records live in
 [niway-dev/wachiman](https://github.com/niway-dev/wachiman).
 
+## Which benchmark to use
+
+Decided by the owner on 2026-12-23. Follow this before starting any run.
+
+| Name | What it is | Use it to |
+| --- | --- | --- |
+| **Validation Bench** | [Greptile's public benchmark](https://github.com/greptileai/validation-bench): 168 pull requests, 1,046 labelled bugs, 227 of them P0 or P1 | Publish the official figure, always on all 168 |
+| **Validation Bench sample** | A fixed part of those 168, in two groups. Its order is in [a draft](https://github.com/niway-dev/wachiman-benchmarks/pull/106); its size is set when the full run is graded | Improve Wachiman: try ideas on one group, confirm them on the other |
+| **[wachiman-41](2026-12-oss-benchmark/wachiman-41.md)** | Our own 41 public pull requests, already reviewed by other tools | Compare with CodeRabbit, Greptile, Cubic and Pullfrog, and measure Claude 5.6 |
+| Martian | An older public set of 50 pull requests | **Nothing new.** Retired; its past runs stay as history |
+
+- **The goal is more High and Critical bugs than the other tools**, not more bugs in total. High and Critical (P0 and P1 on
+  Validation Bench) decide; the total and the false positives are reported next to them.
+- **Claude 5.6 is measured on wachiman-41.** 80% of the Validation Bench pull requests merged before October 2026, so 5.6 may
+  have seen them in training. That benchmark reports 5.6 separately for the same reason.
+- **A sample score is never published as a Validation Bench score.**
+- **Validation Bench data carries a marker string** that lets others detect it in training data. Keep it in any copy.
+- **A run that spends money needs the owner's yes.**
+
 ## Start here
 
 - **[martian/models.md](martian/models.md)**: which model and effort to use as reviewer (Opus, Sonnet,
   Haiku side by side on Martian's 50 PRs), and what the benchmark's false positives really are.
-  The centre of the current conclusions.
+  History: Martian is retired.
 - **[results.md](results.md)**: every result so far in one page, newest first, each line linked to
   its full report. Read this first.
 - **[replay/reproduce-the-evidence.md](replay/reproduce-the-evidence.md)**: how to reproduce, from

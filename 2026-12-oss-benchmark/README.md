@@ -2,6 +2,8 @@
 
 > **Testing a new Wachiman version?** Start at **[`BENCHMARK-PLAYBOOK.md`](BENCHMARK-PLAYBOOK.md)** for the frozen **15-PR Dev / 51-PR Held-Out** sample map, one-command `cli.ts compare` recipes, and automated `PASS / FAIL` Release Gates.
 
+> **Comparing with other tools?** Use **[wachiman-41](wachiman-41.md)**: what it is, where it comes from and how to run it.
+
 Automated, zero-leak, blind-judged benchmark harness for measuring **Wachiman** against live OSS
 reviews from **CodeRabbit**, **Greptile**, **Cubic**, and **Pullfrog** on public repositories with
 non-trivial production logic.
