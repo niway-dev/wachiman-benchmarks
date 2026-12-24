@@ -1,7 +1,7 @@
 # Finding more High bugs from the model side: plan
 
-Status, 2026-12-23: **draft, and nothing here is adopted.** The work resumes when the full
-[Validation Bench](https://github.com/greptileai/validation-bench) run is graded.
+Status, 2026-12-24: **draft, and nothing here is adopted.** Updated with the
+[first Validation Bench run](../2026-12-23-validation-bench/README.md): 97 of 227 P0/P1 bugs (42.7%, one pass).
 
 **Goal:** find more High and Critical bugs than the other reviewers. Minor bugs do not count as progress.
 
@@ -11,6 +11,33 @@ to the engine's own logic (context graph, preload, question detectors) are the o
 
 The benchmarks and their rules are in [which benchmark to use](../README.md#which-benchmark-to-use), and the 41 pull requests in
 [wachiman-41](../2026-12-oss-benchmark/wachiman-41.md).
+
+## What the Validation Bench run says about the model
+
+**The same model finds more in another reviewer, and a better model finds more again.** Published rows, all Claude Code's own
+`/code-review`, next to our run:
+
+| Reviewer | P0+P1 recall | $ per review |
+| --- | ---: | ---: |
+| Wachiman, Opus 5.5 high (one pass) | 42.7% | 1.83 |
+| `/code-review`, Opus 5.5 medium | 48.3% | 0.67 |
+| `/code-review`, Opus 5.5 high | 57.6% | 0.98 |
+| `/code-review`, Opus 5.5 xhigh | 72.5% | 2.94 |
+| `/code-review`, Sonnet 5.6 high | 73.9% | 0.68 |
+
+- **Same model and effort, 15 points less.** That gap is ours: prompt, engine, or tools (the command could use a shell and the
+  web, Wachiman could not). The review records confirm Opus 5.5 at high; only the verifier ran on Sonnet 5.5 at medium.
+- **Sonnet 5.6 scores 16 points above Opus 5.5 for less money**, with the same command. It may have seen these pull requests in
+  training, so the size of that gain is not reliable. wachiman-41, merged after its cutoff, points the same way.
+
+Counted from the stored reviews and grades of our run:
+
+| Question | Count |
+| --- | --- |
+| Is splitting large pull requests the whole problem? | No. The 121 under 600 lines and read in one piece found 77 of 146 (53%). They hold 69 of the 130 misses |
+| Is splitting the cause on large ones? | Not shown. 600 to 1,000 lines in one piece: 5 of 16. 1,000 to 2,000 lines, split: 6 of 20 |
+| Do the lead and specialists pay for themselves? | They cost $86 of $308 and were the only source of 12 of the 97 found. The first reader cost $211 and found the other 85 |
+| Are bugs that need another file missed more? | No. 62 of 156 found (40%), against 43% overall |
 
 ## Where we stand on wachiman-41
 
@@ -37,15 +64,16 @@ The counts come from stored verdicts: [`high_overlap.py`](../2026-12-oss-benchma
 
 ## Ideas, in order
 
-| # | Idea | Why | Where it is tested | Adopt when |
+| # | Idea | Why | Where it is tested | It wins when |
 | --- | --- | --- | --- | --- |
-| 1 | Sonnet 5.6 as the reviewer | The largest gain measured so far, from one run | A second run on wachiman-41 | It again finds more High than 5.5 for both judges, with no more false positives |
-| 2 | Sonnet 5.6 reviews, Sonnet 5.5 verifies | The verifier went from $1.50 to $4.67 over the 51 when both moved to 5.6 | wachiman-41, same reviews, only the verifier runs again | It keeps the High bugs of idea 1 for less |
-| 3 | A second pass for severe bugs only | 7 of the 10 High bugs above need another file | Sample: Work, then Confirm, on Sonnet 5.5 | It finds more P0/P1 than spending the same money on repeating the normal review |
+| 1 | Claude Code's `/code-review high` on Sonnet 5.6, against the Sonnet 5.6 reviews Wachiman already has | Tells whether our engine adds or removes High bugs on the best model we have measured. Needs one new run, not two | wachiman-41 | Not a change to adopt: it decides whether to fix our engine or start from that recipe |
+| 2 | Sonnet 5.6 as the reviewer | The largest model gain measured so far, from one run | A second run on wachiman-41 | It again finds more High than 5.5 for both judges, with no more false positives |
+| 3 | Sonnet 5.6 reviews, Sonnet 5.5 verifies | The verifier went from $1.50 to $4.67 over the 51 when both moved to 5.6 | wachiman-41, same reviews, only the verifier runs again | It keeps the High bugs of idea 2 for less |
 
-**Idea 3 in detail.** The pass starts from each contract, shared state or `await` the diff changed, follows it into the
-files that use it, and looks for an input or an order of events that breaks it. It reports only High and Critical. The prompt
-is written after reading what the graded run missed in Work, never from Confirm.
+**Dropped: a second pass for severe bugs in other files.** Its reason was that we miss bugs that need another file. On 227 bugs
+we miss them about as often as the rest. The larger loss is 78 of 130 where the reviewer read the code and never raised the
+risk, which is about what the first reader is asked. That belongs to
+[the engine notes](https://github.com/niway-dev/wachiman-benchmarks/pull/110).
 
 **Rules for all three**
 
@@ -53,21 +81,19 @@ is written after reading what the graded run missed in Work, never from Confirm.
 - A new pass is compared with repeating the current review for the same money. Any extra pass finds something.
 - Claude 5.6 is not judged on Validation Bench: 80% of its pull requests merged before October, so 5.6 may have seen them. The
   benchmark also reports 5.6 separately.
-- The spend of each run is agreed with the owner first. Idea 1 is estimated at about $28 in reviews (41 at $0.67 each), plus
-  the two judges.
-- Idea 1 repeats the first run with the same engine and snapshots. If either changes, Sonnet 5.5 runs again too.
+- The spend of each run is agreed with the owner first. Ideas 1 and 2 are estimated at about $28 each in reviews at list price
+  (41 at about $0.68), plus the two judges.
+- Idea 1 uses the snapshots and judges of the stored Wachiman run, at the same effort.
+- Idea 2 repeats the first run with the same engine and snapshots. If either changes, Sonnet 5.5 runs again too.
 
-## When the Validation Bench run is graded
+## Next
 
-1. Read the P0/P1 bugs missed in Work and group them by cause: never looked at, looked at and called safe, found and then dropped,
-   or needs another file.
-2. Keep, change or drop idea 3 depending on how many of those it could reach.
-3. Run a Sonnet 5.5 baseline on the sample. The graded run uses Opus 5.5, so it cannot be the baseline for Sonnet.
-4. Test idea 3 on Work. If it wins, test it on Confirm.
-5. Ideas 1 and 2 do not need that run. They are on hold: the owner decided on 2026-12-23 not to run them for now.
+Nothing is running. The owner put the Sonnet 5.6 runs on hold on 2026-12-23. Idea 1 is the one to approve first.
 
 ## Limits
 
+- Our Validation Bench figure is one pass; the published rows pool three. A gap of a few points says nothing; 15 is not a few.
+- The counts by size are small and larger pull requests are harder, so they do not prove a cause.
 - One run per model on wachiman-41, and small numbers against Greptile and Cubic. The gains need repeating.
 - The judges agree on direction and not on size: GPT-6.3 Astra rates far more findings High. It judged 35 of the 41.
 - One judge is from the same family as the reviewer.
