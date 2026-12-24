@@ -11,8 +11,8 @@ and the whole set is kept for the official figure.
 ## The sample
 
 [order.tsv](order.tsv) lists all 168 pull requests in one fixed order. [scripts/sample.py](scripts/sample.py) makes it
-from a seed and three facts per pull request: whether it has a P0 or P1 bug, how many bugs, and how many changed
-files. Any prefix holds the mix of the whole set in proportion. It was drawn before any Wachiman review was graded.
+from a seed and two facts per pull request: how many labelled bugs and how many changed files. Every pull request has
+at least one P0 or P1 bug. Any prefix holds the mix of the whole set in proportion. It was drawn before any Wachiman review was graded.
 
 | Group | Taken from | Use | At 40 pull requests |
 | --- | --- | --- | --- |
@@ -23,12 +23,12 @@ files. Any prefix holds the mix of the whole set in proportion. It was drawn bef
 ### Size
 
 40 is a starting point. The full run reviews every pull request three times with the same engine, which shows how much a
-score moves by chance. Work and Confirm take the smallest of 30, 40, 50 or 60 where, in both groups:
+score moves by chance. Work and Confirm take the smallest of 40, 50, 60, 70 or 84 where, in both groups:
 
-1. the standard deviation of recall between the three passes is 3 points or less, and
-2. mean recall and mean precision are within 5 points of the full set.
+1. the standard deviation of P0/P1 recall between the three passes is 3 points or less, and
+2. mean P0/P1 recall and mean precision are within 5 points of the full set.
 
-If none passes, use 60 and state the noise. The order is never drawn again.
+If none passes, use 84, which is half the set each, and state the noise. With 50 severe bugs one bug is 2 points, so 40 may well be too few. The order is never drawn again.
 
 ## The baseline
 
@@ -43,16 +43,17 @@ effort, the budget and the grader stay the same. Another model, such as Sonnet 5
 3. If it wins, three passes on Confirm. Only Confirm decides whether it improves the engine.
 4. Changes that win on their own are then run together, on Confirm.
 
-Intervals are 95%, by bootstrap over pull requests.
+**P0/P1 recall decides**, as in the benchmark's own headline: a change that finds only minor bugs does not count as an
+improvement. Intervals are 95%, by bootstrap over pull requests.
 
 | Result | Rule |
 | --- | --- |
-| Finds more | The interval of the recall change is above zero, and precision falls by 3 points at most |
-| Cheaper or faster | Cost or turns fall by at least 15% with the interval below zero, and the recall interval stays above −3 points |
-| Harmful | The interval of the recall change is below zero |
+| Finds more | The interval of the P0/P1 recall change is above zero, and precision falls by 3 points at most |
+| Cheaper or faster | Cost or turns fall by at least 15% with the interval below zero, and the P0/P1 recall interval stays above −3 points |
+| Harmful | The interval of the P0/P1 recall change is below zero |
 | Not shown | Anything else. It is not reported as a small gain |
 
-P0/P1 recall and the 174 bugs that a later fix proved are reported next to every result.
+Recall over all bugs and over the 174 that a later fix proved is reported next to every result.
 
 First in line are the four switches of the engine experiment: questions, graph, preload and verifier pack.
 
