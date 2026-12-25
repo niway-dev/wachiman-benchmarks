@@ -55,7 +55,9 @@ On the 128, the five questions with Opus miss 79 of 177 serious bugs (45%). No g
 | `stale_state` | 20 of 64 | 23 of 64 | `while-it-waits` |
 | `concurrency` | 23 of 79 | 27 of 79 | `while-it-waits` |
 
-That both ideas address the cause is a hypothesis.
+That both ideas address the cause is a hypothesis. A lab outside the engine has tried both on chosen pull requests: a second question in the same session
+adds bugs, mostly because it is a second look, and the source of the libraries finds bugs the repository cannot show. The figures, what failed and the ideas
+left are in [LESSONS.md](LESSONS.md).
 
 ## The next trials, in order
 
@@ -65,8 +67,8 @@ That both ideas address the cause is a hypothesis.
 | 2 | `sonnet-5-5-finder-2` | How much does a score on Sonnet move by chance? | yes | $24 |
 | 3 | `code-first` | The same on Opus, against the five questions | yes | $59 |
 | 4 | `code-comments-only` | The filter alone, if `code-first` loses bugs | no | $24 on Sonnet |
-| 5 | `while-it-waits` | One more question, for `stale_state` and `concurrency` | no | $24 on Sonnet |
-| 6 | `read-dependency` | The dependency's real behaviour, for `external_contract` | no | unknown |
+| 5 | `while-it-waits` | One more question, for `stale_state` and `concurrency`. In the lab, a second question worked and a longer first one did not ([why](LESSONS.md#held)) | no | $24 on Sonnet |
+| 6 | `read-dependency` | The dependency's real behaviour, for `external_contract`. In the lab it worked best as a second question ([why](LESSONS.md#held)) | no | unknown |
 | 7 | One final version, on `confirm` | The changes that went on, together | no | up to $180 on each model |
 
 The figures are the cost of the closest finished run, without grading. The last one for Sonnet includes its v2 baseline on the 128, which has
