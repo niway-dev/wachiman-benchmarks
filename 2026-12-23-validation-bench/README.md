@@ -9,7 +9,8 @@ repositories with 1,046 labelled bugs, 227 of them P0 or P1. Greptile built it a
 **In short: Wachiman found 97 of the 227 serious bugs (42.7%). Claude Code's own `/code-review` command with the same model and
 effort finds 57.6% at about half the price per review.** Wachiman's comments match a labelled bug more often (45.9% against 37.3%).
 
-**What came after, and what to try next: [NEXT.md](NEXT.md).** One change has been adopted since, with Opus 5.5: the five questions. What the lab learned bug by bug: [LESSONS.md](LESSONS.md).
+**What came after, and what to try next: [NEXT.md](NEXT.md).** One change has been adopted since, with Opus 5.5: the five questions. What was already tried, one row for each idea:
+[INDEX.md](INDEX.md). What the lab learned bug by bug: [LESSONS.md](LESSONS.md).
 
 ## Found and missed
 

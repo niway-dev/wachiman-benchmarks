@@ -1,7 +1,8 @@
 # What we know and what to try next
 
 Status, 2026-12-24: **nothing here is on by default in any release.** The engines `00432913` and `32560613` are commits of an unpublished
-Wachiman branch. Start here before a new trial; the rules are in [PROTOCOL.md](PROTOCOL.md) and every idea in [CHANGES.md](CHANGES.md).
+Wachiman branch. Start here before a new trial. **To know if an idea was already tried, read [INDEX.md](INDEX.md).** The rules
+are in [PROTOCOL.md](PROTOCOL.md) and the engine trials in [CHANGES.md](CHANGES.md).
 
 ## In short
 

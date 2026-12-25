@@ -4,7 +4,7 @@ Status, 2026-12-25. **These are lab results, not engine results and not Validati
 
 The owner and an agent read the missed bugs of the 40 `work` pull requests one at a time, and turned each pattern into a small test. This file keeps
 what held, what did not, and what is still an idea, so that nobody pays for the same answer twice. The rules are in [PROTOCOL.md](PROTOCOL.md), the
-engine results in [NEXT.md](NEXT.md).
+engine results in [NEXT.md](NEXT.md), and one row for each idea ever tried in [INDEX.md](INDEX.md).
 
 How to read the figures:
 
@@ -19,6 +19,7 @@ How to read the figures:
 - **Asking a second time in the same session finds more bugs.** From about 42 to 61 and 54 of 121, for $9 and $10 more on nine pull requests.
 - **It pays on large pull requests, much less on small ones.** From 5,000 changed lines on, it added 12 and 9 bugs at $0.45 and $0.72 each. Under 600
   lines it added 6 and 3 at $0.60 and $1.22 each, and nothing at all in 2 and 4 of the 6.
+- **Sonnet 5.5 can do the second look for a third of the price**, with the findings of Opus 5.5 in hand: 11 and 14 more bugs for $3.36 and $3.18. None was severe.
 - **The source of the libraries finds bugs that no reading of the repository can prove**, best as a second question.
 - **31 of the 269 bugs were never found**, by five engines and every lab run on these 40 that was graded by 2026-12-25. Three are severe.
 
@@ -52,6 +53,24 @@ With both questions a large pull request costs $4.3 to $6.4 and a small one $0.5
 
 Kinds: `stale_state`, `failure_path`, `concurrency`
 
+### A second look by the cheap model
+
+Opus 5.5 reads first. Then Sonnet 5.5, in a session of its own, gets the change, the list of what Opus reported and the question about states. Its rule was 10 more bugs for $4.75 or less, twice.
+The first reads are the same ones as in the table above.
+
+| Second look | Bugs added, of 121 | Severe added | New comments | Price |
+| --- | --- | --- | --- | --- |
+| Opus 5.5, states | 18 and 12 | 1 and 1 | 60 and 52 | $9.02 and $10.10 |
+| Opus 5.5, "find what you missed" | 11 | 1 | 37 | $10.97 |
+| **Sonnet 5.5, states** | **11 and 14** | **0 and 0** | **34 and 32** | **$3.36 and $3.18** |
+
+- With the first read it gives 54 and 56 bugs for $16.25 and $18.01, against 46 for two first reads by Opus at $26.23.
+- On the three large changes it added 8 and 11 bugs at $0.28 and $0.19 each; on the six small ones, 3 and 3 at about $0.36.
+- **It added no severe bug.** Each Opus second look added one. That is too few to say which is better for severe bugs, and it is what a trial in the engine has to answer.
+- In another lab, Sonnet asked again after its own first read added one bug for $5.96. A different first reader may be what helps; nobody has tested that.
+
+Kinds: `stale_state`, `failure_path`, `concurrency`
+
 ### Name the states and take every way out
 
 The second question asks for each state the change adds (a flag, a lock, a pending mark, a cached value) and what happens when it fails, is cancelled,
@@ -81,6 +100,13 @@ a longer first question does not add a look.
 
 Kinds: `stale_state`, `concurrency`
 
+### The library question for the cheap model
+
+The same Sonnet second look also got the libraries, only when the change moved or started to use one. It found one of the seven known library bugs, the same in both runs, and its rule asked for two.
+Opus 5.5 found three with its own second question. The one it found is severe (vb-2516) and the four extra reads cost about $1, so it is weak and not useless.
+
+Kinds: `external_contract`
+
 ### More severe bugs from the libraries
 
 The first run found 5 severe bugs against 3, and the repeat found 3. One severe bug stays in both runs; the other was luck.
@@ -102,7 +128,7 @@ What would have found each of the 18 severe bugs that the five questions missed.
 | What finds it | Bugs | Can the engine help? |
 | --- | --- | --- |
 | Read the called function, or the destructor, to the end | vb-2513, vb-1648, vb-1526, vb-1091, vb-115 | Yes: send the body of what the new lines call |
-| Follow one concrete case to the end | vb-1685, vb-2324, vb-1067, vb-875 | With a question; the whole function also helps vb-2324 |
+| Follow one real case to the end | vb-1685, vb-2324, vb-1067, vb-875 | With a question; the whole function also helps vb-2324 |
 | Follow a value to where it is written or defined | vb-1731, vb-2508 | Partly: definitions of constants, writers of a state |
 | Compare the new path with the removed one, or with its twin | vb-2521, vb-2513 | With a question; the removed lines are already sent |
 | Read the source of the library at its pinned version | vb-2516, vb-225 | Yes for vb-2516. For vb-225 the source was not enough |
@@ -118,26 +144,24 @@ about the idea it suggested.
 
 None of these has run. Each run needs the owner's yes. In order of what we expect for the money.
 
-### Ask again only when the change is large
+### Ask again when the change is large or dangerous
 
-Seven of the 40 `work` pull requests have 1,000 changed lines or more, and they hold 140 of the 269 bugs. A second question only there keeps the small reviews at
-today's price. Test it first on the four large ones this lab has not read, with "find what you missed" as the control.
+**Decided by the owner on 2026-12-25; not built.** A second question is asked when the change is large, or when it touches something important or dangerous for the
+codebase. A small, ordinary change keeps today's price.
+
+- *Large* has figures. Seven of the 40 `work` pull requests have 1,000 changed lines or more, and they hold 140 of the 269 bugs.
+- *Dangerous* has one case. In one run the severe bug that the second question added was in a change of 116 lines (vb-1040). Nobody has measured
+  what marks a change as dangerous, so the first version needs a list to test: saved data, access, money, concurrency, shared code.
+- Test the size first, on the four large ones this lab has not read, with "find what you missed" as the control.
 
 Kinds: `stale_state`, `failure_path`, `concurrency`, `other_place`, `unusual_case`
 
 ### Join the state question and the library question
 
-One second look that asks about states always, and about libraries only when the change moves a version or starts using one. Give the library folder from the second
+**The owner likes it.** With Sonnet 5.5 the library half failed (see above); with Opus 5.5 nobody has run both together. One second look that asks about states always, and about libraries only when the change moves a version or starts using one. Give the library folder from the second
 question on: in the run above it was open from the start and the agent used it early in 3 of 7 pull requests.
 
 Kinds: `stale_state`, `failure_path`, `concurrency`, `external_contract`
-
-### A second look by the cheap model
-
-Sonnet 5.5 with the first read's findings in hand, so that it does not repeat them. As a separate read it cost $3.09, against $10.12 with Opus 5.5, and with a
-first read it gave 47 and 48 bugs. That missed the rule written before the run (50.25), but it is the cheapest gain for each bug seen here.
-
-Kinds: `stale_state`, `failure_path`, `concurrency`
 
 ### Read large changes in portions, then ask again
 
@@ -145,10 +169,20 @@ A large change gets few comments for each bug it holds. Portions of a few hundre
 
 Kinds: `other_place`, `unusual_case`, `local_logic`
 
-### Follow one concrete case to the end
+### Follow one real case to the end
 
-Four severe misses need it. Ask the agent to take the simplest real case of the change (first start, empty list, the example of the pull request) and
-walk it line by line to the end.
+Four severe misses need it. The agent takes one real use **of this change** and walks it line by line to the end. The case comes from the pull request, never from a fixed
+list, because each kind of project has its own:
+
+| The change is in | A case to follow |
+| --- | --- |
+| A library | One call, with the example of its documentation or of the pull request |
+| A backend | One request, from the route to the answer |
+| A database or a parser | One small query or one short text |
+| A screen | The first time it opens, before its data arrives |
+| A command or a job | One run, and the same run again |
+
+The four cases were a page that starts, a sentence that goes through a function, a window that closes, and a list that arrives before its panel (vb-1685, vb-2324, vb-1067, vb-875).
 
 Kinds: `local_logic`, `unusual_case`, `failure_path`
 
@@ -165,9 +199,18 @@ to stay out of the searches.
 
 Kinds: `external_contract`
 
-### Cut the extra comments
+### Show medium and above, fold the rest
 
-The second look doubles the comments and lowers the share that matches a known bug (70 comments at 60% became 130 at 46% in the first run). A cheap check of each comment has to come with it.
+The second look nearly doubles the comments: 70 became 130 in the first run. The reader already gives each one a severity, and most of the new ones are low. What stays if the low ones are folded:
+
+| Run | Comments | Bugs of 121 | Severe of 13 |
+| --- | --- | --- | --- |
+| States, first run | 130 to 56 | 61 to 34 | 10 to 9 |
+| States, second run | 123 to 54 | 54 to 30 | 10 to 9 |
+| "Find what you missed" | 112 to 55 | 52 to 34 | 9 to 9 |
+
+It costs nothing, and the low comments are still there for who wants them. The price is that 18 to 27 real bugs are folded too, nearly all of them small. It was read after the runs, so it needs a run where it is
+declared first. Another lab let a cheap model open the code behind each comment: it removed a third, kept nine bugs of ten and lost no severe one, but missed its own rule.
 
 Kinds: `test_or_docs`
 
@@ -185,5 +228,5 @@ Kinds: `external_contract`
 
 ## Do it again
 
-- `lab/library_source.py` downloads the libraries of a pull request; `lab/second-look-*.md` are the three second questions, word for word.
+- `lab/library_source.py` downloads the libraries of a pull request; `lab/second-look-*.md` are the second questions, word for word. `second-look-other-model.md` is the one Sonnet 5.5 got.
 - The runs, the matches and the reader that shows each bug stay on the owner's machine, because they hold benchmark text.
