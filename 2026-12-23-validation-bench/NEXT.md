@@ -77,6 +77,9 @@ left are in [LESSONS.md](LESSONS.md).
 | 6 | `read-dependency` | The dependency's real behaviour, for `external_contract`. In the lab it worked best as a second question ([why](LESSONS.md#held)) | no | unknown |
 | 7 | One final version, on `confirm` | The changes that went on, together | no | up to $180 on each model |
 
+**Waiting for the owner's yes, outside this order:** the [question map](lab/question-map.md) on the 128 of `confirm`. On `work` it found 175 bugs against 112 for one plain read, with no gain in
+severe ones. It is not proven until that run, about $320 to $335 in two steps, the first for $70.
+
 `WACHIMAN_EXP_ENCLOSING_CODE` can be added to any of these on an engine that has it. Compare each combination with the same engine without the
 switch, and repeat both sides: the same engine moved by 9 bugs and 7 points of precision between two runs.
 
