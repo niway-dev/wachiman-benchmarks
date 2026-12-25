@@ -1,0 +1,77 @@
+# Has this been tried?
+
+Read this before you propose a change to the reviewer, and add a row when a trial ends. One row for each idea: what happened, and where the proof is.
+
+- **Set**: `work` is 40 pull requests whose bugs we have read, so its figures are optimistic. `confirm` is 128 that stay unread. `lab` is a plain agent outside the engine, on
+  pull requests chosen for the idea: a lead, never a score.
+- **Verdict**: *holds* passed the rule written before the run; *no* failed it; *lead* is worth a trial and proves nothing yet; *open* has not run.
+- Severe means P0 or P1. Prices are list prices for the whole set.
+
+## The question the reader gets
+
+| Idea | Verdict | What happened | Set | Proof |
+| --- | --- | --- | --- | --- |
+| Five open questions in place of four passes | **holds** on Opus 5.5 | severe 74 to 98 of 177, 24% cheaper | `confirm` | [result](results/finder-lean-confirm.md) |
+| The same on Sonnet 5.5 | no | all bugs 51 to 70 of 269, precision -7.7 points | `work` | [result](results/sonnet-5-5-finder-work.md) |
+| One reader in four passes, no specialists | goes on, replaced by the five questions | severe 23 to 28 of 50, 34% cheaper | `work` | [result](results/one-reader-lean-work.md) |
+| The reader of 1.27.0 with new questions | goes on for its price only | severe 23 to 21 of 50, 32% cheaper | `work` | [result](results/cheap-v1-work.md) |
+| Ask for states and ways out inside question 5 | no | passed once, failed the repeat | lab | [lesson](LESSONS.md#rewrite-question-5-inside-the-first-read) |
+| Ask for lists with quoted lines in the first read | no | as many bugs as the plain question outside the pull request it was tuned on | lab | [below](#the-question-loop) |
+| Ask only about code, not tests or docs | open | built, not run | | `code-first` in [CHANGES.md](CHANGES.md) |
+| Follow one real case of the change to the end | open | 4 of the 18 severe misses need it | | [lesson](LESSONS.md#follow-one-real-case-to-the-end) |
+| Compare a new path with its twin | open | 2 of the 18 | | [lesson](LESSONS.md#compare-with-the-twin) |
+
+## A second look
+
+| Idea | Verdict | What happened | Set | Proof |
+| --- | --- | --- | --- | --- |
+| Ask again in the same session, about states | **holds** in the lab | about 42 to 61 and 54 of 121 bugs, $9 and $10 | lab | [lesson](LESSONS.md#ask-again-in-the-same-session) |
+| "Find what you missed", no new question | lead | 41 to 52 of 121: most of the gain is the second look | lab | [lesson](LESSONS.md#ask-again-in-the-same-session) |
+| The same, three rounds, on Sonnet 5.6 | no | 14 more bugs, one of them severe, and 167 more comments | `work` | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
+| Only on large or dangerous changes | decided by the owner, not built | $0.45 to $0.72 a bug on large ones, $0.60 to $1.22 on small ones | lab | [lesson](LESSONS.md#ask-again-when-the-change-is-large-or-dangerous) |
+| A second look by Sonnet 5.5 after its own first read | no | 1 more bug for $5.96 | lab | [below](#the-question-loop) |
+| A second look by Sonnet 5.5 after Opus 5.5 | **holds** in the lab | 11 and 14 more bugs of 121 for $3.36 and $3.18, no severe one | lab | [lesson](LESSONS.md#a-second-look-by-the-cheap-model) |
+| Several independent readers together | no | three readers find 45 of 54 severe bugs, one finds 42 to 44, for three times the price | 40 unread | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
+
+## What the reader is given
+
+| Idea | Verdict | What happened | Set | Proof |
+| --- | --- | --- | --- | --- |
+| The source of the libraries, at the pinned version | lead | 7 of 13 outside bugs against 4; best as a second question | lab | [lesson](LESSONS.md#give-the-agent-the-source-of-the-libraries) |
+| The libraries, for a second look by Sonnet 5.5 | no | 1 of 7 known library bugs in both runs, its rule asked for 2 | lab | [lesson](LESSONS.md#the-library-question-for-the-cheap-model) |
+| Hints from a script: removed calls, outside users | no | the same bugs without them | `work` | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
+| The whole function around each change | in trial | another thread, branch `bench/enclosing-code-trial` | `work` | `sonnet-5-5-enclosing-code`, when it lands |
+| Portions of about 400 changed lines | lead | 11 and 5 bugs, against 9 and 4.6 of three whole reads at the same price; two pull requests | lab | [below](#the-question-loop) |
+| A map of concrete questions, written and answered by Sonnet 5.5 | lead, still in trial | on the 40: 175 of 269 bugs, 38 of 50 severe, $71, 658 comments. One read by Opus 5.5: 112, 37, $47, 210 comments. More bugs, not more severe ones | `work`, one run | [below](#the-question-loop) |
+| The same map on five pull requests, repeated | no | 33 of 45 bugs once, then 26 and 27; its rule asked for 30 | lab | [below](#the-question-loop) |
+| Folders named `build` are skipped | a rule to fix | hid changed source and one known bug | `work` | [lesson](LESSONS.md#review-source-folders-named-build) |
+
+## Fewer comments
+
+| Idea | Verdict | What happened | Set | Proof |
+| --- | --- | --- | --- | --- |
+| Show medium and above, fold the low ones | lead, free | 130 to 56 comments, 10 to 9 severe bugs, 61 to 34 of all | lab, read after the fact | [lesson](LESSONS.md#show-medium-and-above-fold-the-rest) |
+| Drop comments about tests, docs and cleanup | lead, free | precision 48.5% to 60.3%, no severe bug lost | `work` | [NEXT.md](NEXT.md#how-much-of-the-noise-is-tests-docs-and-cleanup) |
+| A cheap model opens the code behind each comment | no, by a little | removes 31%, not the 40% of its rule; keeps 91% of the bugs and every severe one | lab | [below](#the-question-loop) |
+| A verifier over every candidate | no | no better than the reader's own confidence | `work` | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
+
+## Models
+
+| Idea | Verdict | What happened | Set | Proof |
+| --- | --- | --- | --- | --- |
+| Claude 5.6 as the reader | not judged here | finds more on this set, which merged before its training ended | `work` | [the rule](../README.md#which-benchmark-to-use) |
+| Sonnet 5.5 finds other bugs than Opus 5.5 | no | adds 7 to the 171 of 269 that Opus found over all its runs | `work` | [below](#the-question-loop) |
+| Version 2 against 1.27.0 | no gain in severe bugs | 23 and 23 of 50, at 2.2 times the price | `work` | [result](results/v1-27-0-work.md) |
+
+## The question loop
+
+A lab of another thread, still running on 2026-12-25. It changes the question on a few pull requests, looks, and repeats. Its rows above are counts from its journal, which stays on
+the owner's machine because it holds benchmark text. One or two runs each, on five or six pull requests, except the map on the 40. That one is counted before its
+filter of comments, which had not finished.
+
+## How to use it
+
+1. Look for the idea here, then in [CHANGES.md](CHANGES.md), which lists the engine trials with the kinds of bug each one aims at.
+2. If it failed, say what is different this time before asking for money.
+3. A lab result goes to the engine as a trial of [PROTOCOL.md](PROTOCOL.md). It is adopted only on `confirm`.
+4. Write the result as a row here, with its figures, also when it fails.
