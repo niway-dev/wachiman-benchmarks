@@ -21,7 +21,7 @@ How to read the figures:
   lines it added 6 and 3 at $0.60 and $1.22 each, and nothing at all in 2 and 4 of the 6.
 - **Sonnet 5.5 can do the second look for a third of the price**, with the findings of Opus 5.5 in hand: 11 and 14 more bugs for $3.36 and $3.18. None was severe.
 - **The source of the libraries finds bugs that no reading of the repository can prove**, best as a second question.
-- **22 of the 269 bugs were never found**, by five engines and every lab run on these 40 that was graded by 2026-12-25 at 02:00. Three are severe. It was 31 the day before: a run
+- **22 of the 269 bugs were never found**, by five engines and every lab run on these 40 that was graded by 2026-12-25 at 01:40. Three are severe. It was 31 the day before: a run
   of [another lab](INDEX.md#the-question-loop) that turns the change into concrete questions found nine of them.
 
 ## Held
