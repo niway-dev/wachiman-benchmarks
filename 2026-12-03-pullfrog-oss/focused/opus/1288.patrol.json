@@ -1,0 +1,122 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `replay-1288` of varlock against 79fafc7ab0acd01adb34cc7ac4624adc60fdefa8 (merge-base 79fafc7)",
+    "repository": {
+      "name": "varlock"
+    },
+    "base": {
+      "sha": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8",
+      "ref": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8"
+    },
+    "head": {
+      "sha": "625088970427e379d290c2d210d3836b9902c48e",
+      "ref": "replay-1288"
+    },
+    "title": "replay-1288",
+    "description": "Share one in-flight resolution between concurrent ConfigItem.resolve() calls",
+    "author": "voiys"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.336",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      ".bumpy/concurrent-item-resolve.md",
+      "packages/varlock/src/env-graph/lib/config-item.ts",
+      "packages/varlock/src/env-graph/test/concurrent-resolve.test.ts"
+    ],
+    "reviewed": [
+      "packages/varlock/src/env-graph/lib/config-item.ts",
+      "packages/varlock/src/env-graph/test/concurrent-resolve.test.ts",
+      ".bumpy/concurrent-item-resolve.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/varlock/src/env-graph/lib/config-item.ts",
+      "line": 1059,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Re-entrant resolve() on the @currentEnv item now awaits its own promise and never settles",
+      "body": "The new guard returns `_resolveInFlight` to every caller, including a caller that is nested inside that same run. The `@currentEnv` item reaches itself whenever one of its own decorators calls `forEnv()`. Take this schema: `# @required=forEnv(prod)` on `APP_ENV` while `@currentEnv=$APP_ENV`. Here is the chain:\n\n1. `earlyResolve()` (config-item.ts:502) calls `resolve()` and `_resolveInFlight` is set.\n2. `_resolve` calls `resolveMetadata()` (1091), which sets `isMetadataResolved = true` (1019) and calls `processRequired()`.\n3. `requiredDec.resolve()` (528) runs `forEnv`, which calls `getCurrentEnv()` (resolver.ts:699, 245-247), which calls `dataSource.resolveCurrentEnv()`.\n4. `resolvedValue` is still undefined, so it calls `envFlagItem.earlyResolve()` again (data-source.ts:317-318), which calls `this.resolve()`.\n5. That nested call now returns the outer run's promise, and the outer run is awaiting the nested call.\n\nNeither promise ever settles. Before this change, the nested call skipped `resolveMetadata` (its flag was already set), resolved the value, and the outer run went on. So this config used to work. The same trap fires for a dynamic `@type=if(forEnv(...), ...)` on the env item (the deferred parts resolve at 1158-1163, before `resolvedValue` is set). It also fires for any other dependency cycle that goes back through `earlyResolve`. There is no cycle guard for this in env-graph. When nothing else keeps the event loop alive, Node just exits, so the user gets no error at all.\n\nOne fix: only share the run with callers outside it. For example, keep the in-flight promise but let a re-entrant call (one made while the item's own metadata or value resolution is on the stack) fall through to the old path. Another option is to dedupe only the validation step that produced the duplicate warnings. Please also add a regression test with `@required=forEnv(prod)` on the `@currentEnv` item.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/varlock/src/env-graph/test/concurrent-resolve.test.ts",
+      "line": 32,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "Tests cover only the concurrent sibling case, not the re-entrant case the change also affects",
+      "body": "Both tests use parallel `forEnv()` calls from other items. Nothing checks that an item that reaches itself (the `@currentEnv` item with its own `@required=forEnv(...)`) still resolves. That is the path where sharing the in-flight promise behaves differently from before. A test that loads such a schema and awaits `resolveEnvValues()` would catch the hang described on config-item.ts:1059.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "ConfigItem.resolve() now returns the in-flight promise to any non-reset caller while a run is pending",
+      "location": "packages/varlock/src/env-graph/lib/config-item.ts:1059",
+      "status": "closed",
+      "evidence": [
+        "packages/varlock/src/env-graph/lib/config-item.ts:491-503",
+        "packages/varlock/src/env-graph/lib/config-item.ts:1014-1022",
+        "packages/varlock/src/env-graph/lib/config-item.ts:1058-1067",
+        "packages/varlock/src/env-graph/lib/config-item.ts:512-541",
+        "packages/varlock/src/env-graph/lib/resolver.ts:245-247",
+        "packages/varlock/src/env-graph/lib/resolver.ts:697-700",
+        "packages/varlock/src/env-graph/lib/data-source.ts:314-320",
+        "packages/varlock/src/env-graph/lib/decorators.ts:214-237"
+      ],
+      "equivalent_path": "Before this change every call ran the body. A second call that arrived while the first was pending either returned at the `isResolved` check (1085) or resolved the value again. resolveMetadata deduped itself with `isMetadataResolved` (1015-1019).",
+      "before_after": "Callers: earlyResolve (config-item.ts:502), which is reached from data-source.ts:318, data-source.ts:1129, data-source.ts:350/532 and env-graph.ts:673; and resolveEnvValues (env-graph.ts:987). Sibling concurrent callers now share one run, which removes the duplicate validation. A caller nested inside the same run (forEnv inside the env item's own decorators, which goes through resolveCurrentEnv and then earlyResolve) now awaits its own outer promise.",
+      "visible_effect": "Concurrent case: each item gets its validation warnings once. Re-entrant case: resolution never finishes, so the load hangs or the process exits silently.",
+      "failure_mode": "If _resolve throws (for example config-item.ts:1188), every caller sharing the run gets the same rejection, and `finally` clears the slot. For a self re-entrant call the promise never settles, and nothing reports it.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "I found one blocker: the change can make resolution hang.\n\nThe new `_resolveInFlight` guard in `packages/varlock/src/env-graph/lib/config-item.ts:1059` hands the same pending promise to every non-reset `resolve()` call. That fixes the duplicate validation warnings when sibling `forEnv()` calls resolve the `@currentEnv` item at the same time. But a call made from inside that same run now waits on itself. This happens when the env item's own decorator uses `forEnv()`, for example `@required=forEnv(prod)` or `@type=if(forEnv(...), ...)`. That leads through `resolveCurrentEnv` and `earlyResolve` back to `resolve()`, which waits on its own run, and neither promise ever settles. Before the change, the nested call resolved the value and went on.\n\nConfidence on the blocker is medium, not high. I read every step of the chain, but I did not run anything, so the hang itself is not confirmed. The new tests only cover the concurrent case, not this re-entrant one. The changeset file is fine.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 68,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 18,
+      "costUsd": 0.4310240000000001
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8"
+  },
+  "execution": {
+    "costUsdEstimate": 0.4310240000000001,
+    "usage": {
+      "input": 20,
+      "output": 7887,
+      "cacheRead": 310770,
+      "cacheWrite": 42210
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 18,
+    "durationMs": 84129,
+    "stop": "complete",
+    "notices": []
+  }
+}
