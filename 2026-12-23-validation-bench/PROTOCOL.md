@@ -69,6 +69,8 @@ difference that the same engine also gives against itself is noise.
 this switch. An offline check, which calls no model, says the added code holds the place of 11 of the 37 places behind the severe bugs that run missed, and every place of 3 of those 16 bugs. So
 the most it can explain is about 3 severe bugs won; more than that is chance or an indirect effect, and is reported as such. It is dropped if it loses 2 severe bugs
 or more in net, or if the cost goes up more than 25%, even with GOES ON.
+Result: GOES ON by one bug (9 more of 269; 8 would have failed), at the same cost. The three severe bugs whose whole code the switch added were all missed again, and one of
+the five severe bugs won had part of its missing code added. So the gain is not explained by the intended mechanism, and it needs a repeat before it is believed.
 
 **Why all bugs filter on `work` and only P0+P1 decide on `confirm`.** `work` has 50 severe bugs, so one is 2 points. A
 simulation gives the chance of proving a real gain with one pass on each side:
