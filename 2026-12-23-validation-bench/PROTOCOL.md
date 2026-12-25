@@ -72,6 +72,11 @@ or more in net, or if the cost goes up more than 25%, even with GOES ON.
 Result: GOES ON by one bug (9 more of 269; 8 would have failed), at the same cost. The three severe bugs whose whole code the switch added were all missed again, and one of
 the five severe bugs won had part of its missing code added. So the gain is not explained by the intended mechanism, and it needs a repeat before it is believed.
 
+**Declared for `sonnet-5-5-enclosing-code-2` on 2026-12-25, before its first run.** The same engine and switches again, against `sonnet-5-5-v2`, the engine Sonnet users have
+today. The first run beat that engine too, but that comparison was made after seeing the result; this one is declared. The first result holds if this run passes the `work` rules
+against `sonnet-5-5-v2`, finds 20 severe bugs or more (the first found 23) and keeps strict precision at 43% or more (the first had 47%). It does not say how much the
+enclosing code adds to the five questions: that needs `sonnet-5-5-finder-2` as well.
+
 **Why all bugs filter on `work` and only P0+P1 decide on `confirm`.** `work` has 50 severe bugs, so one is 2 points. A
 simulation gives the chance of proving a real gain with one pass on each side:
 
