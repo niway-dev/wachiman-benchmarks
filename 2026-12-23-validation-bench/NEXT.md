@@ -9,6 +9,9 @@ Wachiman branch. Start here before a new trial; the rules are in [PROTOCOL.md](P
   read, for less money ([ADOPT](results/finder-lean-confirm.md)).
 - **On Sonnet 5.5, the default Claude model of the product, they do not pass yet.** They find more bugs and cost less, but too many
   comments match nothing ([STOPS](results/sonnet-5-5-finder-work.md)).
+- **Sending the whole function around each change has no proven gain yet.** Its first run found 79 bugs with 47.0% precision; the same engine
+  again found 70 with 39.8% ([first](results/sonnet-5-5-enclosing-code-work.md), [repeat](results/sonnet-5-5-enclosing-code-2-work.md)). The owner
+  keeps it to be tried again, also together with other changes.
 - **The next step is less noise.** `code-first` is built for that and has not run.
 
 ## Where each engine stands
@@ -22,6 +25,8 @@ The same 40 pull requests (`work`), one pass each:
 | **Five questions** | Opus 5.5 | **32** | **103** | 48.5% | 196 | 1.47 |
 | v2 (`27d3179c`) | Sonnet 5.5 | 16 | 51 | 46.7% | 105 | 0.84 |
 | Five questions | Sonnet 5.5 | 21 | 70 | 39.0% | 172 | 0.59 |
+| Five questions and enclosing code | Sonnet 5.5 | 23 | 79 | 47.0% | 164 | 0.58 |
+| The same engine again | Sonnet 5.5 | 22 | 70 | 39.8% | 171 | 0.65 |
 
 - **These 40 favour the five questions a little**: their misses were read while the questions were written. On the other 128, with
   Opus, the gain in P0+P1 was 13.6 points instead of 18.0.
@@ -69,7 +74,10 @@ That both ideas address the cause is a hypothesis.
 | 6 | `read-dependency` | The dependency's real behaviour, for `external_contract` | no | unknown |
 | 7 | One final version, on `confirm` | The changes that went on, together | no | up to $180 on each model |
 
-The figures are the cost of the closest finished run, without grading. The last one for Sonnet includes its v2 baseline on the 128, which has
+`WACHIMAN_EXP_ENCLOSING_CODE` can be added to any of these on an engine that has it. Compare each combination with the same engine without the
+switch, and repeat both sides: the same engine moved by 9 bugs and 7 points of precision between two runs.
+
+The figures are the cost of the closest finished run, without grading; grading adds $15 to $19 on Sonnet. The last one for Sonnet includes its v2 baseline on the 128, which has
 never run.
 
 ```bash
