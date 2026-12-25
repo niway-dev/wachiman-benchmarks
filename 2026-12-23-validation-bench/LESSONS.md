@@ -210,8 +210,17 @@ The second look nearly doubles the comments: 70 became 130 in the first run. The
 | States, second run | 123 to 54 | 54 to 30 | 10 to 9 |
 | "Find what you missed" | 112 to 55 | 52 to 34 | 9 to 9 |
 
-It costs nothing, and the low comments are still there for who wants them. The price is that 18 to 27 real bugs are folded too, nearly all of them small. It was read after the runs, so it needs a run where it is
-declared first. Another lab let a cheap model open the code behind each comment: it removed a third, kept nine bugs of ten and lost no severe one, but missed its own rule.
+It costs nothing, and the low comments are still there for who wants them. The price is that 18 to 27 real bugs are folded too, nearly all of them small.
+
+On all 40 `work` pull requests, with the runs of two other labs, it folds a few severe bugs:
+
+| Run | Comments | Bugs of 269 | Severe of 50 |
+| --- | --- | --- | --- |
+| One read by Opus 5.5 | 210 to 114 | 112 to 79 | 37 to 33 |
+| The map of questions, Sonnet 5.5 | 658 to 259 | 175 to 120 | 38 to 36 |
+
+So **fold them, never delete them**. All of this was read after the runs, so it needs a run where it is declared first. A cheap model that opens the code behind each comment and
+drops some is worse: on 34 pull requests it lost 5 of the 33 severe bugs found.
 
 Kinds: `test_or_docs`
 

@@ -40,9 +40,9 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 | The source of the libraries, at the pinned version | lead | 7 of 13 outside bugs against 4; best as a second question | lab | [lesson](LESSONS.md#give-the-agent-the-source-of-the-libraries) |
 | The libraries, for a second look by Sonnet 5.5 | no | 1 of 7 known library bugs in both runs, its rule asked for 2 | lab | [lesson](LESSONS.md#the-library-question-for-the-cheap-model) |
 | Hints from a script: removed calls, outside users | no | the same bugs without them | `work` | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
-| The whole function around each change | in trial | another thread, branch `bench/enclosing-code-trial` | `work` | `sonnet-5-5-enclosing-code`, when it lands |
+| The whole function around each change, on Sonnet 5.5 | no gain shown, kept by the owner to try again | the same engine gave 79 and then 70 bugs, precision 47.0% and 39.8% | `work`, two runs | [first](results/sonnet-5-5-enclosing-code-work.md), [repeat](results/sonnet-5-5-enclosing-code-2-work.md) |
 | Portions of about 400 changed lines | lead | 11 and 5 bugs, against 9 and 4.6 of three whole reads at the same price; two pull requests | lab | [below](#the-question-loop) |
-| A map of concrete questions, written and answered by Sonnet 5.5 | lead, still in trial | on the 40: 175 of 269 bugs, 38 of 50 severe, $71, 658 comments. One read by Opus 5.5: 112, 37, $47, 210 comments. More bugs, not more severe ones | `work`, one run | [below](#the-question-loop) |
+| A map of concrete questions, written and answered by Sonnet 5.5 | **holds** for all bugs, no gain in severe ones | 175 of 269 bugs, 38 of 50 severe, $71, 658 comments. One read by Opus 5.5: 112, 37, $47, 210 comments | `work`, one run | [below](#the-question-loop) |
 | The same map on five pull requests, repeated | no | 33 of 45 bugs once, then 26 and 27; its rule asked for 30 | lab | [below](#the-question-loop) |
 | Folders named `build` are skipped | a rule to fix | hid changed source and one known bug | `work` | [lesson](LESSONS.md#review-source-folders-named-build) |
 
@@ -50,9 +50,9 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 
 | Idea | Verdict | What happened | Set | Proof |
 | --- | --- | --- | --- | --- |
-| Show medium and above, fold the low ones | lead, free | 130 to 56 comments, 10 to 9 severe bugs, 61 to 34 of all | lab, read after the fact | [lesson](LESSONS.md#show-medium-and-above-fold-the-rest) |
+| Show medium and above, fold the low ones | lead, free | the second look: 130 to 56 comments, 10 to 9 severe bugs. On the 40: one Opus read 210 to 114 comments, 37 to 33 severe; the map 658 to 259, 38 to 36 | read after the runs | [lesson](LESSONS.md#show-medium-and-above-fold-the-rest) |
 | Drop comments about tests, docs and cleanup | lead, free | precision 48.5% to 60.3%, no severe bug lost | `work` | [NEXT.md](NEXT.md#how-much-of-the-noise-is-tests-docs-and-cleanup) |
-| A cheap model opens the code behind each comment | no, by a little | removes 31%, not the 40% of its rule; keeps 91% of the bugs and every severe one | lab | [below](#the-question-loop) |
+| A cheap model opens the code behind each comment and drops some | no | on 34 pull requests it lost 5 of the 33 severe bugs found; with the low ones cut too, 7 of 33 | `work` | [below](#the-question-loop) |
 | A verifier over every candidate | no | no better than the reader's own confidence | `work` | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
 
 ## Models
@@ -65,9 +65,8 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 
 ## The question loop
 
-A lab of another thread, still running on 2026-12-25. It changes the question on a few pull requests, looks, and repeats. Its rows above are counts from its journal, which stays on
-the owner's machine because it holds benchmark text. One or two runs each, on five or six pull requests, except the map on the 40. That one is counted before its
-filter of comments, which had not finished.
+A lab of another thread, paused on 2026-12-25. It changes the question on a few pull requests, looks, and repeats. Its rows above are counts from its journal, which stays on the
+owner's machine because it holds benchmark text. One or two runs each, on five or six pull requests, except the map and the filter of comments, which ran on the 40 or on 34 of them.
 
 ## How to use it
 
