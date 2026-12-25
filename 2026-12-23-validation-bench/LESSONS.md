@@ -21,7 +21,8 @@ How to read the figures:
   lines it added 6 and 3 at $0.60 and $1.22 each, and nothing at all in 2 and 4 of the 6.
 - **Sonnet 5.5 can do the second look for a third of the price**, with the findings of Opus 5.5 in hand: 11 and 14 more bugs for $3.36 and $3.18. None was severe.
 - **The source of the libraries finds bugs that no reading of the repository can prove**, best as a second question.
-- **31 of the 269 bugs were never found**, by five engines and every lab run on these 40 that was graded by 2026-12-25. Three are severe.
+- **22 of the 269 bugs were never found**, by five engines and every lab run on these 40 that was graded by 2026-12-25 at 02:00. Three are severe. It was 31 the day before: a run
+  of [another lab](INDEX.md#the-question-loop) that turns the change into concrete questions found nine of them.
 
 ## Held
 
@@ -136,7 +137,7 @@ What would have found each of the 18 severe bugs that the five questions missed.
 | Know how an outside service behaves, or run the app | vb-1041, vb-918 | Not by reading |
 | Everything was sent and it was not seen | vb-2222 | Two other engines reported it: chance |
 
-Of the 31 bugs never found, 17 need other code of the repository, 7 only the changed code and 7 something outside. The severe ones are vb-918, vb-225
+Of the 22 bugs never found, 13 need other code of the repository, 4 only the changed code and 5 something outside. The severe ones are vb-918, vb-225
 and vb-1041: one needs the app running and two need to know how a live service behaves. vb-1648 was found by every arm of this lab, so it proves nothing
 about the idea it suggested.
 
