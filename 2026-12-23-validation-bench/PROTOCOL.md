@@ -65,6 +65,11 @@ difference that the same engine also gives against itself is noise.
 **Declared for `sonnet-5-5-code-first` on 2026-12-24, before its first run.** It has to pass the `work` rules against `sonnet-5-5-v2`, the engine Sonnet users have today.
 `sonnet-5-5-finder` failed them on precision alone (-7.7 points, the limit is -3). Its figures are also read next to `sonnet-5-5-finder`: 3 severe bugs fewer in net, or more, drops it.
 
+**Declared for `sonnet-5-5-enclosing-code` on 2026-12-24, before its first run.** It has to pass the `work` rules against `sonnet-5-5-finder`, which differs only in
+this switch. An offline check, which calls no model, says the added code holds the place of 11 of the 37 places behind the severe bugs that run missed, and every place of 3 of those 16 bugs. So
+the most it can explain is about 3 severe bugs won; more than that is chance or an indirect effect, and is reported as such. It is dropped if it loses 2 severe bugs
+or more in net, or if the cost goes up more than 25%, even with GOES ON.
+
 **Why all bugs filter on `work` and only P0+P1 decide on `confirm`.** `work` has 50 severe bugs, so one is 2 points. A
 simulation gives the chance of proving a real gain with one pass on each side:
 

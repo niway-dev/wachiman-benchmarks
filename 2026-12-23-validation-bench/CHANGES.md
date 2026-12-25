@@ -30,3 +30,4 @@ Within reach: how many of the 191 bugs pass 1 missed on Work are of the kinds th
 | `code-comments-only` | finder-lean, without the comments whose topic is tests, docs or cleanup. No change to the reading. `scripts/by_topic.py` gives its effect on finished runs | none |  | not built | not built |
 | `while-it-waits` | finder-lean, with question 5 also asking what can change while the code waits for an answer | `concurrency`, `stale_state` | 43 | not built | not built |
 | `read-dependency` | Let the reader open the source or the documentation of the dependency a changed line calls. The pull requests of this set come without installed packages, so today it answers from memory | `external_contract` | 18 | not built | not built |
+| `sonnet-5-5-enclosing-code` | sonnet-5-5-finder, with the whole enclosing function of each changed production file next to the diff, so the reader does not have to open the file to see it | `local_logic`, `lost_behaviour` | 22 |  |  |
