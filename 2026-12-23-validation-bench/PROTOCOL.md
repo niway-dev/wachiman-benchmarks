@@ -76,6 +76,8 @@ the five severe bugs won had part of its missing code added. So the gain is not 
 today. The first run beat that engine too, but that comparison was made after seeing the result; this one is declared. The first result holds if this run passes the `work` rules
 against `sonnet-5-5-v2`, finds 20 severe bugs or more (the first found 23) and keeps strict precision at 43% or more (the first had 47%). It does not say how much the
 enclosing code adds to the five questions: that needs `sonnet-5-5-finder-2` as well.
+Result: STOPS on precision (39.8%, down 6.9 points from `sonnet-5-5-v2`), so the first result does not hold. It found 22 severe bugs, 70 in all, for $25.9: the same as
+`sonnet-5-5-finder` in all bugs and precision. The same engine twice gave 79 and 70 bugs, and 47.0% and 39.8% precision: one pass cannot show a difference of that size.
 
 **Why all bugs filter on `work` and only P0+P1 decide on `confirm`.** `work` has 50 severe bugs, so one is 2 points. A
 simulation gives the chance of proving a real gain with one pass on each side:
