@@ -131,6 +131,8 @@ export function parseManifestTsv(tsvPath: string): ManifestRow[] {
       const i = idx(name);
       return i >= 0 ? (cols[i] ?? "") : "";
     };
+    const prTitle = get("pr_title");
+    const prBody = get("pr_body");
     return {
       id: get("id"),
       mode: (get("mode") as ManifestRow["mode"]) || "representative",
@@ -148,6 +150,8 @@ export function parseManifestTsv(tsvPath: string): ManifestRow[] {
       fix_sha: get("fix_sha"),
       pr_url: get("pr_url"),
       notes: get("notes"),
+      ...(prTitle ? { pr_title: prTitle } : {}),
+      ...(prBody ? { pr_body: prBody } : {}),
     };
   });
 }
