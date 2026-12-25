@@ -98,3 +98,26 @@ Before it starts:
 3. **The control nobody ran:** a second plain Opus read on `work`, about $47, joined to the first. It says how much of the gain is the map and how much is only reading twice.
 
 After that, in order: severe bugs (Opus only on the parts the map marks as high), fewer comments without losing severe ones, and a design for the engine.
+
+## To review with DeepSeek
+
+**Asked by the owner on 2026-12-25; not run.** Two questions: how much changes when DeepSeek does the work instead of Sonnet 5.5, and whether its price lets us run the map at a larger scale,
+starting with the full set.
+
+**What we know.** In the engine, on 15 other pull requests, DeepSeek V4.1 Flash at low effort cost 7.6 times less than Sonnet 5.5 ($0.05 against $0.38 a pull request) and found about as
+many bugs, but took 5 times longer and had 5 failed calls ([report](../../2026-12-20-opencode-deepseek-validation/README.md)). Nobody has given it the map. If the same ratio held here, the map would
+cost about $0.25 a pull request and $30 on the 128. That is a guess: the map asks for many more turns and longer answers.
+
+**What to run,** on the 14 pull requests of agent-orchestrator, where every other reader already has a figure:
+
+| | Map written by | Questions answered by | What it tells | Defects of 74 |
+| --- | --- | --- | --- | --- |
+| Known | Sonnet 5.5 | Sonnet 5.5 | The reference | 62, 17 of 20 serious, $23.58 |
+| 1 | Nobody: one plain read | DeepSeek | How good it is without the map | not run |
+| 2 | Sonnet 5.5, the maps we already have | DeepSeek | Whether it can answer; only the reader changes | not run |
+| 3 | DeepSeek | DeepSeek | Whether the cheap version of everything holds | not run |
+
+Count bugs, severe bugs, comments, price, minutes and failed calls. If row 2 or 3 stays close to the reference, run it on `work` next and on the 128 after that, with its rule written first.
+The figures of one model do not count as proof for the other.
+
+**What is missing to start:** the owner's word that there is room in the DeepSeek plan, and a way to call it from the lab, which today calls only Claude.
