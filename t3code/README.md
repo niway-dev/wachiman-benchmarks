@@ -78,6 +78,10 @@ t3code/scripts/run-set.sh --dry-run ~/path/to/t3code-fork escaped /tmp/out -- --
 
 ## How to score
 
+Run figures (cost, tokens, turns, failed calls, engine time, mode) for runs from Wachiman 1.24.0 on come from
+the usage log: see [the agent-orchestrator section](../agent-orchestrator/README.md#run-figures-from-the-usage-log-wachiman-1240-and-later).
+`cases.tsv` has no `head` column, so pass each reviewed commit with `--head <sha>`. Catches are scored as below.
+
 By reading, one finding at a time, against the case's `golden_cause` and `golden_location`. List
 what a run said:
 
