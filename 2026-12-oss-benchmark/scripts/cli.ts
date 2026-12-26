@@ -19,7 +19,12 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runVersionComparison, scoreComparisonFromOutDir } from "./compare.ts";
-import { runBlindJudge, runCrossFamilyJudge } from "./judge.ts";
+import {
+  BENCHMARK_JUDGE_DEFAULTS,
+  runBlindJudge,
+  runCrossFamilyJudge,
+  type CrossJudgeProvider,
+} from "./judge.ts";
 import { formatManifestTsv, mineRepresentativeRepo, mineTargetPr } from "./mine.ts";
 import {
   cleanupPullfrogSecrets,
@@ -87,10 +92,10 @@ Commands:
   run          Run Wachiman locally in zero-leak fixtures (--manifest <tsv> --out <dir> --wachiman-bin <bin> [--runs-subdir wachiman-runs] [--prompt <file> --prompt-runs beside|instead] [--max-spend-usd 20] [--verifier-model claude-sonnet-5-5] [--dry-run])
   run-prompt   Run a standalone prompt in isolated claude -p (--manifest <tsv> --out <dir> --prompt <file> [--runs-subdir prompt-only-runs] [--max-spend-usd 15] [--dry-run])
   packets      Build strictly blinded judge packets + key.json (--manifest <tsv> --out <dir> [--wachiman-arm tool=dir[=label]]... [--bots-dir <dir>] [--extra-bot-dir <dir>]... [--no-bots] [--seed 2026-12-12])
-  judge        Run automated structured blind judge (--manifest <tsv> --out <dir> [--model claude-sonnet-5-5] [--max-spend-usd 15] [--dry-run])
-  judge-cross  Run cross-family blind second judge via Codex (--manifest <tsv> --out <dir> [--model gpt-6.3-astra] [--effort medium] [--filter high-and-disagreements|all] [--dry-run])
+  judge        Run automated structured blind judge (--manifest <tsv> --out <dir> [--model claude-sonnet-5-5] [--effort high] [--max-spend-usd 15] [--dry-run])
+  judge-cross  Run cross-family blind second judge (--manifest <tsv> --out <dir> [--provider codex|antigravity] [--model gpt-6.1-sol] [--effort medium] [--max-cases 20 (antigravity default)] [--filter high-and-disagreements|all] [--dry-run])
   report       Unblind and generate report.md + analytics.json (--out <dir> [--wachiman-arm tool=dir]... [--primary-arm <tool>] [--pullfrog-byok-summary <path>])
-  compare      One-command vNext vs vPrev regression/ablation run + Release Gate scorecard (--manifest <tsv> --out <dir> --baseline tool=dir[=label] --candidate-name <name> [--wachiman-bin <bin> | --candidate-dir <dir>] [--extra-arm tool=dir]... [--bots-dir <dir>] [--extra-bot-dir <dir>]... [--cross-judge-model gpt-6.3-astra] [--cross-judge-effort medium] [--max-mean-cost-usd 0.45] [--max-fp 0] [--required-case <id>]... [--skip-cross-judge] [--dry-run])
+  compare      One-command vNext vs vPrev regression/ablation run + Release Gate scorecard (--manifest <tsv> --out <dir> --baseline tool=dir[=label] --candidate-name <name> [--wachiman-bin <bin> | --candidate-dir <dir>] [--extra-arm tool=dir]... [--bots-dir <dir>] [--extra-bot-dir <dir>]... [--cross-judge-provider codex|antigravity] [--cross-judge-model gpt-6.1-sol] [--cross-judge-effort medium] [--cross-judge-max-cases N] [--max-mean-cost-usd 0.45] [--max-fp 0] [--required-case <id>]... [--skip-cross-judge] [--dry-run])
   scorecard    Re-score an already-judged outDir into scorecard.md + scorecard.json at $0 (--out <dir> --baseline tool=dir --candidate tool=dir [--max-mean-cost-usd 0.45] [--max-fp 0] [--required-case <id>]...)
   pullfrog-setup            One isolated replay repo per source repo + Draft PRs (--manifest <tsv> --owner <gh-owner> --out <dir> [--prefix bench-pf-] [--public] [--ssh-host <alias>] [--set-secret <ENV_VAR>] [--cache-root <dir>] [--dry-run])
   pullfrog-trigger          Start Pullfrog reviews sequentially (--map <json> [--model anthropic/claude-opus-5-5] [--effort high] [--mode ready|comment] [--delay-sec 10] [--limit N] [--force] [--dry-run])
@@ -262,8 +267,10 @@ async function main() {
     const res = await runCrossFamilyJudge({
       manifestPath,
       outDir,
-      model: flags.get("model") ?? "gpt-6.2-sol",
-      effort: flags.get("effort") ?? "high",
+      provider: flags.get("provider") as CrossJudgeProvider | undefined,
+      model: flags.get("model"),
+      effort: flags.get("effort"),
+      maxCases: flags.has("max-cases") ? Number(flags.get("max-cases")) : undefined,
       caseFilter: (flags.get("filter") as "high-and-disagreements" | "all") ?? "high-and-disagreements",
       dryRun: bools.has("dry-run"),
       keepExisting: !bools.has("rerun"),
@@ -314,11 +321,13 @@ async function main() {
       maxSpendUsd: flags.has("max-spend-usd") ? Number(flags.get("max-spend-usd")) : undefined,
       allowApiKey: bools.has("allow-api-key"),
       extraWachimanArgs: extraWachimanArgs.length > 0 ? extraWachimanArgs : undefined,
-      judgeModel: flags.get("judge-model") ?? "claude-sonnet-5-5",
-      judgeEffort: flags.get("judge-effort") ?? "high",
+      judgeModel: flags.get("judge-model") ?? BENCHMARK_JUDGE_DEFAULTS.primary.model,
+      judgeEffort: flags.get("judge-effort") ?? BENCHMARK_JUDGE_DEFAULTS.primary.effort,
       judgeMaxSpendUsd: flags.has("judge-max-spend-usd") ? Number(flags.get("judge-max-spend-usd")) : undefined,
-      crossJudgeModel: flags.get("cross-judge-model") ?? "gpt-6.3-astra",
-      crossJudgeEffort: flags.get("cross-judge-effort") ?? "medium",
+      crossJudgeProvider: flags.get("cross-judge-provider") as CrossJudgeProvider | undefined,
+      crossJudgeModel: flags.get("cross-judge-model"),
+      crossJudgeEffort: flags.get("cross-judge-effort"),
+      crossJudgeMaxCases: flags.has("cross-judge-max-cases") ? Number(flags.get("cross-judge-max-cases")) : undefined,
       crossJudgeFilter: flags.get("cross-judge-filter") as "high-and-disagreements" | "all" | undefined,
       skipCrossJudge: bools.has("skip-cross-judge"),
       seed: flags.get("seed"),

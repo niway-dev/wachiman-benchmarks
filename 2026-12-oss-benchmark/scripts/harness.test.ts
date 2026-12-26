@@ -16,7 +16,13 @@ import {
   runVersionComparison,
   scoreComparisonFromOutDir,
 } from "./compare.ts";
-import { parseJudgeJsonResponse, shouldRunCrossJudge } from "./judge.ts";
+import {
+  BENCHMARK_JUDGE_DEFAULTS,
+  parseJudgeJsonResponse,
+  resolveCrossJudgeConfig,
+  selectCrossJudgeSample,
+  shouldRunCrossJudge,
+} from "./judge.ts";
 import { formatManifestTsv, isEligibleRepresentativePr } from "./mine.ts";
 import { buildAllPackets, buildPacketMarkdown, deterministicShuffle, parseManifestTsv } from "./packets.ts";
 import {
@@ -1215,7 +1221,7 @@ describe("version comparison scorecard & release gates (compare.ts)", () => {
         dryRun: true,
       });
       expect(dry.plannedSteps).toHaveLength(6);
-      expect(dry.plannedSteps[4]).toContain("gpt-6.3-astra (medium)");
+      expect(dry.plannedSteps[4]).toContain("codex:gpt-6.1-sol (medium)");
       expect(existsSync(join(tmp, "dry-out"))).toBe(false);
 
       // Re-score on disk writes scorecard.md and scorecard.json
@@ -1267,5 +1273,39 @@ describe("version comparison scorecard & release gates (compare.ts)", () => {
     for (const id of devIds) expect(heldoutIds.has(id)).toBe(false);
     expect(devIds.size + heldoutIds.size).toBe(masterIds.size);
     for (const id of masterIds) expect(devIds.has(id) || heldoutIds.has(id)).toBe(true);
+  });
+
+  test("cross-judge defaults use Codex gpt-6.1-sol (medium) and cap Antigravity Neon Medium to 20 stratified PRs", () => {
+    expect(BENCHMARK_JUDGE_DEFAULTS.primary).toEqual({ model: "claude-sonnet-5-5", effort: "high" });
+    expect(resolveCrossJudgeConfig({})).toEqual({
+      provider: "codex",
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      maxCases: undefined,
+    });
+    expect(resolveCrossJudgeConfig({ provider: "antigravity" })).toEqual({
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      effort: "medium",
+      maxCases: 20,
+    });
+    expect(resolveCrossJudgeConfig({ model: "gemini-4-neon" })).toEqual({
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      effort: "medium",
+      maxCases: 20,
+    });
+
+    const manDir = join(import.meta.dir, "..", "manifests");
+    const heldout51 = parseManifestTsv(join(manDir, "2026-12-pub-heldout-51.tsv"));
+    const sampleA = selectCrossJudgeSample(heldout51, 20);
+    const sampleB = selectCrossJudgeSample(heldout51, 20);
+    expect(sampleA).toHaveLength(20);
+    expect(sampleA.map((r) => r.id)).toEqual(sampleB.map((r) => r.id));
+    expect(new Set(sampleA.map((r) => r.id)).size).toBe(20);
+    // Stratified across languages present in heldout51
+    const langsAll = new Set(heldout51.map((r) => r.language));
+    const langsSample = new Set(sampleA.map((r) => r.language));
+    expect(langsSample.size).toBe(langsAll.size);
   });
 });
