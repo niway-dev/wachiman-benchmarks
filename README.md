@@ -22,6 +22,10 @@ Decided by the owner on 2026-12-23. Follow this before starting any run.
   Validation Bench) decide; the total and the false positives are reported next to them.
 - **Claude 5.6 is measured on wachiman-41.** 80% of the Validation Bench pull requests merged before October 2026, so 5.6 may
   have seen them in training. That benchmark reports 5.6 separately for the same reason.
+- **Do not discard a reasoning-heavy idea solely on a negative Sonnet 5.5 result** (decided by the owner on 2026-12-26).
+  Ideas that require deeper multi-step reasoning (such as a second look or dependency source reading) can fail on Sonnet 5.5
+  while winning on stronger models. Verify them on Opus 5.5 on Validation Bench, or evaluate them on Claude 5.6 (Sonnet 5.6 /
+  Opus 5.6) on `wachiman-41`. Sonnet 5.5 screening still applies to noise-reduction changes such as `code-first`.
 - **A sample score is never published as a Validation Bench score.**
 - **Validation Bench data carries a marker string** that lets others detect it in training data. Keep it in any copy.
 - **A run that spends money needs the owner's yes.**

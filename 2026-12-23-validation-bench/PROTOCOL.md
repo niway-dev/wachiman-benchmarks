@@ -62,6 +62,12 @@ difference that the same engine also gives against itself is noise.
 **Another model.** A change names its `"model"`, and `"against"` names a rival on the same model. The rival that starts a model has
 `"isBaseline": true`: `sonnet-5-5-v2` for Sonnet 5.5. The script refuses to compare two models.
 
+**Model-agnostic rule (decided by the owner on 2026-12-26).** Do not discard a reasoning-heavy idea (such as a second look or
+dependency source reading) solely because it fails on Sonnet 5.5: earlier trials showed `finder-lean`, dependency sources, and a
+second look all failed on Sonnet 5.5 while winning on Opus 5.5. A negative on Sonnet 5.5 only withholds enabling the switch by
+default on Sonnet 5.5; confirm the idea on Opus 5.5 here, or evaluate it on Claude 5.6 (Sonnet 5.6 / Opus 5.6) on `wachiman-41`.
+Sonnet 5.5 remains the right screen for noise-reduction changes such as `code-first`.
+
 **Declared for `sonnet-5-5-code-first` on 2026-12-24, before its first run.** It has to pass the `work` rules against `sonnet-5-5-v2`, the engine Sonnet users have today.
 `sonnet-5-5-finder` failed them on precision alone (-7.7 points, the limit is -3). Its figures are also read next to `sonnet-5-5-finder`: 3 severe bugs fewer in net, or more, drops it.
 
