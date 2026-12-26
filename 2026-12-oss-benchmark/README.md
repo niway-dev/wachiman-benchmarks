@@ -114,8 +114,8 @@ and blind judge on Sonnet 5.5 high with `--strict-mcp-config` (**~$0.20–$0.35/
 | **Full Public Benchmark** (6 repos × 5 rep + 10 target) | 40 | ~$22 – $32 | ~$8 – $14 | **~$30 – $46** | ~10–16% (Max 20x) / ~25–40% (Max 5x) | ~2–3 h |
 | **Extended Public Benchmark** (60 PRs) | 60 | ~$35 – $48 | ~$12 – $21 | **~$47 – $69** | ~15–24% (Max 20x) / ~35–55% (Max 5x) | ~3–4.5 h |
 
-> Always store raw run outputs outside this git repository (e.g. `~/Documents/Workspace/Personal/wachiman-data/oss-bench-<date>`)
-> and commit only curated manifests, anonymized reports, and scripts here.
+> While a run is going, write its raw output to a permanent folder outside this repository (e.g. `~/Documents/Workspace/Personal/wachiman-data/oss-bench-<date>`),
+> never to a temporary one. When it ends, follow [Keep the raw output](../README.md#keep-the-raw-output).
 
 ---
 
