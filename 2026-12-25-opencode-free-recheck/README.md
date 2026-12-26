@@ -10,7 +10,7 @@
 
 ## Result
 
-**No regression. The same three High findings out of six pull requests, with one false positive in place of two.** Gemini graded both runs: the baseline in the original report, this one here.
+**No regression. Three High findings out of six pull requests in both runs, with one false positive in place of two.** Gemini graded both runs: the baseline in the original report, this one here.
 
 | | Baseline (2026-12-22/23) | Re-run (2026-12-25) |
 | --- | --- | --- |
@@ -26,14 +26,16 @@ Per pull request:
 
 | PR | Baseline | Re-run |
 | --- | --- | --- |
-| [orpc-2570](https://github.com/middleapi/orpc/pull/2570) | 5 findings: 1 High, 2 Minor, 2 false positives | 1 Minor: the new fallback swallows the encoding error, so neither the trace nor Pino logs it |
+| [orpc-2570](https://github.com/middleapi/orpc/pull/2570) | 5 findings: 1 High, 2 Minor, 2 false positives | 1 Minor: the new fallback swallows the encoding error, so neither the trace nor Pino logs it. The baseline's High, graded lower |
 | [browser-use-6624](https://github.com/browser-use/browser-use/pull/6624) | 1 High (URL-encoded `whsec_` secrets escape the scrubber), 2 Minor | The same High, 1 Minor (dictionary keys are not scrubbed) |
 | [cline-15644](https://github.com/cline/cline/pull/15644) | 1 High (one-shot `/team` runs lose agent teams) | The same High, graded critical; a new High: a one-shot prompt on a terminal with no credentials no longer asks for the OAuth login and runs with an empty key; 1 Minor (the README still promises teams in one-shot runs); 1 false positive (empty piped stdin cannot reach the TUI, which exits on a non-terminal stdin) |
 | [fiber-5004](https://github.com/gofiber/fiber/pull/5004) | 0: missed the rate-limiter High | 0: missed it again |
 | [ast-grep-3172](https://github.com/ast-grep/ast-grep/pull/3172) | 0 | 0 |
 | [biome-13614](https://github.com/biomejs/biome/pull/13614) | 0 | 0 |
 
-The three Highs are not the same three. The re-run lost the orpc finding Gemini graded important in the baseline and gained the cline OAuth one. Its only orpc finding may be the same issue graded lower; the baseline's finding text was not kept, so this cannot be checked.
+The three Highs are not the same three. The re-run gained the cline OAuth one. The orpc bug Gemini graded important in the baseline was found again, on the same line (`packages/server/src/adapters/standard/handler.ts:257`, an encoding failure that is never recorded), but this time Gemini graded it minor. So the re-run missed none of the three baseline Highs; the grade changed, not the finding. In the baseline the other judge, `claude-sonnet-5-5`, had already graded it minor.
+
+*Corrected on 2026-12-25: this paragraph first said the orpc finding was lost and could not be checked because the baseline's text was not kept. The text had been kept outside this repository.*
 
 ## Limits
 
