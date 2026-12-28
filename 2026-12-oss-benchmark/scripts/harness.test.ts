@@ -16,7 +16,7 @@ import {
   runVersionComparison,
   scoreComparisonFromOutDir,
 } from "./compare.ts";
-import { parseJudgeJsonResponse, shouldRunCrossJudge } from "./judge.ts";
+import { parseJudgeJsonResponse, shouldRunCrossJudge, validateJudgePayload } from "./judge.ts";
 import { formatManifestTsv, isEligibleRepresentativePr } from "./mine.ts";
 import { buildAllPackets, buildPacketMarkdown, deterministicShuffle, parseManifestTsv } from "./packets.ts";
 import {
@@ -135,6 +135,15 @@ describe("bots detection & strict blinding", () => {
     expect(wachiFinding.text).toContain("Missing lock release");
     expect(wachiFinding.text).toContain("early return skips unlock");
     expect(detectBlindingLeaks(wachiFinding.text)).toEqual([]);
+  });
+
+  test("detectBlindingLeaks ignores bare 'exhaustive' and spaced tier assignments but flags real leaks", () => {
+    expect(detectBlindingLeaks("AGENTS.md asks for exhaustive match")).toEqual([]);
+    expect(detectBlindingLeaks("const tier = standard")).toEqual([]);
+    expect(detectBlindingLeaks("tier=exhaustive").length).toBeGreaterThan(0);
+    expect(detectBlindingLeaks("tier=light").length).toBeGreaterThan(0);
+    expect(detectBlindingLeaks("patrol-v2").length).toBeGreaterThan(0);
+    expect(detectBlindingLeaks("squad:specialist").length).toBeGreaterThan(0);
   });
 });
 
@@ -289,6 +298,89 @@ describe("judge parsing & strict mode-separated analytics", () => {
     expect(out).toHaveLength(2);
     expect(out[0]!.cluster_id).toBe("c01");
     expect(out[1]!.cluster_id).toBeNull();
+  });
+
+  test("parses bare JSON judge output whose rationale contains literal triple backticks", () => {
+    const raw = JSON.stringify({
+      case_id: "zeroclaw-13707",
+      findings: [
+        {
+          finding_id: "A-f01",
+          arm_label: "Arm A",
+          verdict: "real-important",
+          defect_class: "other",
+          evidence_location: "in-diff",
+          difficulty: 2,
+          actionability: "should-fix",
+          cluster_id: "c01",
+          rationale: "Fence in prose: ```cargo build``` is rendered literally.",
+        },
+      ],
+    });
+    const out = parseJudgeJsonResponse(raw, "zeroclaw-13707");
+    expect(out).toHaveLength(1);
+    expect(out[0]!.rationale).toContain("```cargo build```");
+  });
+
+  test("parses fenced JSON with inner triple backticks and braces in surrounding prose", () => {
+    const payload = {
+      case_id: "zeroclaw-13707",
+      findings: [
+        {
+          finding_id: "A-f01",
+          arm_label: "Arm A",
+          verdict: "real-minor",
+          defect_class: "logic-edge-case",
+          evidence_location: "in-diff",
+          difficulty: 1,
+          actionability: "nice-to-have",
+          cluster_id: null,
+          rationale: "Inline fence ```cargo build``` in rationale.",
+        },
+      ],
+    };
+    const rawWithBeforeAndAfter = [
+      "Here is the verdict {note before}",
+      "```json",
+      JSON.stringify(payload, null, 2),
+      "```",
+      "Trailing prose {note after}",
+    ].join("\n");
+    const out = parseJudgeJsonResponse(rawWithBeforeAndAfter, "zeroclaw-13707");
+    expect(out).toHaveLength(1);
+    expect(out[0]!.rationale).toBe("Inline fence ```cargo build``` in rationale.");
+    expect(out[0]!.cluster_id).toBe("solo-A-f01");
+  });
+
+  test("validates a structured_output object directly even when rationale contains triple backticks", () => {
+    const out = validateJudgePayload(
+      {
+        case_id: "zeroclaw-13707",
+        findings: [
+          {
+            finding_id: "B-f01",
+            arm_label: "Arm B",
+            verdict: "false-positive",
+            defect_class: "other",
+            evidence_location: "in-diff",
+            difficulty: 1,
+            actionability: "noise",
+            cluster_id: "c01",
+            rationale: "Quoted ```cargo build``` snippet is unrelated.",
+          },
+        ],
+      },
+      "zeroclaw-13707",
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]!.rationale).toContain("```cargo build```");
+    expect(out[0]!.cluster_id).toBeNull();
+    expect(() => parseJudgeJsonResponse("not json at all", "zeroclaw-13707")).toThrow(
+      "Judge output for zeroclaw-13707 contained no JSON object",
+    );
+    expect(() => parseJudgeJsonResponse('{"case_id":"zeroclaw-13707"}', "zeroclaw-13707")).toThrow(
+      "Judge JSON for zeroclaw-13707 missing 'findings' array",
+    );
   });
 
   test("computeModeAnalytics never blends representative and target, and computes head-to-head + clean PR 0-FP", () => {

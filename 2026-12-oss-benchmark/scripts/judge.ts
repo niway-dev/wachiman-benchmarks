@@ -122,24 +122,15 @@ const VALID_ACTIONABILITY = new Set<Actionability>([
   "noise",
 ]);
 
-/** Extracts and validates the judge JSON payload from raw model text (tolerates fenced ```json blocks). */
-export function parseJudgeJsonResponse(rawText: string, expectedCaseId: string): JudgedFinding[] {
-  const trimmed = rawText.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  const candidate = fenced?.[1]?.trim() ?? trimmed;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start < 0 || end < start) throw new Error(`Judge output for ${expectedCaseId} contained no JSON object`);
-
-  const parsed = JSON.parse(candidate.slice(start, end + 1)) as {
-    case_id?: string;
-    findings?: unknown[];
-  };
-  if (!Array.isArray(parsed.findings)) {
+/** Validates an already-parsed judge payload object and normalizes its findings. */
+export function validateJudgePayload(parsed: unknown, expectedCaseId: string): JudgedFinding[] {
+  const payload =
+    typeof parsed === "object" && parsed !== null ? (parsed as { findings?: unknown }) : undefined;
+  if (!payload || !Array.isArray(payload.findings)) {
     throw new Error(`Judge JSON for ${expectedCaseId} missing 'findings' array`);
   }
 
-  return parsed.findings.map((item, idx) => {
+  return payload.findings.map((item, idx) => {
     if (typeof item !== "object" || item === null) {
       throw new Error(`Finding #${idx} for ${expectedCaseId} is not an object`);
     }
@@ -185,6 +176,48 @@ export function parseJudgeJsonResponse(rawText: string, expectedCaseId: string):
       rationale: String(r.rationale ?? "").trim(),
     };
   });
+}
+
+/**
+ * Extracts and validates the judge JSON payload from raw model text.
+ * Tries candidate JSON strings in order: the raw trimmed text, the outermost fenced block
+ * (first opening fence to last closing fence), then the first `{` to last `}` slice.
+ * Accepts the first candidate that parses to an object with a `findings` array.
+ */
+export function parseJudgeJsonResponse(rawText: string, expectedCaseId: string): JudgedFinding[] {
+  const trimmed = rawText.trim();
+  const candidates: string[] = [trimmed];
+
+  const fenceOpen = /```(?:json)?\s*/i.exec(trimmed);
+  if (fenceOpen) {
+    const bodyStart = fenceOpen.index + fenceOpen[0].length;
+    const fenceClose = trimmed.lastIndexOf("```");
+    if (fenceClose >= bodyStart) candidates.push(trimmed.slice(bodyStart, fenceClose).trim());
+  }
+
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start >= 0 && end >= start) candidates.push(trimmed.slice(start, end + 1));
+
+  let sawValidJson = false;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    sawValidJson = true;
+    if (typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { findings?: unknown }).findings)) {
+      return validateJudgePayload(parsed, expectedCaseId);
+    }
+  }
+
+  if (sawValidJson) {
+    throw new Error(`Judge JSON for ${expectedCaseId} missing 'findings' array`);
+  }
+  throw new Error(`Judge output for ${expectedCaseId} contained no JSON object`);
 }
 
 export async function runBlindJudge(opts: {
@@ -322,13 +355,16 @@ export async function runBlindJudge(opts: {
         total_cost_usd?: number;
       };
       const costUsd = Number(cliEnvelope.total_cost_usd ?? 0);
+      totalCostUsd += costUsd;
       let findings: JudgedFinding[];
       try {
-        const rawPayload =
-          cliEnvelope.structured_output !== undefined
-            ? JSON.stringify(cliEnvelope.structured_output)
-            : (cliEnvelope.result ?? "");
-        findings = parseJudgeJsonResponse(rawPayload, row.id);
+        const structured = cliEnvelope.structured_output;
+        if (typeof structured === "object" && structured !== null) {
+          findings = validateJudgePayload(structured, row.id);
+        } else {
+          const rawPayload = typeof structured === "string" ? structured : (cliEnvelope.result ?? "");
+          findings = parseJudgeJsonResponse(rawPayload, row.id);
+        }
       } catch (err) {
         console.error(`[fail-judge-parse] ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
         continue;
@@ -342,7 +378,6 @@ export async function runBlindJudge(opts: {
         findings,
       };
       writeFileSync(outPath, JSON.stringify(result, null, 2) + "\n", "utf8");
-      totalCostUsd += costUsd;
       judged++;
       console.log(`[ok-judge] ${row.id} $${costUsd.toFixed(3)} (${Math.round(durationMs / 1000)}s, ${findings.length} judged)`);
     } finally {
@@ -505,7 +540,13 @@ export async function runCrossFamilyJudge(opts: {
       }
 
       const rawOut = readFileSync(outMsgFile, "utf8");
-      const findings = parseJudgeJsonResponse(rawOut, row.id);
+      let findings: JudgedFinding[];
+      try {
+        findings = parseJudgeJsonResponse(rawOut, row.id);
+      } catch (err) {
+        console.error(`[fail-cross-judge-parse] ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
       const result: JudgePacketResult = {
         case_id: row.id,
         judge_model: `${model}(${effort})`,

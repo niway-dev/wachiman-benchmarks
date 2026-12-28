@@ -65,7 +65,7 @@ export const FORBIDDEN_LEAK_PATTERNS: readonly RegExp[] = [
   /bench-(?:pf|wm)-/i,
   /shadow\s+auto-approve/i,
   /<!--\s*(?:wachi|coderabbit|pullfrog|greptile|cubic|metadata:|summary by)/i,
-  /\b(?:patrol-v2|squad:specialist|exhaustive|tier=)\b/i,
+  /\b(?:patrol-v2|squad:specialist|tier=)\b/i,
   /confidence\s+(?:high|medium|low|score)/i,
   /\$\d+\.\d{2,4}/,
 ];
