@@ -9,24 +9,27 @@ This repository holds data and reports only. The reviewer's code, specs and deci
 
 ## Which benchmark to use
 
-Decided by the owner on 2026-12-23. Follow this before starting any run.
+Decided by the owner on 2026-12-23 (short names and judge policy updated 2026-12-28). Follow this before starting any run.
 
 | Name | What it is | Use it to |
 | --- | --- | --- |
-| **Validation Bench** | [Greptile's public benchmark](https://github.com/greptileai/validation-bench): 168 pull requests, 1,046 labelled bugs, 227 of them P0 or P1 | Publish the official figure, always on all 168 |
-| **Validation Bench sample** | A fixed part of those 168, in two groups. Its order is in [a draft](https://github.com/niway-dev/wachiman-benchmarks/pull/106); its size is set when the full run is graded | Improve Wachiman: try ideas on one group, confirm them on the other |
-| **[wachiman-41](2026-12-oss-benchmark/wachiman-41.md)** | Our own 41 public pull requests, already reviewed by other tools | Compare with CodeRabbit, Greptile, Cubic and Pullfrog, and measure Claude 5.6 |
-| Martian | An older public set of 50 pull requests | **Nothing new.** Retired; its past runs stay as history |
+| **`greptile-168`** *(Validation Bench)* | [Greptile's public benchmark](https://github.com/greptileai/validation-bench): 168 pull requests, 1,046 labelled bugs, 227 of them P0 or P1 | Publish the official figure (always on all 168) and confirm engine changes on `confirm` |
+| **`greptile-40`** *(Validation Bench `work`)* | The 40-PR `work` sample of those 168 (order in [the sample draft](https://github.com/niway-dev/wachiman-benchmarks/pull/106)) | Iterate fast on engine ideas before confirming on the rest of `greptile-168` |
+| **`greptile-lite-50`** | 50 fresh multi-language public pull requests reviewed live by Greptile v5/v6 (TS, Python, Go, Rust, C++) | Direct head-to-head against Greptile v5 (and future v6) across languages |
+| **[`wachiman-41`](2026-12-oss-benchmark/wachiman-41.md)** | Our own 41 public pull requests, already reviewed by CodeRabbit, Greptile, Cubic and Pullfrog | Compare across rivals and measure Claude 5.6 without training overlap |
+| **`martian-50`** *(Martian)* | An older public set of 50 pull requests | **Ad-hoc spot checks only when explicitly requested by the owner** (not a general gate; past runs stay as history) |
 
 - **The goal is more High and Critical bugs than the other tools**, not more bugs in total. High and Critical (P0 and P1 on
-  Validation Bench) decide; the total and the false positives are reported next to them.
-- **Claude 5.6 is measured on wachiman-41.** 80% of the Validation Bench pull requests merged before October 2026, so 5.6 may
+  `greptile-168`) decide; the total and the false positives are reported next to them.
+- **Claude 5.6 is measured on `wachiman-41`.** 80% of the `greptile-168` pull requests merged before October 2026, so 5.6 may
   have seen them in training. That benchmark reports 5.6 separately for the same reason.
 - **Do not discard a reasoning-heavy idea solely on a negative Sonnet 5.5 result** (decided by the owner on 2026-12-26).
   Ideas that require deeper multi-step reasoning (such as a second look or dependency source reading) can fail on Sonnet 5.5
-  while winning on stronger models. Verify them on Opus 5.5 on Validation Bench, or evaluate them on Claude 5.6 (Sonnet 5.6 /
-  Opus 5.6) on `wachiman-41`. Sonnet 5.5 screening still applies to noise-reduction changes such as `code-first`.
-- **A sample score is never published as a Validation Bench score.**
+  while winning on stronger models. Verify them on Opus 5.5 on `greptile-168` / `greptile-40`, or evaluate them on Claude 5.6
+  (Sonnet 5.6 / Opus 5.6) on `wachiman-41`. Sonnet 5.5 screening still applies to noise-reduction changes such as `code-first`.
+- **Blind dual-family judging uses Claude (`claude-sonnet-5-5` high) + Gemini 4 Neon (`gemini-4-neon` high)** (updated
+  2026-12-28). Do not use `gpt-6.3-astra` / Codex as a cross-family judge.
+- **A sample score (`greptile-40`) is never published as a `greptile-168` (Validation Bench) score.**
 - **Validation Bench data carries a marker string** that lets others detect it in training data. Keep it in any copy.
 - **A run that spends money needs the owner's yes.**
 
