@@ -22,7 +22,7 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 | Follow one real case of the change to the end | open | 21 of the 171 bugs `main` misses, 3 of its 19 severe ones | | [lesson](LESSONS.md#follow-one-real-case-to-the-end) |
 | Compare a new path with its twin | open | 26 of the 171, 5 of the 19. The question alone is in `main` and does not get them, so the answer has to be written down | | [lesson](LESSONS.md#compare-with-the-twin) |
 | After a finding, ask what else goes wrong in the same place | open | in 9 of the 19 `main` commented on the same mechanism and stopped at the first cause | | [lesson](LESSONS.md#ask-what-else-goes-wrong-in-the-same-place) |
-| Close an action only with the line that proves it | open | 3 of the 19 were inside an action marked closed; one more was dropped as a design choice | | [lesson](LESSONS.md#close-an-action-only-with-the-line-that-proves-it) |
+| Close an action only with the line that proves it | open | 3 of the 19 were inside an action marked closed; one more was seen, called a design choice and left inside a comment about another problem | | [lesson](LESSONS.md#close-an-action-only-with-the-line-that-proves-it) |
 
 ## A second look
 
