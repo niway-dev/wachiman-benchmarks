@@ -166,8 +166,8 @@ Three habits explain most of the severe ones better than any missing text:
 
 - **It finds a neighbour and stops: 9 of 19** (vb-1040, vb-1648, vb-1731, vb-1098, vb-1067, vb-1526, vb-1685, vb-1496, vb-994). It commented on the same mechanism with another
   cause or another effect, and did not go on.
-- **It closes too early: 4 of 19.** In vb-994, vb-1067 and vb-2521 the bug was inside an action the review had marked closed. In vb-1496 the verifier confirmed that a check
-  is skipped and dropped it as a design choice.
+- **It closes too early: 4 of 19.** In vb-994, vb-1067 and vb-2521 the bug was inside an action the review had marked closed. In vb-1496 a specialist confirmed that a
+  check is skipped, called it a design choice and left it inside a comment about another problem. The verifier never judged it: on `work` it dropped one finding of 155.
 - **It was sent and not seen: 5 of 19** (vb-875, vb-1496, vb-1685, vb-2324, vb-2521). Every place was in the prompt.
 
 Of the bugs of the table above this section, `main` finds vb-1091, vb-115, vb-2508 and vb-2222. The first two needed the body of a called function, which `main` sends. For vb-2513 and vb-1648 the
