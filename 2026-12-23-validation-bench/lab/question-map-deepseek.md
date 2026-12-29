@@ -99,6 +99,27 @@ Sonnet 5.5 medium opened the code behind every comment and said if the failure c
 | 40 | Opus 5.5 high, no map | 11 | 4 | 6 | 8 | 0 | 0 |
 | 40 | Sonnet 5.5, map | 113 | 71 | 28 | 28 | 12 | 9 |
 
+## Can a stronger model filter the noise?
+
+**No, on this test, 2026-12-29.** The idea: DeepSeek writes many comments for little money, and a better model throws the bad ones away. Opus 5.6 at effort `high` opened the code behind each of the 448 map
+comments on the 14 pull requests, with the [published filter prompt](question-map-prompts.md#4-the-filter). One run.
+
+| Comments kept | Comments | All, of 74 | Serious, of 20 | Matching | Cost, with the review |
+| --- | --- | --- | --- | --- | --- |
+| DeepSeek, no map | 78 | 42 | 13 | 56% | $1.20 |
+| DeepSeek, map, every comment | 448 | 58 | 14 | 19% | $3.29 |
+| After Sonnet 5.5 medium | 257 | 50 | 12 | 28% | $6.96 |
+| After Opus 5.6 high | 263 | 49 | 13 | 27% | $32.71 |
+| After Opus 5.6 high, medium and above only | 57 | 21 | 11 | 51% | $32.71 |
+| Opus 5.5 high reads the change itself, no map | 99 | 46 | 18 | 44% | $16.69 |
+
+"After" drops what the model calls wrong, on purpose, not a defect, unnoticeable or older than the change.
+
+- **The better model does not filter better here.** It keeps about as many comments and bugs as Sonnet 5.5, for eight times the price ($29.42 against $3.67).
+- **The filter costs more than a good review.** Opus 5.5 reads the same changes for $16.69 and finds 18 serious defects.
+- **Most of what is left is low, not false.** Of the 263 comments kept, 206 are low. The short list drops them, and more than half of the listed bugs with them.
+- **"Noise" depends on who judges.** Of the 177 comments with no listed bug that Sonnet 5.5 would drop, Opus 5.6 keeps 57. Read the noise counts on this page as one judge's view.
+
 ## Time, failures and the plan
 
 - **Time.** One DeepSeek read took 8.4 minutes a pull request on the 14 and 8.2 on the 40 (longest, 25), with several running at once. With the map it took 11.1, and 3.6 more for the first map. Sonnet 5.5 took 1.6 and
