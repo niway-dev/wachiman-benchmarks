@@ -58,6 +58,11 @@ They merged between 2026-11-06 and 2026-12-14, after the October 2026 training c
 - **Compare** only on the pull requests both tools reviewed, and give each judge its own row.
 - **Never change the list.** A new selection gets a new name.
 
+## Results
+
+- [Wachiman `main`, 2026-12-28](report-wachiman41-main-2026-12-28.md), on Sonnet 5.6 and 5.5.
+- [Beta 4, 2026-12-16](report-heldout51-v2-beta4-2026-12-16.md), as "Mode 1".
+
 ## Limits
 
 - It is small, above all against Greptile (9), Cubic (9) and Pullfrog (5). A result from one run is a signal, not proof.

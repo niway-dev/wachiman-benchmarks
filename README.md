@@ -67,7 +67,7 @@ or [`2026-12-oss-benchmark/scripts/cli.ts`](2026-12-oss-benchmark/BENCHMARK-PLAY
 
 | Report | What it compares | Data | Text |
 | --- | --- | --- | --- |
-| [2026-12 OSS benchmark](2026-12-oss-benchmark/README.md) | CodeRabbit, Greptile, Cubic and Pullfrog on public pull requests: [baseline](2026-12-oss-benchmark/baseline-2026-12-12.md), [known escaped bugs](2026-12-oss-benchmark/report-mode2-2026-12-12.md), [beta 4](2026-12-oss-benchmark/report-beta4-2026-12-12.md), [Pullfrog with our key, 3 arms](2026-12-oss-benchmark/report-byok-3way-2026-12-15.md) and [4 arms](2026-12-oss-benchmark/report-byok-4way-v2-beta4-2026-12-16.md), [51 held-out](2026-12-oss-benchmark/report-heldout51-v2-beta4-2026-12-16.md) | `results-*.json` beside each report | off git |
+| [2026-12 OSS benchmark](2026-12-oss-benchmark/README.md) | CodeRabbit, Greptile, Cubic and Pullfrog on public pull requests: [baseline](2026-12-oss-benchmark/baseline-2026-12-12.md), [known escaped bugs](2026-12-oss-benchmark/report-mode2-2026-12-12.md), [beta 4](2026-12-oss-benchmark/report-beta4-2026-12-12.md), [Pullfrog with our key, 3 arms](2026-12-oss-benchmark/report-byok-3way-2026-12-15.md) and [4 arms](2026-12-oss-benchmark/report-byok-4way-v2-beta4-2026-12-16.md), [51 held-out](2026-12-oss-benchmark/report-heldout51-v2-beta4-2026-12-16.md), [`main` on wachiman-41](2026-12-oss-benchmark/report-wachiman41-main-2026-12-28.md) | `results-*.json` beside each report | off git |
 | [agent-orchestrator](agent-orchestrator/README.md) | CodeRabbit, on the same commits it reviewed (Go and TypeScript) | `cases.tsv`, `replays/` | in git |
 | [t3code replays](t3code/replays/README.md) | CodeRabbit and Macroscope findings on 5 replayed pull requests | `replays/`, [`t3code/cases.tsv`](t3code/cases.tsv) | in git |
 | [2026-11-06 kaipu day](2026-11-06-kaipu-day/README.md) | CodeRabbit, live in CI for one day | `pairs/`, `verdicts.csv` | part: titles and links, no comment bodies |
@@ -133,7 +133,7 @@ Each experiment carries its own runner. Before you propose a change, read the
 
 | Report | What it is | Run with | Text |
 | --- | --- | --- | --- |
-| [2026-12-23 Validation Bench](2026-12-23-validation-bench/README.md) | 168 pull requests, 1,046 bugs, Opus 5.5 high, one pass; one row per bug | [`scripts/run.py`, `grade.py`, `export.py`](2026-12-23-validation-bench/PROTOCOL.md) | off git: the export leaves out the benchmark's own text on purpose |
+| [2026-12-23 Validation Bench](2026-12-23-validation-bench/README.md) | 168 pull requests, 1,046 bugs, Opus 5.5 high: the baseline and `main` with its six switches, one pass each; one row per bug | [`scripts/run.py`, `grade.py`, `export.py`](2026-12-23-validation-bench/PROTOCOL.md) | off git: the export leaves out the benchmark's own text on purpose |
 | [2026-12-18 ReviewBench pilot](2026-12-18-reviewbench-pilot/README.md) | 25 pull requests, judged by us | `scripts/review.sh`, `judge.sh` | in git |
 | [Martian](martian/README.md) | 50 pull requests. **Retired**, kept as history | `martian/scripts/run-weekly.sh` | in git; the judge's prompts and answers are lost |
 

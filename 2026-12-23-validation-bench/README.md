@@ -1,16 +1,50 @@
 # Validation Bench v0.1 with Wachiman, local, Opus 5.5 high
 
-Status: **pass 1 of 3 is done and graded (2026-12-23). This is Wachiman's first run on this benchmark: one pass, no judged
-precision, not an official score.**
+Status: **two engines have one graded pass each over the 168: `27d3179c` (2026-12-23, the baseline) and `main` `6f534aaf` with its six
+improvement switches on (2026-12-29). One pass, no judged precision, not an official score.**
 
 [Validation Bench](https://github.com/greptileai/validation-bench) is 168 merged pull requests from 36 public
 repositories with 1,046 labelled bugs, 227 of them P0 or P1. Greptile built it and is one of the reviewers scored on it.
 
-**In short: Wachiman found 97 of the 227 serious bugs (42.7%). Claude Code's own `/code-review` command with the same model and
-effort finds 57.6% at about half the price per review.** Wachiman's comments match a labelled bug more often (45.9% against 37.3%).
+**In short: Wachiman `main` with its six switches found 123 of the 227 serious bugs (54.2%); the baseline found 97 (42.7%). Claude Code's own
+`/code-review` command with the same model and effort finds 57.6% at half the price per review.** Wachiman's comments match a labelled bug more
+often (58.1% against 37.3%).
+
+Sections up to "The missed bugs by question" describe the baseline, unless they say otherwise.
 
 **What came after, and what to try next: [NEXT.md](NEXT.md).** One change has been adopted since, with Opus 5.5: the five questions. What was already tried, one row for each idea:
 [INDEX.md](INDEX.md). What the lab learned bug by bug: [LESSONS.md](LESSONS.md).
+
+## `main` with its six switches, on all 168 (2026-12-29)
+
+Opus 5.5 high, one pass for each engine, the same 168 pull requests, matcher and prompts of the benchmark.
+
+| Engine | P0+P1 of 227 | All of 1,046 | Comments | Strict precision | $ per review | Minutes, summed |
+| --- | --- | --- | --- | --- | --- | --- |
+| Baseline, `27d3179c` | 97 (42.7%) | 301 (28.8%) | 627 | 45.9% | 1.83 | 667 |
+| Five questions, `00432913` | 130 (57.3%) | 419 (40.1%) | 857 | 46.7% | 1.40 | 632 |
+| **`main` with six switches, `6f534aaf`** | **123 (54.2%)** | **382 (36.5%)** | **628** | **58.1%** | **1.96** | **862** |
+
+- **Better than the baseline.** P0+P1 +11.5 points (95% interval +6.0 to +16.9), strict precision +12.2 (+7.4 to +16.8), with the same number of
+  comments. On the 128 pull requests nobody has read it is +10.2 and +12.7, which is [ADOPT](results/main-6flags-confirm.md) by the rule written before the run.
+- **Not shown to be better than the five questions alone.** P0+P1 -3.1 (-9.0 to +2.7), all bugs -3.5 (-6.3 to -0.7), 40% more expensive. What it gains
+  is precision: +11.4 (+7.6 to +15.3).
+- **By P0+P1 recall it would sit 18th of 34**, level with Devin Review (54.5%). The baseline would sit 23rd.
+
+**Most of the extra money finds little.** Credit goes to the one comment the matcher chose, so this only approximates what removing a part would do:
+
+| Part | List price | Comments | P0+P1 credited | All bugs credited |
+| --- | --- | --- | --- | --- |
+| The reader | $198.6 | 541 | 117 | 346 |
+| Second look, on 85 pull requests | $48.8 | 55 | 2 | 21 |
+| Lead and specialists | $70.5 | 32 | 4 | 15 |
+| Verifier | $11.7 | | | |
+
+**What this does not show.** There is no run of `main` without switches on this set, so the gain cannot be split between the engine and its switches. The
+libraries step of the second look could not work: these pull requests come without installed packages. Claude Code was 2.1.358 here and 2.1.336 for the
+five questions, and four reviews ran at a time.
+
+One row for each bug, comment and pull request: [results/main-6flags/](results/main-6flags/). What it still misses: [LESSONS.md](LESSONS.md#what-main-still-misses).
 
 ## Found and missed
 
@@ -36,7 +70,7 @@ All 168 reviews ended `complete`: $308 at list price, $1.83 mean and $1.06 media
 
 ## Against the published results
 
-By P0+P1 recall Wachiman would sit 23rd of 34. A selection, from the published `results.mjs` on 2026-12-23. The others are the
+By P0+P1 recall `main` with six switches would sit 18th of 34 and the baseline 23rd. A selection, from the published `results.mjs` on 2026-12-23. The others are the
 mean of three passes and Wachiman is one, so a gap of a few points says nothing.
 
 | Reviewer | P0+P1 recall | Strict precision | $ per review | Median minutes |
@@ -47,8 +81,9 @@ mean of three passes and Wachiman is one, so a gap of a few points says nothing.
 | **Control: Claude Code `/code-review`, Opus 5.5 high** | **57.6%** | **37.3%** | **0.98** | **2.5** |
 | Devin Review | 54.5% | 77.3% | 0.56 | 3.6 |
 | Greptile v5 Plus | 43.3% | 72.8% | 3.00 | 8.0 |
-| **Wachiman, Opus 5.5 high (1 pass)** | **42.7%** | **45.9%** | **1.83** | **3.5** |
-| Wachiman, only `blocker` and `fix` | 39.2% to 39.6% | 64.9% | same run | same run |
+| **Wachiman `main` with six switches, Opus 5.5 high (1 pass)** | **54.2%** | **58.1%** | **1.96** | **4.3** |
+| Wachiman baseline, Opus 5.5 high (1 pass) | 42.7% | 45.9% | 1.83 | 3.5 |
+| Wachiman baseline, only `blocker` and `fix` | 39.2% to 39.6% | 64.9% | same run | same run |
 | Qodo CLI | 27.0% | 72.7% | 1.52 | 3.1 |
 | Copilot CLI, Sonnet 5.5 | 12.3% | 59.5% | 0.16 | 0.8 |
 | CodeRabbit CLI, deep | 11.9% | 61.2% | 1.00 | 4.5 |
@@ -59,11 +94,11 @@ the range.
 
 ## What is missing
 
-| To reach | P0+P1 bugs needed | More than today |
+| To reach | P0+P1 bugs needed | More than the baseline |
 | --- | --- | --- |
-| The control, 57.6% | 131 | +34 |
-| Greptile v6 Base, 69.8% | 158 | +61 |
-| Greptile v6 Apex, 83.3% | 189 | +92 |
+| The control, 57.6% | 131 | +34 (`main` with six switches: +8) |
+| Greptile v6 Base, 69.8% | 158 | +61 (+35) |
+| Greptile v6 Apex, 83.3% | 189 | +92 (+66) |
 
 Where the 130 missed P0+P1 bugs were lost, by one Sonnet 5.5 call per bug over the review's own record. The author's agent
 read ten at random against the review record and agreed with all ten; the rest are unchecked:
@@ -189,6 +224,8 @@ to 39.0%, more than the 3 points allowed, so the verdict is STOPS.
 changes and their results.
 
 ## What runs
+
+The baseline. The run of `main` differs only in the engine, its switches, the Claude Code version and one pass instead of three planned.
 
 | | |
 | --- | --- |
