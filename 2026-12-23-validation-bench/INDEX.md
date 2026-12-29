@@ -42,7 +42,9 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 | Hints from a script: removed calls, outside users | no | the same bugs without them | `work` | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
 | The whole function around each change, on Sonnet 5.5 | no gain shown, kept by the owner to try again | the same engine gave 79 and then 70 bugs, precision 47.0% and 39.8% | `work`, two runs | [first](results/sonnet-5-5-enclosing-code-work.md), [repeat](results/sonnet-5-5-enclosing-code-2-work.md) |
 | Portions of about 400 changed lines | lead | 11 and 5 bugs, against 9 and 4.6 of three whole reads at the same price; two pull requests | lab | [below](#the-question-loop) |
-| A map of concrete questions, written and answered by Sonnet 5.5 | lead, **not proven**: waits for the full set | 175 of 269 bugs, 38 of 50 severe, $71, 658 comments. One read by Opus 5.5: 112, 37, $47, 210 comments. No gain in severe bugs | `work`, one run | [lab](lab/question-map.md) |
+| A map of concrete questions, written and answered by Sonnet 5.5 | no, closed by the owner | 175 of 269 bugs, 38 of 50 severe, $71, 658 comments, 261 of them noise. One read by Opus 5.5: 112, 37, $47, 210 comments, 29 noise. No gain in severe bugs | `work`, one run | [lab](lab/question-map.md) |
+| The same map, written and answered by DeepSeek V4.1 Flash | no | 14 against 13 of 20 serious defects, 58 against 42 of 74 in all, and noise from 10 to 219 comments, up in all 14 pull requests | 14 of agent-orchestrator, one run | [lab](lab/question-map-deepseek.md) |
+| One plain read by DeepSeek V4.1 Flash | cheap and quiet, weak on severe bugs | 99 of 269 bugs, 25 of 50 severe, $3.68, 167 comments, 27 of them noise. Sonnet 5.6 read once: 153, 42, $34.53, 360, 63 | `work`, one run | [lab](lab/question-map-deepseek.md) |
 | The same map on five pull requests, repeated | no | 33 of 45 bugs once, then 26 and 27; its rule asked for 30 | lab | [below](#the-question-loop) |
 | Folders named `build` are skipped | a rule to fix | hid changed source and one known bug | `work` | [lesson](LESSONS.md#review-source-folders-named-build) |
 
@@ -66,7 +68,7 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 ## The question loop
 
 A lab of another thread, paused on 2026-12-25. It changes the question on a few pull requests, looks, and repeats. Its rows above are counts from its journal, which stays on the
-owner's machine because it holds benchmark text. The map of questions has its own page, with its prompts and what it still has to prove: [lab/question-map.md](lab/question-map.md). One or two runs each, on five or six pull requests, except the map and the filter of comments, which ran on the 40 or on 34 of them.
+owner's machine because it holds benchmark text. The map of questions has its own page, with its prompts and why it was closed: [lab/question-map.md](lab/question-map.md). Every count of this lab and of the recall lab: [lab/lab-data.md](lab/lab-data.md). One or two runs each, on five or six pull requests, except the map and the filter of comments, which ran on the 40 or on 34 of them.
 
 ## How to use it
 

@@ -98,6 +98,7 @@ Run with [`2026-12-oss-benchmark/scripts/cli.ts`](2026-12-oss-benchmark/BENCHMAR
 
 | Report | What it compares | Data | Text |
 | --- | --- | --- | --- |
+| [2026-12-28 DeepSeek and the question map](2026-12-23-validation-bench/lab/question-map-deepseek.md) | DeepSeek V4.1 Flash with and without the map, and against Sonnet 5.6 and Opus 5.5, with the noise counted. Plain agents in the lab, not the engine. Every count of both labs: [lab-data.md](2026-12-23-validation-bench/lab/lab-data.md) | `question-map-deepseek.json`, `question-loop.json`, `recall-lab.json` | off git |
 | [2026-12-22 free tier](2026-12-22-opencode-free-tier/README.md) | OpenCode's `$0` DeepSeek V4.1 Flash: 11 pull requests, two blind judges, the quota and its recovery | `results.json` | off git |
 | [2026-12-22 MiniMax M4](2026-12-22-opencode-minimax-m4-validation/README.md) | `low`, `medium` and `high` against DeepSeek and Claude | `results.json`, `analytics/`, `reports/` | off git |
 | [2026-12-21 Claude 5.6](2026-12-21-models-5-6/README.md) | Claude 5.6 against 5.5 as the reviewer | `verdicts-*.json`, `costs.json` | off git, except the Martian sample in `packets/` |

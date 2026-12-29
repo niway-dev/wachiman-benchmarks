@@ -1,6 +1,6 @@
 # The prompts of the question map, word for word
 
-Used by the lab in [question-map.md](question-map.md), which is **not proven yet**. They were frozen on 2026-12-25: change one and the figures of that page stop
+Used by the lab in [question-map.md](question-map.md), which the owner **closed as a failed experiment**. They were frozen on 2026-12-25: change one and the figures of that page stop
 applying to it. They hold no text from a benchmark, but the sheet was written after reading the bugs missed on `work`.
 
 ## 1. The wide map

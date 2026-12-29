@@ -1,8 +1,25 @@
-# The question map: more bugs, not proven yet
+# The question map: more bugs, far more noise, closed
 
-**Status, 2026-12-25: a lead. Do not build it or quote it as a result.** On 40 pull requests we had already studied it found many more bugs than one plain read, and about as many severe
-ones. Nobody has run it on the other 128 of the set, and that is the evidence it needs ([what would prove it](#what-would-prove-it)). It is a lab of plain agents outside the
-engine; no release holds it.
+**Status, 2026-12-29: closed by the owner as a failed experiment. Do not build it or quote it as a result.** On 40 pull requests we had already studied it found many more bugs than one plain
+read. Nearly all of the extra ones are low, it made far more noise (261 of its 658 comments, 40%), and we cannot show any gain in severe bugs. The run on the other 128 pull requests of the
+set is not planned. It was a lab of plain agents outside the engine; no release holds it. Every count of this lab and of its sister lab: [lab-data.md](lab-data.md).
+
+## Why it was tried, and why it was closed
+
+**Tried because asking the exact question helps.** With the first map (written by Sonnet 5.5, answered by Opus 5.5 high, six pull requests of `work`), a question asked for 28 of the 60 bugs
+and the reader reported 22 of those. No question asked for the other 32, and it reported 7 of them.
+
+**Closed because the map paid for that with noise.** To ask for more bugs it asks many more questions, and the reader answers with many more comments. On `work`, by the same judge
+(Sonnet 5.5, which opened the code behind every comment):
+
+| 40 pull requests of `work` | Comments | Noise | Comments on a listed bug: severe, high, medium, low |
+| --- | --- | --- | --- |
+| One plain read, Opus 5.5 high | 210 | 29 (14%) | 37, 1, 28, 35 |
+| Map, Sonnet 5.5 | 658 | 261 (40%) | 38, 2, 29, 84 |
+
+"Noise" is a comment nobody should have written: a repeat, a failure that cannot happen, a choice made on purpose, not a defect, something nobody would notice, or a bug that was there
+before the change. High, medium and low are the judge's opinion. The map's kinds of comment are in [question-loop.json](question-loop.json), the plain read's in
+[recall-lab.json](recall-lab.json).
 
 ## In one minute
 
@@ -10,6 +27,7 @@ engine; no release holds it.
   Everything runs on Sonnet 5.5.
 - **What it found on `work`** (40 pull requests, one run): 175 of 269 bugs, against 112 for one read by Opus 5.5.
 - **What it did not improve.** Severe bugs: 38 of 50 against 37. That is no gain.
+- **What it added.** Noise: 261 comments against 29.
 - **What it costs.** $1.78 a pull request against $1.17, and three times the comments (658 against 210).
 
 ## How it works
@@ -63,7 +81,7 @@ The gain over the plain Opus read is +16, from +7 to +25; the rule asked for 10.
 
 Most of the noise is small and real: Opus 5.5, without knowing which were which, judged 45 filtered comments that match no listed bug, and called 31 of them real, 28 of those low.
 
-## Why this is not evidence yet
+## Limits of these figures
 
 - **We wrote the sheet after reading the bugs missed on `work`.** The figures on those 40 are optimistic, also on the 34 that were not used to try it.
 - **One run for each row**, and the five pull requests above show how much a run can move.
@@ -71,53 +89,23 @@ Most of the noise is small and real: Opus 5.5, without knowing which were which,
 - **The 14 pull requests are not a fair sample.** They were picked because CodeRabbit found a lot in them, and a list made by the tools under test decides what counts as a defect.
 - **It is not the engine.** It has no verifier, no publishing rules and another judge of matches, so its figures do not compare with those in `results/`.
 
-## What would prove it
+**One result goes the other way.** On the 14 pull requests of agent-orchestrator the Sonnet 5.5 map went from 13 to 17 of 20 serious defects. The four came from three pull requests.
+That is too few to call it a gain, and also too few to call it nothing.
 
-**The full set: the 128 pull requests of `confirm`, whose bugs nobody has read.** With the 40 above that completes the 168. Not run, and it needs the owner's yes.
+## Not planned: the run on `confirm`
 
-Part of the reference is already paid: another lab ran the same plain read, Opus 5.5 high, on 40 of the 128 and found 121 of 250 bugs and 35 of 54 severe ones, with 239 comments, for
-$41 ([draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107)). That lab counted several configurations on those 40, so they
-are unread but no longer fresh. The run can go in two steps:
-
-| Step | Run | About, at list price |
-| --- | --- | --- |
-| 1 | The map on those 40, prompts frozen as published here, against the read we have | $70 |
-| 2 | The map on the other 88 | $160 |
-| 2 | The plain read by Opus 5.5 high on the other 88 | $90 to $105 |
-| | **The full set** | **$320 to $335** |
-
-The estimates are the price for each pull request in the runs we have, without matching the comments to the bugs. The filter would add $25 on the 128.
-
-Before it starts:
-
-1. **Write the rule.** Proposed, not decided: more bugs than the plain read with the interval above zero, severe bugs not down by more than 3 points at the low end of the interval, and
-   $2.50 a pull request at most, on the 128. Passing it proves "more bugs", and says "more severe bugs" only if that interval is above zero too. Step 1 can only stop the run: go on
-   if the map finds more bugs than 121 and does not lose more than 3 severe ones.
-2. **Decide whether this is the version to spend `confirm` on.** [PROTOCOL.md](../PROTOCOL.md) keeps it closed until one final version, and each run wears it out. Its rule to adopt an
-   engine asks for more severe bugs and for precision that holds. With what `work` shows, the map would probably fail both parts of it.
-3. **The control nobody ran:** a second plain Opus read on `work`, about $47, joined to the first. It says how much of the gain is the map and how much is only reading twice.
-
-After that, in order: severe bugs (Opus only on the parts the map marks as high), fewer comments without losing severe ones, and a design for the engine.
+The test that was waiting was the map on the 128 pull requests of `confirm`, whose bugs nobody has read, at about $320 to $335 at list price. It was never run and it is not planned. So
+what this page says about severe bugs is "no gain that we can show", on pull requests we had already studied, and not a proof that there is none.
 
 ## To review with DeepSeek
 
-**Asked by the owner on 2026-12-25; not run.** Two questions: how much changes when DeepSeek does the work instead of Sonnet 5.5, and whether its price lets us run the map at a larger scale,
-starting with the full set.
+**Asked by the owner on 2026-12-25, run on 2026-12-28: no.** On the 14 pull requests of agent-orchestrator the map did not give DeepSeek more serious defects that we can show, and it added noise on every one.
 
-**What we know.** In the engine, on 15 other pull requests, DeepSeek V4.1 Flash at low effort cost 7.6 times less than Sonnet 5.5 ($0.05 against $0.38 a pull request) and found about as
-many bugs, but took 5 times longer and had 5 failed calls ([report](../../2026-12-20-opencode-deepseek-validation/README.md)). Nobody has given it the map. If the same ratio held here, the map would
-cost about $0.25 a pull request and $30 on the 128. That is a guess: the map asks for many more turns and longer answers.
+| Map written by | Questions answered by | Defects of 74 | Serious of 20 | Comments | Cost |
+| --- | --- | --- | --- | --- | --- |
+| Sonnet 5.5 | Sonnet 5.5 (the reference) | 62 | 17 | 307 | $23.58 |
+| Nobody: one plain read | DeepSeek | 42 | 13 | 78 | $1.20 |
+| Sonnet 5.5 | DeepSeek | 56 | 14 | 361 | $10.52 |
+| DeepSeek | DeepSeek | 58 | 14 | 448 | $3.29 |
 
-**What to run,** on the 14 pull requests of agent-orchestrator, where every other reader already has a figure:
-
-| | Map written by | Questions answered by | What it tells | Defects of 74 |
-| --- | --- | --- | --- | --- |
-| Known | Sonnet 5.5 | Sonnet 5.5 | The reference | 62, 17 of 20 serious, $23.58 |
-| 1 | Nobody: one plain read | DeepSeek | How good it is without the map | not run |
-| 2 | Sonnet 5.5, the maps we already have | DeepSeek | Whether it can answer; only the reader changes | not run |
-| 3 | DeepSeek | DeepSeek | Whether the cheap version of everything holds | not run |
-
-Count bugs, severe bugs, comments, price, minutes and failed calls. If row 2 or 3 stays close to the reference, run it on `work` next and on the 128 after that, with its rule written first.
-The figures of one model do not count as proof for the other.
-
-**What is missing to start:** the owner's word that there is room in the DeepSeek plan, and a way to call it from the lab, which today calls only Claude.
+The noise by kind, the 40 pull requests of `work` without the map, the times and the limits are in [question-map-deepseek.md](question-map-deepseek.md).
