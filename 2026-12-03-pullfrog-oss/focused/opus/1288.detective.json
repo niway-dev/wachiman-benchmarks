@@ -1,0 +1,122 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `replay-1288` of varlock against 79fafc7ab0acd01adb34cc7ac4624adc60fdefa8 (merge-base 79fafc7)",
+    "repository": {
+      "name": "varlock"
+    },
+    "base": {
+      "sha": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8",
+      "ref": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8"
+    },
+    "head": {
+      "sha": "625088970427e379d290c2d210d3836b9902c48e",
+      "ref": "replay-1288"
+    },
+    "title": "replay-1288",
+    "description": "Share one in-flight resolution between concurrent ConfigItem.resolve() calls",
+    "author": "voiys"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.336",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      ".bumpy/concurrent-item-resolve.md",
+      "packages/varlock/src/env-graph/lib/config-item.ts",
+      "packages/varlock/src/env-graph/test/concurrent-resolve.test.ts"
+    ],
+    "reviewed": [
+      "packages/varlock/src/env-graph/lib/config-item.ts",
+      "packages/varlock/src/env-graph/test/concurrent-resolve.test.ts",
+      ".bumpy/concurrent-item-resolve.md"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "packages/varlock/src/env-graph/lib/config-item.ts",
+      "line": 1059,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Re-entrant resolve of the @currentEnv item now awaits its own promise and never settles",
+      "body": "The in-flight promise cannot tell a concurrent caller from a re-entrant one, and the current-env item does re-enter itself.\n\nHere is the path. `_resolve()` calls `resolveMetadata()` (config-item.ts:1091). That sets `isMetadataResolved = true` and then resolves the item's decorators (1019-1023). Item decorators are resolved in `resolveDecorators` (273). Root `@defaultRequired` / `@defaultSensitive` are resolved in `processRequired` (549) and `processSensitive` (784). If one of those is `forEnv(...)`, it calls `getCurrentEnv()` (resolver.ts:699, 244-247), which calls `resolveCurrentEnv()` / `_resolveCurrentEnv()` (data-source.ts:316-319, 1129). Because `resolvedValue` is still unset, that calls `earlyResolve()`, which ends in `this.resolve()` (config-item.ts:502).\n\nBefore this change, the inner call skipped metadata (the flag was already true), resolved the value, set `resolvedValue`, and `forEnv` got its answer. Now the inner call hits line 1059 and returns `this._resolveInFlight`. That is the outer run, and the outer run is itself waiting on this inner call, so neither ever settles. `forEnv` does not register the env flag as a dependency (resolver.ts:686-713 has no dep on it), so the cycle check (env-graph.ts:766-775) does not catch this. That check also only runs at finishLoad, after the load-time `earlyResolve` at data-source.ts:1129.\n\nInputs that now hang:\n- `# @currentEnv=$APP_ENV @defaultRequired=forEnv(prod)`. This is valid because @defaultRequired accepts a boolean (549-553).\n- `@defaultSensitive=forEnv(prod)`.\n- A `@required=forEnv(...)` / `@sensitive=forEnv(...)` on the env flag item itself.\n\nThe load or `resolveEnvValues` never finishes, and no error says why. The new test only covers concurrent callers from other items, never this self-call.\n\nA possible fix is to share the promise only for the value phase. Run `resolveMetadata()` first (its own flag already makes re-entrant calls return at once), then create or join `_resolveInFlight` for the value, coerce and validate part. A re-entrant call made during metadata would then start the value phase instead of waiting on its caller. Please add a test with `@defaultRequired=forEnv(prod)` next to `@currentEnv`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "packages/varlock/src/env-graph/lib/config-item.ts",
+      "line": 1060,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Joined callers run inside the first caller's resolution context (cache key and cache hits)",
+      "body": "The shared run executes in the AsyncLocalStorage context of whoever started it. In `resolveEnvValues`, each item resolves inside `runWithResolutionContext({ currentItem: item, cacheHits: [] })` and copies `ctx.cacheHits` onto `item._cacheHits` (env-graph.ts:981-991). `cache()` builds its auto key from `ctx.currentItem.key` and pushes hits into `ctx.cacheHits` (resolver.ts:1293-1322).\n\nSuppose a `forEnv()` inside another item (say API_URL) starts the current-env item's run first. When APP_ENV's own `resolveItem` then joins it, APP_ENV gets no `_cacheHits`. Any `cache()` in APP_ENV's value uses an `API_URL` key, and the hits are attributed to API_URL. Before this change, APP_ENV's own call also ran a full resolution in its own context. Consider whether the item's own `resolveEnvValues` call should start the run in its own context, or whether cache attribution should come from the item instead of the ambient context.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "ConfigItem.resolve() now returns an existing in-flight promise to any non-reset caller instead of running _resolve again",
+      "location": "packages/varlock/src/env-graph/lib/config-item.ts:1058-1067",
+      "status": "closed",
+      "evidence": [
+        "packages/varlock/src/env-graph/lib/config-item.ts:1014-1023",
+        "packages/varlock/src/env-graph/lib/config-item.ts:491-503",
+        "packages/varlock/src/env-graph/lib/config-item.ts:544-553",
+        "packages/varlock/src/env-graph/lib/resolver.ts:244-247",
+        "packages/varlock/src/env-graph/lib/resolver.ts:697-711",
+        "packages/varlock/src/env-graph/lib/data-source.ts:314-320",
+        "packages/varlock/src/env-graph/lib/data-source.ts:1127-1130",
+        "packages/varlock/src/env-graph/lib/env-graph.ts:980-996"
+      ],
+      "equivalent_path": "The existing per-flag guards: resolveMetadata's isMetadataResolved (config-item.ts:1015-1019) and _resolve's isResolved early return (1085-1089). Callers are earlyResolve (502, reached from data-source.ts:318 and 1129) and resolveEnvValues (env-graph.ts:987).",
+      "before_after": "Before: a re-entrant call made during metadata skipped metadata and resolved the value, so forEnv inside the item's own decorators worked. Concurrent outside callers each ran value resolution and validation, which duplicated warnings. After: every caller, including a re-entrant one from inside the same run, gets the in-flight promise. Concurrent duplicates go away, but a self-call waits on itself.",
+      "visible_effect": "Fewer duplicate validation warnings on the current-env item. A schema whose env flag item's decorators, or root @defaultRequired/@defaultSensitive, use forEnv() hangs during load or resolve.",
+      "failure_mode": "If _resolve rejects, every joined caller rejects with the same error, and the finally block clears the slot (1064-1065). If it never settles (the re-entrant case), every caller waits forever and no error is shown.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "Sharing one in-flight promise in `ConfigItem.resolve()` does stop concurrent callers from resolving and validating the current-env item more than once, so the duplicate warnings go away. But the shared promise cannot tell a concurrent caller from a re-entrant one. When `forEnv()` runs while the @currentEnv item resolves its own metadata, the item calls back into itself (through a root `@defaultRequired`/`@defaultSensitive` or its own `@required`/`@sensitive`). That inner call now waits on its own unfinished promise, and load or resolve hangs. Before this change, the inner call went ahead and resolved the value. A smaller issue: callers that join a shared run use the first caller's resolution context, which affects the `cache()` key and where cache hits are recorded. The test and the changeset are fine, but no test covers the self-call case.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 3,
+      "lines": 68,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 62,
+      "costUsd": 1.6651556000000003
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "79fafc7ab0acd01adb34cc7ac4624adc60fdefa8"
+  },
+  "execution": {
+    "costUsdEstimate": 1.6651556000000003,
+    "usage": {
+      "input": 84,
+      "output": 31076,
+      "cacheRead": 1412173,
+      "cacheWrite": 152173
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 62,
+    "durationMs": 128690,
+    "stop": "complete",
+    "notices": []
+  }
+}

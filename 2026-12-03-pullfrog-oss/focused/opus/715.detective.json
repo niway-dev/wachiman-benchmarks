@@ -1,0 +1,221 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `replay-715` of reylo against e456c5e72932c163d9f86f3fd05c135e40587350 (merge-base e456c5e)",
+    "repository": {
+      "name": "reylo"
+    },
+    "base": {
+      "sha": "e456c5e72932c163d9f86f3fd05c135e40587350",
+      "ref": "e456c5e72932c163d9f86f3fd05c135e40587350"
+    },
+    "head": {
+      "sha": "9f530ac2ef7dbb4095116d8b8ec7d1609d721fb1",
+      "ref": "replay-715"
+    },
+    "title": "replay-715",
+    "description": "fix(postgres): read a row value's fields in the live type's order\nfix(postgres): order each named row type by its name, at any depth",
+    "author": "Colin McDonnell"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Opus 5.5 via Claude Code 2.1.336",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "src/decode.ts",
+      "src/postgres-types.ts",
+      "src/values.ts",
+      "tests/drift.test.ts",
+      "tests/values.test.ts"
+    ],
+    "reviewed": [
+      "src/decode.ts",
+      "src/postgres-types.ts",
+      "src/values.ts",
+      "tests/drift.test.ts",
+      "tests/values.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/decode.ts",
+      "line": 244,
+      "severity": "blocker",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Overlapping first reads of the same row type duplicate its live fields, and the result is cached for the client's lifetime",
+      "body": "`liveLayouts` works out `missing` before it awaits (line 235) and only writes `read` after `load` resolves. Take two queries that read a row value of `public.people` and start together on the same pg Pool or client (for example `Promise.all` at startup). Both see the label as missing, and both run the catalog query. The first to resume sets `[id, email, name]`. The second then runs `read.get(label!) ?? []` (line 244), gets the first call's array back, and pushes onto it, leaving `[id, email, name, id, email, name]`.\n\n`liveRowKind` then builds a six-field kind. `rowDecoder` (src/values.ts:1043-1046) reads past the end of the text and sets null for fields 4-6, which overwrites `id`, `email` and `name` with null. There is no error. `liveKinds` (line 303) keeps that kind per client, so every later query on that client returns nulls.\n\nFix: build each label's field list in a fresh local map and assign it with `read.set` instead of appending to what is already there, or keep one in-flight promise per (client, label) so the second caller waits for the first.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 276,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A row with no live layout loses fields whose names repeat",
+      "body": "`declared` is a `Map` keyed by field name. A row the statement builds (label `record`, or no label) never finds a live layout, because `to_regtype('record')` has no `typrelid` or base type. It goes back through `rowKind(label, [...declared.values()])` at line 278, so `select s from (select a.id, b.id from a, b) s` comes back as a kind with one `id` field instead of two.\n\nStruct fields can share a name: render.ts uses `lastOfEachName(t.fields)` for exactly this case (src/render.ts:101). `rowDecoder` then reads only the first field's text and decodes it with the second field's kind. Before this change the row held the last value, as the TypeScript type says. Now it holds the first value, or fails to decode.\n\nFix: when there is no live layout, keep the declared fields as an ordered array (recursing into each one) instead of a name-keyed map.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 1247,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "Slonik still reads row values in the build's field order",
+      "body": "The live order is only applied in `fieldDecoders` and `pgFamily`. `slonikRows` decodes each column with `slonikValue` → `textDecoder(kind, delim)` (lines 1238, 1247), using the module's kind exactly as built. On Slonik, a row value from a database whose table or type orders its fields differently still gets swapped values with no error. That is the same bug this PR fixes for pg, pg-promise, postgres.js and PGlite. The repository's rule is that a fix ends the whole category, and this is a sibling path that skips the step. Run the kinds through `liveKindsOf` there as well, or explain in the PR why Slonik is left out.",
+      "anchor": "outside"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 219,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "Orphaned doc comment: the `layouts` description sits above `liveKinds`",
+      "body": "The JSDoc block at lines 219-224 describes `layouts`, but the next thing after it is another JSDoc block (line 225) for `liveKinds`. The first block is attached to nothing, and `layouts` (line 227) has no doc. Move it to sit directly above `layouts`.",
+      "anchor": "diff"
+    },
+    {
+      "path": "tests/drift.test.ts",
+      "line": 263,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "high",
+      "title": "No test covers two concurrent first runs or a built row with repeated field names",
+      "body": "Each assertion runs one query at a time, so the race in `liveLayouts` never happens. No query builds a row whose fields share a name (`select s from (select a.id, b.id …) s`). Two `Promise.all` runs of `person` on a fresh pool, and one duplicate-name row, would cover both regressions reported above.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 468,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Slonik and Bun.sql's fallback path still read a row value's fields in the build's order",
+      "body": "The change puts a row value's fields in the live order only where `pgFamily` (line 468) or `fieldDecoders` (line 208) decodes it. That covers pg, pg-promise, Neon, Effect, PGlite, postgres.js, Drizzle and Bun's `.raw()` path. Two other paths still decode the module's kind as the build wrote it, with no `liveKindsOf` step:\n- Slonik: `slonikRows` passes the module's column kind straight to `slonikValue` (line 1238), and `slonikValue` calls `textDecoder(kind, delim)` on it (line 1247).\n- Bun.sql when `bunRaw` returns undefined (line 970: no boolean `prepare` option, or a Bun that can't read raw rows): `bunRows` builds its work from the declared columns (line 1024), and `coercePostgres` hands a row kind's text to `textDecoder`.\n\nTake the scenario the new test sets up. The build's `people` is `(id, email, text)`, the live one `(id, name, email)`, and the row text is `(1,Ada,ada@example.com)`. On pg, `select p from people p` returns `{ id: 1, email: \"ada@example.com\", name: \"Ada\" }`. On Slonik it returns `{ id: 1, email: \"Ada\", name: \"ada@example.com\" }`, with no error, because both fields are text. That is the silent swap this PR fixes, still present on two drivers, which is the \"check made on one path and not its siblings\" pattern AGENTS.md asks a fix to avoid.\n\nFix: run the declared kinds through `liveKindsOf` in `slonikRows` and in Bun's fallback before decoding. Each already has a client that can run a catalog query, the same `Load` shape `bunRaw` builds at line 979. Alternatively, make the live-order step part of the one shared reading of a declared row kind, so no driver path can skip it.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 286,
+      "severity": "consider",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "A retyped field inside a row value keeps the module's kind, while a retyped top-level column is read by its type",
+      "body": "For top-level columns, `fits` (line 365) compares the result's built-in oid with the declared kind. A column a migration retyped is then read by its live type, and `retypedColumns`/`markRetyped` attach the retype to any error. `liveRowKind` gets the same information for each field: `live` holds every field's live type oid (line 277). Yet it keeps the module's kind whenever the name matches (`if (own) return own;`, line 286) and never compares that kind with `builtin(type)`.\n\nExample: the build has `pair (n bigint, label text)`, and a migration changes `n` to `numeric` with the value `1.5`. As a top-level column, `n` would be read as numeric. Inside the row it is decoded with the `int8` reader, which throws on `1.5`, and the error carries no retype note because `retypedColumns` only looks at top-level fields. The two places decide the same question (\"has this value's built-in type changed since the build?\") in opposite ways. Applying the `rankless(builtin(type).kind) === rankless(own[1])` check at line 286, and falling back to `builtin(type)` when it fails, would make them agree.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "Concurrent liveLayouts reads for the same client and label",
+      "location": "src/decode.ts:232",
+      "status": "closed",
+      "evidence": [
+        "src/decode.ts:235",
+        "src/decode.ts:243-248",
+        "src/decode.ts:303",
+        "src/values.ts:1043-1046",
+        "src/decode.ts:141-145"
+      ],
+      "equivalent_path": "learn (src/decode.ts:141), which also checks `known` before its await but only `set`s whole entries afterwards, so repeating it does no harm",
+      "before_after": "learn: filter missing → await load → known.set (overwrite). liveLayouts: filter missing → await load → read.get(label) ?? [] then push (append onto the existing list)",
+      "visible_effect": "The duplicated layout makes rowDecoder set the real fields to null, silently, for every later query on the client",
+      "failure_mode": "No per-key lock or in-flight promise. The second writer appends onto the first writer's array, and liveKinds caches the corrupted kind for good.",
+      "evidence_checked": true
+    },
+    {
+      "action": "New catalog query, through the client's load, to read named row types' live layouts",
+      "location": "src/decode.ts:238",
+      "status": "closed",
+      "evidence": [
+        "src/decode.ts:206",
+        "src/decode.ts:208",
+        "src/decode.ts:468",
+        "src/decode.ts:557",
+        "src/decode.ts:248"
+      ],
+      "equivalent_path": "catalog/learn in fieldDecoders and pgFamily, which run catalogSql through the same `load`",
+      "before_after": "Same placement as the existing catalog read: after the statement ran, before its rows are decoded",
+      "visible_effect": "Row-value fields come back in the live type's order. A field a migration added is decoded by its type.",
+      "failure_mode": "If load rejects, the error propagates out of run() after the statement has already executed, as the existing catalog read does. Nothing is cached when it rejects, so the next run tries again.",
+      "evidence_checked": true
+    },
+    {
+      "action": "postgresTypes carries liveRowKinds, reached through postgresTypesFor",
+      "location": "src/postgres-types.ts:40",
+      "status": "closed",
+      "evidence": [
+        "src/values.ts:1536",
+        "src/values.ts:1562-1566",
+        "src/decode.ts:314"
+      ],
+      "equivalent_path": "rowsDecoder and the other rare-kind hooks, reached through postgresTypesFor (src/values.ts:1562)",
+      "before_after": "postgresTypesFor throws `stale` when no module installed postgresTypes. A row kind counts as rare (isRareKind), so a module holding one installs it.",
+      "visible_effect": "Only apps whose statements read a row value bundle the layout reader",
+      "failure_mode": "Throws a stale-module error if postgresTypes is missing, which matches what the other rare kinds do",
+      "evidence_checked": true
+    },
+    {
+      "action": "Live field order applied on the pg and fieldDecoders paths only",
+      "location": "src/decode.ts:311",
+      "status": "closed",
+      "evidence": [
+        "src/decode.ts:1238",
+        "src/decode.ts:1247",
+        "src/decode.ts:469",
+        "src/decode.ts:211"
+      ],
+      "equivalent_path": "slonikRows/slonikValue and bunRows (Bun.sql before 1.4.4), which decode row kinds with textDecoder and the module's kind as built",
+      "before_after": "pgFamily and fieldDecoders call liveKindsOf before textDecoder. slonikValue does not.",
+      "visible_effect": "On Slonik, row values from a database with a different field order still come back with values swapped",
+      "failure_mode": "Silent wrong values",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "This PR reads Postgres row values in the live type's field order, using the type name now carried in each row kind. I found one blocker and two fixes.\n\n- **Blocker, race in `liveLayouts` (`src/decode.ts:244`):** two queries reading the same row type that start together on a fresh client both run the catalog query, and the second appends its fields onto the first's. The cached kind then has every field twice, which silently turns the row's values into null for the rest of the client's life.\n- **Fix, duplicate field names (`src/decode.ts:276`):** a row the statement builds, with no live layout, now loses fields whose names repeat, because they go through a name-keyed map.\n- **Fix, Slonik left out (`src/decode.ts:1247`):** Slonik's path still decodes row values in the build's order, so it keeps the bug this PR fixes for the other drivers.\n\nI also flagged a misplaced doc comment and the missing tests for both regressions. As a risk, generated modules now embed the new row-kind format, which an older run time would misread. I only read the code; nothing was built or run.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 175,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 45,
+      "costUsd": 2.2007236
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "e456c5e72932c163d9f86f3fd05c135e40587350"
+  },
+  "execution": {
+    "costUsdEstimate": 2.2007236,
+    "usage": {
+      "input": 66,
+      "output": 29376,
+      "cacheRead": 1754073,
+      "cacheWrite": 252425
+    },
+    "calls": 4,
+    "callsWithOutput": 1,
+    "turns": 45,
+    "durationMs": 111952,
+    "stop": "complete",
+    "notices": []
+  }
+}

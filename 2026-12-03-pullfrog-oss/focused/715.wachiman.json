@@ -1,0 +1,178 @@
+{
+  "format": "wachiman.review-result/1",
+  "change": {
+    "kind": "branch",
+    "describe": "branch `replay-715` of reylo against e456c5e72932c163d9f86f3fd05c135e40587350 (merge-base e456c5e)",
+    "repository": {
+      "name": "reylo"
+    },
+    "base": {
+      "sha": "e456c5e72932c163d9f86f3fd05c135e40587350",
+      "ref": "e456c5e72932c163d9f86f3fd05c135e40587350"
+    },
+    "head": {
+      "sha": "9f530ac2ef7dbb4095116d8b8ec7d1609d721fb1",
+      "ref": "replay-715"
+    },
+    "title": "replay-715",
+    "description": "fix(postgres): read a row value's fields in the live type's order\nfix(postgres): order each named row type by its name, at any depth",
+    "author": "Colin McDonnell"
+  },
+  "engine": {
+    "version": "1.24.0"
+  },
+  "provider": {
+    "label": "Claude Sonnet 5.5 via Claude Code 2.1.333",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "profile": "default"
+  },
+  "coverage": {
+    "expected": [
+      "src/decode.ts",
+      "src/postgres-types.ts",
+      "src/values.ts",
+      "tests/drift.test.ts",
+      "tests/values.test.ts"
+    ],
+    "reviewed": [
+      "src/decode.ts",
+      "src/postgres-types.ts",
+      "src/values.ts",
+      "tests/drift.test.ts",
+      "tests/values.test.ts"
+    ],
+    "skipped": [],
+    "excluded": 0,
+    "unreviewable": [],
+    "partial": false
+  },
+  "findings": [
+    {
+      "path": "src/decode.ts",
+      "line": 243,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "high",
+      "title": "Two overlapping first reads of a row type append its fields twice, and rows then decode with null fields",
+      "body": "`liveLayouts` computes `missing` from `read` (line 235), awaits `load`, then appends each field with `read.get(label) ?? []` and `fields.push(...)` (lines 243-247). Nothing serializes this per client or per label. The cache key is the shared client or pool (`pgFamily(c, ...)` at line 558, and the other drivers' `pgFamily` and `fieldDecoders` calls), so two queries that read the same row type at the same time on one pool, as `Promise.all` does at app start, both find the label missing and both load it. When A resumes it writes `[id,email,name]`. When B resumes, `read.get(label)` returns A's array and B pushes the same fields again, which gives `[id,email,name,id,email,name]`.\n\n`liveRowKind` then builds a kind with six fields (lines 284-289) and `liveKinds` caches it for the client's lifetime. `rowDecoder` reads the repeated names in order, and the row text has only three values, so the later duplicates decode as `null`. The later `id`, `email` and `name` overwrite the earlier ones, so every row with that type silently comes back with null fields, and it stays that way until the process restarts. `learn` has the same check-before-await shape, but its writes are `known.set`, which is idempotent, so it is not affected.\n\nBuild the layout map locally and assign it with `read.set(label, fields)` after the await, or cache the in-flight promise per label so a second caller waits for the first. No test covers two concurrent first reads (see the tests finding).",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 276,
+      "severity": "fix",
+      "topic": "bug",
+      "confidence": "medium",
+      "title": "`liveRowKind` collapses repeated field names, which the run time supports elsewhere",
+      "body": "Fields are put into a `Map` keyed by name (lines 275-276). A row kind can repeat a name: `select s from (select a.id, b.id from a, b) s` has a statement-built row with two `id` fields, and the run time handles that on purpose (`lastOfEach(rowFields(kind))` at src/values.ts:1346, the `twice` case at tests/decode.test.ts:640). Because the Map keeps only the last entry, the `!live` return at line 278 and the live branch both lose the first field. The row text still holds both values, so the remaining field is read from the first text position. `row.id` then holds `a.id` where the old code gave `b.id` (the last one), with no error.\n\nThis path is reached for any kind that `labelsOf` finds a label in (anywhere in the row), including statement-built rows. A label-less kind with no nested label is returned unchanged by `liveRowKinds` (line 303), which is why the existing `twice` test does not catch it. Keep the fields as a list: look up the live field by name for each declared entry, and leave duplicates in place on the `!live` path.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 219,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "high",
+      "title": "A doc comment is left detached above another one",
+      "body": "The block at lines 219-224 describes `layouts` (fields of each named row type by label), but it sits above a second `/** ... */` at line 225. TypeScript attaches only the second one to `liveKinds`, so the first block documents nothing, and `layouts` (line 227) and `fieldTypes` (line 229) are in effect documented by the wrong comments. Move the first block onto `layouts` and give `liveKinds` its own comment.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 292,
+      "severity": "consider",
+      "topic": "docs",
+      "confidence": "medium",
+      "title": "The bundling claim in the `postgresRowOrder` comment does not hold, and `postgresTypes` now pulls in the catalog reader",
+      "body": "The comment says only an app with a statement that reads a row value bundles the catalog's reading. But `postgresTypes` is imported by a module for any rare kind (src/loader.ts:258: a row value, range, geometric type, hstore or money, in a column or a parameter). `src/postgres-types.ts` now imports `postgresRowOrder` from `./decode.ts` (line 7), and `liveRowKind` calls `learn`, whose SQL holds `pg_catalog.pg_attribute`. So an app whose only rare type is a `point` or a `money` parameter now bundles `learn` and `catalogSql`, which `tests/bundle.test.ts` (line 41) otherwise holds out of a module that declares its columns. The bundle test at lines 86-88 does not assert the opposite, so nothing notices. Either correct the comment, or keep the row-order reader out of `postgresTypes` for modules with no row value.",
+      "anchor": "diff"
+    },
+    {
+      "path": "src/decode.ts",
+      "line": 154,
+      "severity": "consider",
+      "topic": "cleanup",
+      "confidence": "high",
+      "title": "Local `rowKind` in `learn` shadows the new `rowKind` import",
+      "body": "The new import at line 30 brings in `rowKind` from `./values.ts`, and `learn` declares its own `const rowKind` at line 154 that writes a label-less kind. The two are not interchangeable: the import takes a label as its first argument and the local one takes only the fields. A later edit to `learn` that calls the import by mistake would compile and fail only at run time. Rename the local one, for example to `unlabelledRow`.",
+      "anchor": "outside"
+    },
+    {
+      "path": "tests/drift.test.ts",
+      "line": 262,
+      "severity": "consider",
+      "topic": "tests",
+      "confidence": "medium",
+      "title": "No coverage for concurrent first reads or repeated field names",
+      "body": "The new loop runs each statement one after another on a fresh client, so the first read of each row type is never concurrent with another. Add a case with `Promise.all([person.run(db), everyone.run(db), nested.run(db)])` on a client that has not yet read the layouts, and one with a row that repeats a field name inside a labelled nested row. These would show the two decode.ts findings.",
+      "anchor": "diff"
+    }
+  ],
+  "contracts": [
+    {
+      "action": "New catalog query on first read of a declared row value: `liveLayouts` loads each named row type's fields in live order through the client's own `load`, before the rows are decoded.",
+      "location": "src/decode.ts:232",
+      "status": "closed",
+      "evidence": [
+        "src/decode.ts:206-211",
+        "src/decode.ts:232-251",
+        "src/decode.ts:311-318",
+        "src/decode.ts:466-469",
+        "src/decode.ts:141-174"
+      ],
+      "equivalent_path": "`learn` (src/decode.ts:141-174), the catalog reader for created types, called through `catalog?.()` at line 206 and only where `defineQuery` installed it.",
+      "before_after": "Before: a declared row value was decoded by the module's field order with no catalog query (the old `textDecoder(column[1], column[2])`). After: `fieldDecoders` (line 208) and `pgFamily` (line 468) call `liveKindsOf`, which runs one catalog query per set of unread labels and caches by client and label (lines 226-227). `learn` computes `missing`, awaits, then writes by idempotent `known.set`. `liveLayouts` computes `missing` the same way but appends to the cache after the await (lines 243-247).",
+      "visible_effect": "Row values come back with fields keyed to the live type's order (tests/drift.test.ts:262-271). Each client makes one extra round trip the first time a row type is read.",
+      "failure_mode": "If `load` rejects, the query rejects and nothing is cached, so the next call retries. An overlapping first read duplicates the cached fields (see the finding at src/decode.ts:243). A name no longer in the database is cached as null for the client's lifetime, which falls back to the module's order.",
+      "evidence_checked": true
+    },
+    {
+      "action": "Two calls in flight at once: `liveLayouts` reads `layouts` for `key`, awaits `load`, then writes it back.",
+      "location": "src/decode.ts:235",
+      "status": "closed",
+      "evidence": [
+        "src/decode.ts:233-250",
+        "src/decode.ts:293-307",
+        "src/decode.ts:557-558"
+      ],
+      "equivalent_path": "`learn` (src/decode.ts:141-174) has the same read, await, write shape on `learnedOf(key)`, but its writes are `known.set` and so are idempotent.",
+      "before_after": "A and B both start for the same client and label. Both see the label missing at line 235 and both await `load`. A resumes and sets the label's fields. B resumes, gets A's array from `read.get(label)` and pushes the same fields again. There is no per-key lock, queue or in-flight promise, and `liveLayouts` is the only writer of `layouts`. The check at line 235 is no longer true after the await. `liveKinds` (lines 298-305) is written idempotently, but it caches a kind built from the duplicated layout.",
+      "visible_effect": "Rows of that type decode with the later duplicate fields as null, silently, for the rest of the process.",
+      "failure_mode": "Silent wrong values, cached for the client's lifetime.",
+      "evidence_checked": true
+    }
+  ],
+  "summary": "The change reads each declared row value's fields in the live type's order through one extra catalog query per client. I found two defects in `src/decode.ts`. Two overlapping first reads of the same row type append its fields twice, and rows then decode with null fields for the rest of the process. `liveRowKind` also drops the first of two same-named fields, which can change which value `row.id` holds. I also found two doc and cleanup nits in `src/decode.ts` and a missing test for both defects. The values and postgres-types changes look correct, and old label-less kinds still parse. I read the code and did not run any tests.",
+  "batches": [
+    {
+      "label": "Batch 1 of 1",
+      "files": 5,
+      "lines": 175,
+      "maxRisk": 4,
+      "status": "reviewed",
+      "turns": 22,
+      "costUsd": 0.5366527000000001
+    }
+  ],
+  "threadReplies": [],
+  "instructionChanges": {
+    "files": [],
+    "baseSha": "e456c5e72932c163d9f86f3fd05c135e40587350"
+  },
+  "execution": {
+    "costUsdEstimate": 0.5366527000000001,
+    "usage": {
+      "input": 24,
+      "output": 21181,
+      "cacheRead": 806072,
+      "cacheWrite": 97675
+    },
+    "calls": 1,
+    "callsWithOutput": 1,
+    "turns": 22,
+    "durationMs": 170656,
+    "stop": "complete",
+    "notices": []
+  }
+}
