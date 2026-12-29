@@ -31,6 +31,8 @@ def fetch(r):
                        env={**os.environ, "SNAPSHOT_DIR": str(part)})
     if p.returncode:
         return r["task"], "FAILED " + p.stderr.strip()[-300:]
+    # run.py does this only when it builds the input; when inputs are reused, `wachiman local` refuses a detached HEAD
+    subprocess.run(["git", "-C", str(part), "checkout", "-q", "-B", "pull-request"], check=True)
     part.rename(dest)
     return r["task"], "ok"
 

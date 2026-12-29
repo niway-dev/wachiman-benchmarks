@@ -1,6 +1,6 @@
 # What we learned from reading the bugs one by one
 
-Status, 2026-12-25. **These are lab results, not engine results and not Validation Bench scores.** Nothing here is in a release.
+Status, 2026-12-29. **These are lab results, not engine results and not Validation Bench scores.** Nothing here is in a release.
 
 The owner and an agent read the missed bugs of the 40 `work` pull requests one at a time, and turned each pattern into a small test. This file keeps
 what held, what did not, and what is still an idea, so that nobody pays for the same answer twice. The rules are in [PROTOCOL.md](PROTOCOL.md), the
@@ -141,13 +141,60 @@ Of the 22 bugs never found, 13 need other code of the repository, 4 only the cha
 and vb-1041: one needs the app running and two need to know how a live service behaves. vb-1648 was found by every arm of this lab, so it proves nothing
 about the idea it suggested.
 
+## What main still misses
+
+Added on 2026-12-29. `main` `6f534aaf` with its six switches misses 171 of the 269 bugs of `work`, 19 of them severe. We read the 19 in the code and sorted the other
+152 by what would have found them. One agent chose the group, and it is one run. The bugs of `confirm` stay unread, so for them there are only counts.
+
+| What finds it | Bugs | The severe ones |
+| --- | --- | --- |
+| Follow a value to where it is written | 29 | vb-1731 |
+| Compare with the removed path or the twin | 26 | vb-937, vb-1098, vb-1496, vb-1632, vb-2521 |
+| What changes while it waits | 22 | vb-875, vb-1040 |
+| What if this step fails or is cancelled | 22 | vb-1648 |
+| Follow one real case to the end | 21 | vb-1067, vb-1685, vb-2324 |
+| Who else must change with this | 16 | none |
+| Read the library at its version | 12 | vb-2516 |
+| Read the called function to the end | 9 | vb-1526, vb-2513 |
+| How much work it does | 5 | none |
+| The test or the document is wrong | 4 | none |
+| Behaviour of a live service | 2 | vb-225, vb-1041 |
+| What other limit is above this one | 2 | vb-994 |
+| Needs the app running | 1 | vb-918 |
+
+Three habits explain most of the severe ones better than any missing text:
+
+- **It finds a neighbour and stops: 9 of 19** (vb-1040, vb-1648, vb-1731, vb-1098, vb-1067, vb-1526, vb-1685, vb-1496, vb-994). It commented on the same mechanism with another
+  cause or another effect, and did not go on.
+- **It closes too early: 4 of 19.** In vb-994, vb-1067 and vb-2521 the bug was inside an action the review had marked closed. In vb-1496 the verifier confirmed that a check
+  is skipped and dropped it as a design choice.
+- **It was sent and not seen: 5 of 19** (vb-875, vb-1496, vb-1685, vb-2324, vb-2521). Every place was in the prompt.
+
+Of the bugs of the table above this section, `main` finds vb-1091, vb-115, vb-2508 and vb-2222. The first two needed the body of a called function, which `main` sends. For vb-2513 and vb-1648 the
+function or destructor that matters was not among the ones sent. Its second look ran on the pull requests of 12 of the 19 and found none of them; on the other 7 it was skipped as a small, ordinary change.
+
 ## To try
 
-None of these has run. Each run needs the owner's yes. In order of what we expect for the money.
+None of these has run alone. Each run needs the owner's yes. In order of what we expect for the money.
+
+### Ask what else goes wrong in the same place
+
+After each finding: what else reaches this same line, list or mark, and what else goes wrong there? The finding is then written for the mechanism, with every cause. It asks again only where there is
+already a finding, so it should cost little. The figure to beat is the 9 severe bugs above.
+
+Kinds: `failure_path`, `concurrency`, `stale_state`, `other_place`, `unusual_case`
+
+### Close an action only with the line that proves it
+
+An action is closed only when the review quotes the line that makes it safe on the other path too. A skipped check of trust, access or policy is always reported: "the author wanted it" does not close it.
+
+Kinds: `access`, `lost_behaviour`, `other_place`
 
 ### Ask again when the change is large or dangerous
 
-**Decided by the owner on 2026-12-25; not built.** A second question is asked when the change is large, or when it touches something important or dangerous for the
+**Built in `main` as a switch, and weak there:** on 85 of the 168 pull requests it added 21 bugs, 2 of them severe, for $48.8. That is $2.32 a bug, against $0.45 to $1.22 in the lab. Not yet compared with the same engine without it.
+
+Decided by the owner on 2026-12-25. A second question is asked when the change is large, or when it touches something important or dangerous for the
 codebase. A small, ordinary change keeps today's price.
 
 - *Large* has figures. Seven of the 40 `work` pull requests have 1,000 changed lines or more, and they hold 140 of the 269 bugs.
@@ -172,7 +219,7 @@ Kinds: `other_place`, `unusual_case`, `local_logic`
 
 ### Follow one real case to the end
 
-Four severe misses need it. The agent takes one real use **of this change** and walks it line by line to the end. The case comes from the pull request, never from a fixed
+Four severe misses of the five questions need it, and three of `main`. `main` got the whole function for vb-2324 and still missed it, so more text does not replace the walk. The agent takes one real use **of this change** and walks it line by line to the end. The case comes from the pull request, never from a fixed
 list, because each kind of project has its own:
 
 | The change is in | A case to follow |
@@ -189,7 +236,7 @@ Kinds: `local_logic`, `unusual_case`, `failure_path`
 
 ### Compare with the twin
 
-For every new path, name the old path or the sibling that does the same, and list the checks of the old one that the new one lacks.
+For every new path, name the old path or the sibling that does the same, and list the checks of the old one that the new one lacks. `main` already asks it as a question and still misses 26 bugs of this group, 5 of them severe. What has not been tried is to make it write the list.
 
 Kinds: `lost_behaviour`, `access`, `other_place`
 

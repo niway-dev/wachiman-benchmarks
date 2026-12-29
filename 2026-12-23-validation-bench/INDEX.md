@@ -17,9 +17,12 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 | The reader of 1.27.0 with new questions | goes on for its price only | severe 23 to 21 of 50, 32% cheaper | `work` | [result](results/cheap-v1-work.md) |
 | Ask for states and ways out inside question 5 | no | passed once, failed the repeat | lab | [lesson](LESSONS.md#rewrite-question-5-inside-the-first-read) |
 | Ask for lists with quoted lines in the first read | no | as many bugs as the plain question outside the pull request it was tuned on | lab | [below](#the-question-loop) |
-| Ask only about code, not tests or docs | open | built, not run | | `code-first` in [CHANGES.md](CHANGES.md) |
-| Follow one real case of the change to the end | open | 4 of the 18 severe misses need it | | [lesson](LESSONS.md#follow-one-real-case-to-the-end) |
-| Compare a new path with its twin | open | 2 of the 18 | | [lesson](LESSONS.md#compare-with-the-twin) |
+| Ask only about code, not tests or docs | holds only together with the other five switches | the row below. Never run alone | `confirm` | `code-first` in [CHANGES.md](CHANGES.md) |
+| **`main` `6f534aaf` with its six switches together** | **holds** on Opus 5.5 against `27d3179c` | severe 74 to 92 of 177, precision 45.0% to 57.7%, 5% dearer. Against the five questions alone, on the 168: severe 130 to 123 (not shown), precision +11.4 points, 40% dearer | `confirm` | [result](results/main-6flags-confirm.md) |
+| Follow one real case of the change to the end | open | 21 of the 171 bugs `main` misses, 3 of its 19 severe ones | | [lesson](LESSONS.md#follow-one-real-case-to-the-end) |
+| Compare a new path with its twin | open | 26 of the 171, 5 of the 19. The question alone is in `main` and does not get them, so the answer has to be written down | | [lesson](LESSONS.md#compare-with-the-twin) |
+| After a finding, ask what else goes wrong in the same place | open | in 9 of the 19 `main` commented on the same mechanism and stopped at the first cause | | [lesson](LESSONS.md#ask-what-else-goes-wrong-in-the-same-place) |
+| Close an action only with the line that proves it | open | 3 of the 19 were inside an action marked closed; one more was dropped as a design choice | | [lesson](LESSONS.md#close-an-action-only-with-the-line-that-proves-it) |
 
 ## A second look
 
@@ -28,7 +31,7 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 | Ask again in the same session, about states | **holds** in the lab | about 42 to 61 and 54 of 121 bugs, $9 and $10 | lab | [lesson](LESSONS.md#ask-again-in-the-same-session) |
 | "Find what you missed", no new question | lead | 41 to 52 of 121: most of the gain is the second look | lab | [lesson](LESSONS.md#ask-again-in-the-same-session) |
 | The same, three rounds, on Sonnet 5.6 | no | 14 more bugs, one of them severe, and 167 more comments | `work` | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
-| Only on large or dangerous changes | decided by the owner, not built | $0.45 to $0.72 a bug on large ones, $0.60 to $1.22 on small ones | lab | [lesson](LESSONS.md#ask-again-when-the-change-is-large-or-dangerous) |
+| Only on large or dangerous changes, inside the engine | runs, weak | on 85 of 168 pull requests: 21 more bugs, 2 severe, $48.8, so $2.32 a bug. In the lab it was $0.45 to $1.22 | all 168, no run without it | [lesson](LESSONS.md#ask-again-when-the-change-is-large-or-dangerous) |
 | A second look by Sonnet 5.5 after its own first read | no | 1 more bug for $5.96 | lab | [below](#the-question-loop) |
 | A second look by Sonnet 5.5 after Opus 5.5 | **holds** in the lab | 11 and 14 more bugs of 121 for $3.36 and $3.18, no severe one | lab | [lesson](LESSONS.md#a-second-look-by-the-cheap-model) |
 | Several independent readers together | no | three readers find 45 of 54 severe bugs, one finds 42 to 44, for three times the price | 40 unread | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
@@ -40,7 +43,8 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 | The source of the libraries, at the pinned version | lead | 7 of 13 outside bugs against 4; best as a second question | lab | [lesson](LESSONS.md#give-the-agent-the-source-of-the-libraries) |
 | The libraries, for a second look by Sonnet 5.5 | no | 1 of 7 known library bugs in both runs, its rule asked for 2 | lab | [lesson](LESSONS.md#the-library-question-for-the-cheap-model) |
 | Hints from a script: removed calls, outside users | no | the same bugs without them | `work` | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
-| The whole function around each change, on Sonnet 5.5 | no gain shown, kept by the owner to try again | the same engine gave 79 and then 70 bugs, precision 47.0% and 39.8% | `work`, two runs | [first](results/sonnet-5-5-enclosing-code-work.md), [repeat](results/sonnet-5-5-enclosing-code-2-work.md) |
+| The body of the functions the change calls | not judged alone | `main` finds 2 of the 5 severe bugs that needed it; on 2 of the other 3 the needed function was not sent | `work`, read after the run | [lesson](LESSONS.md#what-main-still-misses) |
+| The whole function around each change, on Sonnet 5.5 | no gain shown, kept by the owner to try again | the same engine gave 79 and then 70 bugs, precision 47.0% and 39.8%. `main` sends it too, never measured alone | `work`, two runs | [first](results/sonnet-5-5-enclosing-code-work.md), [repeat](results/sonnet-5-5-enclosing-code-2-work.md) |
 | Portions of about 400 changed lines | lead | 11 and 5 bugs, against 9 and 4.6 of three whole reads at the same price; two pull requests | lab | [below](#the-question-loop) |
 | A map of concrete questions, written and answered by Sonnet 5.5 | no, closed by the owner | 175 of 269 bugs, 38 of 50 severe, $71, 658 comments, 261 of them noise. One read by Opus 5.5: 112, 37, $47, 210 comments, 29 noise. No gain in severe bugs | `work`, one run | [lab](lab/question-map.md) |
 | The same map, written and answered by DeepSeek V4.1 Flash | no | 14 against 13 of 20 serious defects, 58 against 42 of 74 in all, and noise from 10 to 219 comments, up in all 14 pull requests | 14 of agent-orchestrator, one run | [lab](lab/question-map-deepseek.md) |

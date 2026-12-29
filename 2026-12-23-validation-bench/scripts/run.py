@@ -209,12 +209,15 @@ threading.Thread(target=watch_account, daemon=True).start()
 # each pass, then one more sweep over all of them for reviews that failed four times
 for n in [*range(1, A.passes + 1), *range(1, A.passes + 1)]:
     (RUN / f"pass-{n}").mkdir(exist_ok=True)
-    todo = iter(rows)
+    todo = list(rows)
 
     def queue():
         while True:
             with lock:
-                r = next(todo, None)
+                # the next one already on disk, so a slow download does not hold the reviews
+                r = next((x for x in todo if (WORK / "snap" / x["task"]).exists()), todo[0] if todo else None)
+                if r:
+                    todo.remove(r)
             if r is None or (RUN / "STOP").exists():
                 return
             review(r, n)
