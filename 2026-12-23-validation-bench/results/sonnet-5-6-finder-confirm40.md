@@ -26,7 +26,7 @@ Against the five questions on Opus 5.5, severe bugs go up 14.8 points (95% inter
 ## Limits
 
 - **It does not say how much the five questions add on Sonnet 5.6.** Its earlier default (hunk ledger and specialists) was not run on these pull requests. The nearest comparison is on
-  [wachiman-41](../../2026-12-oss-benchmark/report-wachiman41-main-2026-12-28.md), which 5.6 has not seen in training: 19 serious bugs with that default, 21 with the five questions over the code and three other switches. That is small, and one run each.
+  [wachiman-41](../../2026-12-oss-benchmark/report-wachiman41-main-2026-12-28.md), which 5.6 has not seen in training: 19 serious bugs with that default, 21 with the five questions over the code and four other switches. That is small, and one run each.
 - **Sonnet 5.6 may have seen some of these pull requests in training**, so part of its distance from Opus 5.5 can be that. The benchmark's figures for 5.6 are not a published score.
 - One pass. A severe bug more or less is chance.
 - These 40 were used by earlier trials for counts. They stay unread.
