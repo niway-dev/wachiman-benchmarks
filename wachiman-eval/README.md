@@ -3,7 +3,7 @@
 Our own set of pull requests with known bugs. It tells us whether a change to Wachiman finds more serious bugs, and it grows
 over time. Most cases are bugs we used to miss.
 
-**Status: the list and its answers are ready. The first measurement is not done, so the list is not frozen as `v1` yet.**
+**Status: the list and its answers are ready. Only lite is measured, so the list is not frozen as `v1` yet.**
 
 | Tier | Pull requests | Use it for |
 | --- | ---: | --- |
@@ -33,6 +33,22 @@ installed. A run that spends money needs the owner's yes.
 
 The 20 Validation Bench cases need files that are not in this repository (see [the sources](#where-the-cases-come-from)). Without them the
 runner names those cases as `unavailable` and never counts them as missed.
+
+**Engine limit found on 2026-12-30:** on Wachiman `main` at `22caf873`, `wachiman eval run` stops with `HEAD is detached` on every case,
+because it prepares the checkout without a branch. The first results below used that commit with one local change: the checkout
+gets a branch named `review`.
+
+## First results: lite, 2026-12-30
+
+One pass for each model, `high` effort, judged by Sonnet 5.5 only. The second judge (Gemini 4 Neon) has not run. Cost is at list price.
+
+| Reviewer | Bugs caught | Review cost for each pull request | Comments on the healthy one |
+| --- | ---: | ---: | ---: |
+| Opus 5.6 | 7 of 11 | $1.36 | 3 (1 marked `blocker` or `fix`) |
+| Sonnet 5.6 | 6 of 11 | $0.79 | 2 (1 marked `blocker` or `fix`) |
+
+The only difference is biome 11524, so this does not show that one model is better. Both missed fiber 4973 (two bugs), orpc 1983 and
+t3code 27951. Opus did describe two of those four bugs, but marked them `consider`, so they count as missed.
 
 ## How to read a result
 
