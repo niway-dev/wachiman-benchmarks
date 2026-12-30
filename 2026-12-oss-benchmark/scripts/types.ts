@@ -32,6 +32,15 @@ export interface RepoEntry {
   why: string;
 }
 
+export interface PrMetadata {
+  repo: string;
+  pr: number;
+  /** Sanitized upstream PR title (never post-review/merge comments). */
+  title: string;
+  /** Sanitized upstream PR author description (bot auto-summary blocks stripped). */
+  body: string;
+}
+
 export interface ManifestRow {
   /** Stable case identifier, e.g. `orpc-2595`. */
   id: string;
@@ -55,6 +64,10 @@ export interface ManifestRow {
   fix_sha: string;
   pr_url: string;
   notes: string;
+  /** Optional inline PR title (absent in older 16-column manifests; `pr-meta/<id>.json` is preferred for multiline bodies). */
+  pr_title?: string;
+  /** Optional inline PR author description (absent in older 16-column manifests). */
+  pr_body?: string;
 }
 
 export interface NormalizedFinding {

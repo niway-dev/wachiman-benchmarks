@@ -14,7 +14,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ghJson, ghPaginate } from "../../scripts/gh.ts";
 import { extractDisclosedModel, identifyRivalBot, sanitizeForBlindJudge } from "./bots.ts";
-import type { BenchmarkMode, CapturedBotReview, ManifestRow, NormalizedFinding, RivalBot, TargetKind } from "./types.ts";
+import { sanitizePrMetadata } from "./run.ts";
+import type { BenchmarkMode, CapturedBotReview, ManifestRow, NormalizedFinding, PrMetadata, RivalBot, TargetKind } from "./types.ts";
 
 export interface RepresentativeFilter {
   minAdditions: number;
@@ -37,6 +38,7 @@ const SKIP_TITLE = /^(?:chore(?:\(deps(?:-dev)?\))?:|build\(deps\):|bump\s|rever
 export interface PrSummary {
   number: number;
   title: string;
+  body?: string | null;
   html_url: string;
   merged_at: string | null;
   base: { sha: string; ref: string };
@@ -268,7 +270,9 @@ export async function mineRepresentativeRepo(opts: {
   const filter: RepresentativeFilter = { ...DEFAULT_REP_FILTER, ...opts.filter };
   const scanLimit = opts.scanLimit ?? 40;
   const botReviewsDir = join(opts.outDir, "bot-reviews");
+  const prMetaDir = join(opts.outDir, "pr-meta");
   mkdirSync(botReviewsDir, { recursive: true });
+  mkdirSync(prMetaDir, { recursive: true });
 
   // Use GitHub Search API so we scan 100% merged PRs (avoids closed-unmerged PR spam on active repos).
   const q = encodeURIComponent(`repo:${opts.repo} is:pr is:merged`);
@@ -300,6 +304,12 @@ export async function mineRepresentativeRepo(opts: {
 
     const id = `${shortRepo}-${num}`;
     writeFileSync(join(botReviewsDir, `${id}.json`), JSON.stringify(reviews, null, 2) + "\n", "utf8");
+    const prMeta: PrMetadata = {
+      repo: opts.repo,
+      pr: num,
+      ...sanitizePrMetadata(prRes.value.title, prRes.value.body),
+    };
+    writeFileSync(join(prMetaDir, `${id}.json`), JSON.stringify(prMeta, null, 2) + "\n", "utf8");
 
     rows.push({
       id,
@@ -334,7 +344,9 @@ export async function mineTargetPr(opts: {
   outDir: string;
 }): Promise<ManifestRow> {
   const botReviewsDir = join(opts.outDir, "bot-reviews");
+  const prMetaDir = join(opts.outDir, "pr-meta");
   mkdirSync(botReviewsDir, { recursive: true });
+  mkdirSync(prMetaDir, { recursive: true });
 
   const prRes = await ghJson<PrSummary>(`repos/${opts.repo}/pulls/${opts.pr}`);
   if (!prRes.ok) throw new Error(`Failed reading ${opts.repo}#${opts.pr}: ${prRes.error}`);
@@ -344,6 +356,12 @@ export async function mineTargetPr(opts: {
   const shortRepo = opts.repo.split("/")[1] ?? opts.repo;
   const id = `${shortRepo}-${opts.pr}`;
   writeFileSync(join(botReviewsDir, `${id}.json`), JSON.stringify(reviews, null, 2) + "\n", "utf8");
+  const prMeta: PrMetadata = {
+    repo: opts.repo,
+    pr: opts.pr,
+    ...sanitizePrMetadata(prRes.value.title, prRes.value.body),
+  };
+  writeFileSync(join(prMetaDir, `${id}.json`), JSON.stringify(prMeta, null, 2) + "\n", "utf8");
 
   return {
     id,

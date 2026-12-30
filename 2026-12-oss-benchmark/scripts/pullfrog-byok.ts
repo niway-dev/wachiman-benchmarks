@@ -10,7 +10,9 @@
  *   pullfrog-cleanup-secrets deletes the API key from every replay repo
  *
  * Guarantees:
- * - Zero leak: trees come from `git archive` of `base_sha` / `head_sha`; no later commit ever reaches the replay repo.
+ * - Zero leak: trees come from `git read-tree` + `git checkout-index` of `base_sha` / `head_sha` (never
+ *   `git archive`, so `.gitattributes` `export-subst` / `export-ignore` never mutate or drop files); no later
+ *   commit ever reaches the replay repo.
  * - Upstream CI never fires: every upstream `.github/workflows/*` file is stripped, and the hardened Pullfrog workflow
  *   is injected identically on `main`, `base/<id>` and `head/<id>`, so `base/<id>..head/<id>` is a pure upstream diff.
  * - Replay repos may be public, so the workflow only runs for the benchmark owner and the Pullfrog bot, and it only
@@ -22,7 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractDisclosedModel, identifyRivalBot, sanitizeForBlindJudge } from "./bots.ts";
 import { parseManifestTsv } from "./packets.ts";
-import { ensureRepoCommits } from "./run.ts";
+import { ensureRepoCommits, extractTreeFromBareRepo } from "./run.ts";
 import type { BenchmarkMode, CapturedBotReview, ExternalArmRunSummary, ManifestRow, NormalizedFinding } from "./types.ts";
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -36,11 +38,15 @@ export interface ShellResult {
   code: number;
 }
 
-export type Shell = (cmd: string[], opts?: { cwd?: string; stdin?: string }) => ShellResult;
+export type Shell = (
+  cmd: string[],
+  opts?: { cwd?: string; stdin?: string; env?: Record<string, string | undefined> },
+) => ShellResult;
 
 export const defaultShell: Shell = (cmd, opts = {}) => {
   const proc = Bun.spawnSync(cmd, {
     cwd: opts.cwd,
+    env: opts.env ?? process.env,
     stdin: opts.stdin !== undefined ? Buffer.from(opts.stdin) : undefined,
     stdout: "pipe",
     stderr: "pipe",
@@ -53,8 +59,8 @@ export const defaultShell: Shell = (cmd, opts = {}) => {
   };
 };
 
-function must(shell: Shell, cmd: string[], cwd?: string): string {
-  const r = shell(cmd, { cwd });
+function must(shell: Shell, cmd: string[], cwd?: string, env?: Record<string, string | undefined>): string {
+  const r = shell(cmd, { cwd, env });
   if (!r.ok) throw new Error(`Command failed (${cmd.join(" ")}): ${r.stderr.trim() || r.stdout.trim()}`);
   return r.stdout;
 }
@@ -378,7 +384,7 @@ function savePullfrogMap(path: string, entries: PullfrogMapEntry[]): void {
 
 const GIT_ID = ["-c", "user.name=bench", "-c", "user.email=bench@invalid"];
 
-/** Replaces the working tree of `dir` (keeping `.git`) with `git archive <sha>`, stripped of upstream CI, plus `extraFiles`. */
+/** Replaces the working tree of `dir` (keeping `.git`) with exact blobs from `<sha>` (no `export-subst` / `export-ignore`), stripped of upstream CI, plus `extraFiles`. */
 export function materializeReplayTree(
   shell: Shell,
   bareDir: string,
@@ -389,7 +395,9 @@ export function materializeReplayTree(
   for (const entry of readdirSync(dir)) {
     if (entry !== ".git") rmSync(join(dir, entry), { recursive: true, force: true });
   }
-  must(shell, ["bash", "-c", 'set -o pipefail; git -C "$1" archive "$2" | tar -x -C "$3"', "_", bareDir, sha, dir]);
+  extractTreeFromBareRepo(bareDir, sha, dir, (cmd, opts) => {
+    must(shell, cmd, opts?.cwd, opts?.env);
+  });
   // Upstream CI must never fire in a replay repo.
   rmSync(join(dir, ".github", "workflows"), { recursive: true, force: true });
   rmSync(join(dir, ".github", "dependabot.yml"), { force: true });
@@ -406,7 +414,7 @@ function treeHasFile(shell: Shell, bareDir: string, sha: string, file: string): 
 }
 
 function commitAll(shell: Shell, dir: string, message: string): void {
-  must(shell, ["git", "add", "-A"], dir);
+  must(shell, ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "add", "-A", "-f"], dir);
   must(shell, ["git", ...GIT_ID, "commit", "-qm", message, "--allow-empty"], dir);
 }
 
