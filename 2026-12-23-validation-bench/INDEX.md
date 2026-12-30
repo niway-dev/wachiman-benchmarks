@@ -13,6 +13,7 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 | --- | --- | --- | --- | --- |
 | Five open questions in place of four passes | **holds** on Opus 5.5 | severe 74 to 98 of 177, 24% cheaper | `confirm` | [result](results/finder-lean-confirm.md) |
 | The same on Sonnet 5.5 | no | all bugs 51 to 70 of 269, precision -7.7 points | `work` | [result](results/sonnet-5-5-finder-work.md) |
+| The same on Sonnet 5.6 | passed its own rule, with no Sonnet 5.6 baseline | 41 of 54 severe, 134 of 250 bugs, 262 comments, precision 47.7%, $39.22. Opus 5.5 with the same questions: 33 of 54, $50.75 | 40 of `confirm`, one run | [result](results/sonnet-5-6-finder-confirm40.md) |
 | One reader in four passes, no specialists | goes on, replaced by the five questions | severe 23 to 28 of 50, 34% cheaper | `work` | [result](results/one-reader-lean-work.md) |
 | The reader of 1.27.0 with new questions | goes on for its price only | severe 23 to 21 of 50, 32% cheaper | `work` | [result](results/cheap-v1-work.md) |
 | Ask for states and ways out inside question 5 | no | passed once, failed the repeat | lab | [lesson](LESSONS.md#rewrite-question-5-inside-the-first-read) |
@@ -35,6 +36,9 @@ Read this before you propose a change to the reviewer, and add a row when a tria
 | A second look by Sonnet 5.5 after its own first read | no | 1 more bug for $5.96 | lab | [below](#the-question-loop) |
 | A second look by Sonnet 5.5 after Opus 5.5 | **holds** in the lab | 11 and 14 more bugs of 121 for $3.36 and $3.18, no severe one | lab | [lesson](LESSONS.md#a-second-look-by-the-cheap-model) |
 | Several independent readers together | no | three readers find 45 of 54 severe bugs, one finds 42 to 44, for three times the price | 40 unread | [draft report](https://github.com/niway-dev/wachiman-benchmarks/pull/107) |
+| A second read by Sonnet 5.6 with three written tasks, after its own first read | no | 2 of 5 severe bugs that other runs had found and this one missed (its rule asked for 4), one of them doubtful. 11 more bugs, 39 comments, $2.62 a pull request | the 4 pull requests of `work` that hold them, one run | counts only, this row |
+| A second read by Opus 5.6 limited to six picked files | no | 1 of the same 5, 13 more bugs, 66 comments, about $3.30 a pull request | the 4 pull requests of `work` that hold them, one run | counts only, this row |
+| DeepSeek V4.1 Flash as a second reader next to Sonnet 5.6 | lead for minor bugs | 22 more bugs for $3.68, none of them severe | `work`, one run | counts only, this row |
 
 ## What the reader is given
 
