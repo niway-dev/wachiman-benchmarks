@@ -17,6 +17,7 @@ Decided by the owner on 2026-12-23 (short names and judge policy updated 2026-12
 | **`greptile-40`** *(Validation Bench `work`)* | The 40-PR `work` sample of those 168 (order in [the sample draft](https://github.com/niway-dev/wachiman-benchmarks/pull/106)) | Iterate fast on engine ideas before confirming on the rest of `greptile-168` |
 | **`greptile-lite-50`** | 50 fresh multi-language public pull requests reviewed live by Greptile v5/v6 (TS, Python, Go, Rust, C++) | Direct head-to-head against Greptile v5 (and future v6) across languages |
 | **[`wachiman-41`](2026-12-oss-benchmark/wachiman-41.md)** | Our own 41 public pull requests, already reviewed by CodeRabbit, Greptile, Cubic and Pullfrog | Compare across rivals and measure Claude 5.6 without training overlap |
+| **[`wachiman-eval`](wachiman-eval/README.md)** | Our own growing set of known bugs, mostly ones we missed, in three sizes: 9, 46 and 102 pull requests | Check a change before it reaches the benchmarks above. Never a published figure: the cases are picked by hand |
 | **`martian-50`** *(Martian)* | An older public set of 50 pull requests | **Ad-hoc spot checks only when explicitly requested by the owner** (not a general gate; past runs stay as history) |
 
 - **The goal is more High and Critical bugs than the other tools**, not more bugs in total. High and Critical (P0 and P1 on
@@ -223,6 +224,7 @@ The dated folders are in the tables above. The rest:
 | [`replay/`](replay/README.md) | How a pull request is replayed into the `kaipu-bench-*` repositories. |
 | [`t3code/`](t3code/README.md) | A measurement unit next to `martian/`: 7 escaped bugs (5 valid) and 5 replayed PRs of pingdotgg/t3code with a machine-readable answer key (`cases.tsv`), one row per measured run set (`history.md`) and a runner (`scripts/run-set.sh`). Also the bug-history mining it comes from (791 merged PRs, CodeRabbit and Macroscope threads, a 183-row catalogue). |
 | [`agent-orchestrator/`](agent-orchestrator/README.md) | A standing source on OrchestratorInc/agent-orchestrator (Go and TypeScript, reviewed by CodeRabbit): owner-accepted CodeRabbit findings replayed on local Wachiman at the same base and head, with an answer key (`cases.tsv`), run history and a runner. First batch: 10 PRs, 8 of 34 cases caught. |
+| [`wachiman-eval/`](wachiman-eval/README.md) | The living eval: the case list (`cases.tsv`), one answer file for each repository (`suites/`) and a runner on top of `wachiman eval` (`run.ts`). |
 | [`martian/`](martian/README.md) | Martian's 50 pull requests. Retired; its past runs stay as history. |
 | [`rerun/`](rerun/README.md) | One command per experiment, pinned to an engine tag. |
 | [`releases/`](releases) | Validation notes and predictions of single releases. |
